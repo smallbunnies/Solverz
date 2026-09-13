@@ -8,15 +8,22 @@ printers emit the definitions a kernel needs once, in dependency order,
 ahead of the expression that reads them.
 """
 import copy
+import os
 import pickle
+import re
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
 import sympy as sp
 from sympy import Symbol, pycode
 
-from Solverz import Intermediate, Var, Param, Eqn, Ode, Model, LoopEqn, Idx, Mat_Mul, Saturation, sin
-from Solverz.equation.equations import AE
+from Solverz import (Intermediate, Var, Param, Eqn, Ode, Model, LoopEqn, Idx, Mat_Mul, Saturation, sin,
+                     AliasVar, made_numerical, module_printer)
+from Solverz.equation.equations import AE, DAE, FDAE
+from Solverz.code_printer.python.module.module_generator import generate_modules
 from Solverz.sym_algebra.intermediate import (all_intermediates, direct_children,
                                               intermediate_statements, sanitize_var, symbol_names)
 from Solverz.sym_algebra.symbols import Solverz_internal_name
@@ -313,3 +320,431 @@ def test_matrix_and_loop_equations_refuse_an_intermediate():
     xs = sp.IndexedBase('x')
     with pytest.raises(NotImplementedError, match='LoopEqn'):
         LoopEqn('f', outer_index=i, n_outer=2, body=xs[i] * Intermediate('h', 2 * k), var_map={'x': x})
+
+
+# ----------------------------------------------------------------------
+# the printers and the numerical form
+# ----------------------------------------------------------------------
+# What the printers and the numerical form do with an ``Intermediate``.
+#
+# The equation, the system and the model are tested above. This part tests the
+# two printers. Each kernel prints the definitions it needs once, in dependency
+# order, ahead of the expression that reads them, and prints no other; and the
+# values agree with the same model written with the definitions substituted
+# inline, which is the reference every gate compares against.
+#
+# The gate is 1e-14 of the largest entry rather than the bit, as in
+# ``tests/test_cse.py``: the named model divides and multiplies in another
+# order than the inlined one, and print-time ``cse`` rewrites ``a/b`` as
+# ``a*(1/b)``. The count of bit-identical entries is printed.
+
+# ----------------------------------------------------------------------
+# fixtures
+# ----------------------------------------------------------------------
+
+def cancel_model(use_inter):
+    """``v * ((3w + 1)/v)``: SymPy cancels the factor once the definition is
+    substituted, so the inlined model has no ``e1``/``v`` block at all. ``v``
+    is a power of two, so that cancellation is exact in floating point."""
+    m = Model()
+    m.v = Var('v', [1.0, 2.0])
+    m.w = Var('w', [0.5, 1.5])
+    md = (3 * m.w + 1) / m.v
+    if use_inter:
+        md = Intermediate('md', md)
+    m.e1 = Eqn('e1', m.v * md - 2)
+    m.e2 = Eqn('e2', m.w ** 2 + m.v - 3)
+    return m.create_instance()
+
+
+def chain(depth, named):
+    """``h_i = sin(h_{i-1})*h_{i-1} + h_{i-1}**2/(1 + h_{i-1}**2)`` from
+    ``h_0 = x``. Each level reads its argument three times."""
+    x = Var('x', [0.3])
+    h = x
+    for i in range(1, depth + 1):
+        e = sin(h) * h + h ** 2 / (1 + h ** 2)
+        h = Intermediate(f'h{i}', e) if named else e
+    return Eqn('e', h), x
+
+
+def fdae_model(use_inter):
+    """A definition that reads the alias variable ``x_tag_0`` of the previous
+    step. The square makes the Jacobian a kernel rather than a constant, so
+    the derivative node is printed too."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.x0 = AliasVar('x', init=m.x)
+    h = 0.5 * (m.x + m.x0) ** 2
+    if use_inter:
+        h = Intermediate('h', h)
+    m.e = Eqn('e', m.x - m.x0 - 0.1 * h)
+    return m.create_instance()
+
+
+def sliced_model(use_inter):
+    """Two slices of one variable in one definition. They are two symbols, so
+    the definition has the two derivatives ``h_d_x_s0_2`` and ``h_d_x_i2``."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0, 3.0])
+    m.a = Param('a', [0.1, 0.2])
+    h = m.x[0:2] * m.x[2] + m.a
+    if use_inter:
+        h = Intermediate('h', h)
+    m.e1 = Eqn('e1', h - 1)
+    m.e2 = Eqn('e2', m.x[2] ** 2 - 4)
+    return m.create_instance()
+
+
+def const_slice_model():
+    """The two sides of the constant-slice rule in one model: ``d(f)/dx`` is
+    the parameter expression ``k - 1`` and ``d(c)/dz`` the literal ``-1``."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.z = Var('z', [0.5, 1.5])
+    m.k = Param('k', [2.0, 3.0])
+    m.f = Eqn('f', Intermediate('g', m.k * m.x) - m.x)
+    m.c = Eqn('c', Intermediate('c2', 0 * m.z + 3) - m.z)
+    return m.create_instance()
+
+
+# ----------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------
+
+def _F(num, eqs, y):
+    if isinstance(eqs, FDAE):
+        return np.asarray(num.F(0.0, y, num.p, y), dtype=float)
+    if isinstance(eqs, DAE):
+        return np.asarray(num.F(0.0, y, num.p), dtype=float)
+    return np.asarray(num.F(y, num.p), dtype=float)
+
+
+def _J(num, eqs, y, dense=True):
+    if isinstance(eqs, FDAE):
+        J = num.J(0.0, y, num.p, y)
+    elif isinstance(eqs, DAE):
+        J = num.J(0.0, y, num.p)
+    else:
+        J = num.J(y, num.p)
+    return J.toarray() if dense else J
+
+
+def agree(a, b, label, tol=1e-14):
+    """``b`` equals ``a`` to ``tol`` of the largest entry of ``a``; the count
+    of bit-identical entries is printed."""
+    a, b = np.asarray(a, dtype=float).ravel(), np.asarray(b, dtype=float).ravel()
+    same = int(np.sum(a == b))
+    scale = max(float(np.abs(a).max()), np.finfo(float).tiny)
+    rel = float(np.abs(a - b).max()) / scale
+    print(f'{label}: bit-identical {same}/{a.size}, max relative difference {rel:.3e}')
+    assert rel <= tol, (label, rel)
+
+
+def points(y0, seed=0):
+    y = np.asarray(y0.array, dtype=float)
+    rng = np.random.default_rng(seed)
+    r = rng.standard_normal(y.size)
+    return y, y * (1 + 1e-3 * r) + 1e-3 * r
+
+
+def defines(code, name):
+    """The line numbers of ``code`` that assign the definition of ``name``."""
+    return [i for i, line in enumerate(code.splitlines())
+            if re.match(rf'\s*{re.escape(name)} = ', line)]
+
+
+def first(code, pattern):
+    """The line number of the first line matching ``pattern``."""
+    for i, line in enumerate(code.splitlines()):
+        if re.search(pattern, line):
+            return i
+    raise AssertionError(f'{pattern!r} is nowhere in the code')
+
+
+def kernel(code, prefix, doc):
+    """The body, up to its ``return``, of the module kernel of that prefix
+    whose provenance docstring is ``doc``. The numbering of the kernels is
+    not part of the contract, the docstring is."""
+    for part in code.split(f'def {prefix}')[1:]:
+        if f'"""{doc}"""' in part.split('return')[0]:
+            return part.split('return')[0]
+    raise AssertionError(f'no {prefix} kernel carries the docstring {doc!r}')
+
+
+def defines_what_it_reads(code, names, label=''):
+    """Every intermediate the code mentions is assigned once in it and ahead
+    of every line that reads it. A name the code does not mention is no
+    failure, since a kernel prints only the definitions it needs."""
+    lines = code.splitlines()
+    for name in names:
+        at = defines(code, name)
+        reads = [i for i, line in enumerate(lines)
+                 if re.search(rf'\b{name}\b', line) and i not in at]
+        if not at and not reads:
+            continue
+        assert len(at) == 1, f'{label}: {name} is assigned {len(at)} times, not once'
+        assert not reads or at[0] < reads[0], f'{label}: {name} is read before it is defined'
+
+
+# ----------------------------------------------------------------------
+# the printed code
+# ----------------------------------------------------------------------
+
+def test_the_inline_kernels_define_what_they_read_once_and_ahead_of_it():
+    """Each inline function defines the intermediates it reads and only
+    those. ``F_`` reads the residual, so it defines no derivative. ``J_``
+    reads the chain rule, which expresses ``d(h2)/d(x1)`` in ``h1`` and
+    ``d(h1)/d(x1)`` and never in ``h2``, so it defines no ``h2``."""
+    eqs, y0 = three_unit_dae(True)
+    names = [n.name for n in eqs.intermediates]
+    _, code = made_numerical(eqs, y0, backend='inline', make_hvp=True, output_code=True)
+    for key in ('F', 'J', 'HVP'):
+        defines_what_it_reads(code[key], names, key)
+    for name in ('h1', 'h2'):
+        assert first(code['F'], r'k = p_\["k"\]') < defines(code['F'], name)[0], \
+            'the definitions come after the parameter loads, which they may read'
+        assert defines(code['F'], name)[0] < first(code['F'], r'_F_\[')
+    assert not defines(code['F'], 'h2_d_x1'), 'F_ needs no derivative'
+    for name in ('h1', 'h1_d_x1', 'h2_d_x1'):
+        assert defines(code['J'], name)[0] < first(code['J'], r'row\.extend'), \
+            'the definitions come before the first Jacobian block'
+    assert not defines(code['J'], 'h2'), 'a kernel defines only what it reads'
+    assert defines(code['HVP'], 'h2_d_x1_d_x1')[0] < first(code['HVP'], r'row\.extend')
+    # the block of f1: x1' = -k*h2 + u is the named derivative, not its tree
+    assert str(eqs.jac.blocks_sorted['f1'][eqs.EQNs['f1'].diff_var].SpDeriExpr) == '-h2_d_x1*k'
+    # pycode orders the factors of a Mul by its own rule, the reverse of str
+    assert '-k*h2_d_x1' in code['J']
+
+
+def test_the_module_kernels_carry_their_own_definitions(tmp_path):
+    """A module kernel is a function of its own, so it defines what it reads
+    ahead of its ``return``, and no kernel defines what it does not read."""
+    eqs, y0 = three_unit_dae(True)
+    names = [n.name for n in eqs.intermediates]
+    _, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True,
+                             jit=False, output_code=True)
+    for prefix, text in (('inner_F', code['F']), ('inner_J', code['J']),
+                         ('inner_Hvp', code['module'])):
+        for part in text.split(f'def {prefix}')[1:]:
+            defines_what_it_reads(part.split('return')[0], names, prefix)
+    f1, f2 = kernel(code['F'], 'inner_F', 'f1'), kernel(code['F'], 'inner_F', 'f2')
+    assert defines(f1, 'h1') and defines(f1, 'h2')
+    assert defines(f2, 'h1') and 'h2' not in f2, 'f2 reads h1 only, so its kernel defines h1 only'
+    dj = kernel(code['J'], 'inner_J', 'd(f1)/d(x1)')
+    assert defines(dj, 'h1')[0] < defines(dj, 'h1_d_x1')[0] < defines(dj, 'h2_d_x1')[0], \
+        'dependency order: a definition comes after the ones it reads'
+    hvp = code['module'].split('def inner_Hvp0')[1].split('return')[0]
+    assert defines(hvp, 'h1') and defines(hvp, 'h2_d_x1_d_x1')
+
+
+def test_print_time_cse_still_applies_and_restarts_at_every_statement():
+    """A definition is one statement like any other, so ``cse`` names the
+    subtrees it repeats and the supply of temporary names starts again from
+    zero at the next statement."""
+    eqs, y0 = three_unit_dae(True)
+    _, on = made_numerical(eqs, y0, backend='inline', output_code=True, cse=True)
+    _, off = made_numerical(eqs, y0, backend='inline', output_code=True, cse=False)
+    assert on['J'].count('_sz_cse_0 = ') >= 2, 'the names restart at every statement'
+    assert '_sz_cse_' not in off['F'] and '_sz_cse_' not in off['J']
+    for code in (on, off):
+        for name in ('h1', 'h2'):
+            assert len(defines(code['F'], name)) == 1
+    a = made_numerical(eqs, y0, backend='inline', cse=True)
+    b = made_numerical(eqs, y0, backend='inline', cse=False)
+    for label, y in zip(('y0', 'perturbed'), points(y0)):
+        agree(_F(b, eqs, y), _F(a, eqs, y), f'cse F at {label}')
+        agree(_J(b, eqs, y), _J(a, eqs, y), f'cse J at {label}')
+
+
+def test_the_named_derivative_text_grows_linearly_with_the_depth():
+    """Each level of the chain reads its argument three times, so the inlined
+    derivative grows by roughly a factor of five per level while the named
+    one grows by two statements. The depth stops at 7: depth 8 costs about
+    8 s on the inlined side and adds nothing to the reading."""
+    for depth in range(1, 8):
+        e_named, x = chain(depth, True)
+        stmts, (reduced,) = intermediate_statements([e_named.RHS.diff(x.symbol)])
+        named = sum(len(pycode(s.rhs)) for s in stmts) + len(pycode(reduced))
+        e_inl, x_inl = chain(depth, False)
+        inlined = len(pycode(e_inl.RHS.diff(x_inl.symbol)))
+        print(f'depth {depth}: named {named} characters in {len(stmts)} statements, '
+              f'inlined {inlined}')
+        assert named <= 150 * depth
+        if depth >= 2:
+            assert inlined > named
+
+
+# ----------------------------------------------------------------------
+# the values
+# ----------------------------------------------------------------------
+
+def test_the_named_model_agrees_with_the_inlined_one():
+    """The whole point: naming a sub-expression changes the text, not the
+    model. The Hessian-vector product is built too, so the second derivatives
+    go through the same path."""
+    eqs_i, y0_i = three_unit_dae(True)
+    eqs_p, y0_p = three_unit_dae(False)
+    num_i = made_numerical(eqs_i, y0_i, backend='inline', make_hvp=True)
+    num_p = made_numerical(eqs_p, y0_p, backend='inline', make_hvp=True)
+    np.testing.assert_array_equal(y0_i.array, y0_p.array)
+    v = np.random.default_rng(1).standard_normal(y0_i.array.size)
+    for label, y in zip(('y0', 'perturbed'), points(y0_i)):
+        agree(_F(num_p, eqs_p, y), _F(num_i, eqs_i, y), f'three-unit F at {label}')
+        Jp, Ji = _J(num_p, eqs_p, y), _J(num_i, eqs_i, y)
+        agree(Jp, Ji, f'three-unit J at {label}')
+        assert [a.tolist() for a in np.nonzero(Jp)] == [a.tolist() for a in np.nonzero(Ji)], \
+            'the sparsity pattern is the true dependency pattern of the model'
+        agree(num_p.HVP(0.0, y, num_p.p, v).toarray(), num_i.HVP(0.0, y, num_i.p, v).toarray(),
+              f'three-unit Hvp at {label}')
+
+
+def test_the_jacobian_agrees_with_central_differences():
+    """The chain rule on the expression graph is checked against the model
+    itself, not only against the inlined printing. 1e-6 is the accuracy of a
+    central difference of relative step 1e-6 on this residual."""
+    eqs, y0 = three_unit_dae(True)
+    num = made_numerical(eqs, y0, backend='inline')
+    y = points(y0)[1]
+    J = _J(num, eqs, y)
+    fd = np.zeros_like(J)
+    for i in range(y.size):
+        step = 1e-6 * max(abs(y[i]), 1.0)
+        yp, ym = y.copy(), y.copy()
+        yp[i] += step
+        ym[i] -= step
+        fd[:, i] = (_F(num, eqs, yp) - _F(num, eqs, ym)) / (2 * step)
+    rel = float(np.abs(J - fd).max()) / float(np.abs(J).max())
+    print(f'three-unit J against central differences: max relative difference {rel:.3e}')
+    assert rel <= 1e-6, rel
+
+
+def test_the_module_backend_agrees_with_the_inline_backend(tmp_path):
+    """Both printers reduce one expression at a time, in the same order, and
+    name the temporaries from zero, so the text of an inline block is the text
+    of its module kernel and the two evaluate to the bit. Should Numba's own
+    power or elementary functions ever cost an ulp here, relax this to
+    ``assert_allclose`` at a few ulps, never to a tolerance."""
+    eqs, y0 = three_unit_dae(True)
+    a = made_numerical(eqs, y0, backend='inline')
+    b = made_numerical(eqs, y0, directory=str(tmp_path))
+    for y in points(y0):
+        np.testing.assert_array_equal(_F(a, eqs, y), _F(b, eqs, y))
+        np.testing.assert_array_equal(_J(a, eqs, y), _J(b, eqs, y))
+
+
+def test_a_cancelled_factor_is_a_zero_block_the_inlined_model_never_has():
+    """``v*md`` keeps the division of the definition, which SymPy cancels once
+    that definition is substituted. The named model therefore carries an
+    ``e1``/``v`` block the inlined one has not, and the block is zero. The two
+    Jacobians are the same matrix and the named one stores more entries, which
+    is the price of the true dependency pattern."""
+    eqs_n, y0_n = cancel_model(True)
+    eqs_p, y0_p = cancel_model(False)
+    assert str(eqs_n.EQNs['e1'].RHS) == 'md*v - 2'
+    assert str(eqs_p.EQNs['e1'].RHS) == '3*w - 1', 'the factor is gone, and with it the block'
+    num_n = made_numerical(eqs_n, y0_n, backend='inline')
+    num_p = made_numerical(eqs_p, y0_p, backend='inline')
+    y = np.asarray(y0_n.array, dtype=float)
+    Jn, Jp = _J(num_n, eqs_n, y, dense=False), _J(num_p, eqs_p, y, dense=False)
+    jb = eqs_n.jac.blocks_sorted['e1'][eqs_n.SYMBOLS['v']]
+    assert str(jb.SpDeriExpr) == 'md + md_d_v*v'
+    assert eqs_n.SYMBOLS['v'] not in eqs_p.jac.blocks_sorted['e1']
+    assert Jn.nnz == Jp.nnz + jb.SpEleSize, 'the stored pattern is larger by exactly that block'
+    agree(_F(num_p, eqs_p, y), _F(num_n, eqs_n, y), 'cancel F at y0')
+    agree(Jp.toarray(), Jn.toarray(), 'cancel J at y0')
+    assert np.count_nonzero(Jn.toarray()) == np.count_nonzero(Jp.toarray())
+    # at y0 only, where v is a power of two and the cancellation is exact
+    assert np.all(Jn.toarray()[eqs_n.a['e1'], y0_n.a['v']] == 0.0)
+
+
+def test_a_numeric_derivative_is_baked_into_the_module(tmp_path):
+    """The constant-slice rule, end to end. ``d(c)/dz`` is a number, so the
+    generated ``J_`` never writes those entries and their values belong to the
+    module rather than to the instance. ``d(f)/dx = k - 1`` reads a parameter,
+    so it stays a kernel the module evaluates once per call."""
+    eqs, y0 = const_slice_model()
+    made_numerical(eqs, y0, backend='inline')  # FormJac, for the block objects
+    jf = eqs.jac.blocks_sorted['f'][eqs.SYMBOLS['x']]
+    assert jf.SpDeriExpr == eqs.SYMBOLS['k'] - 1 and not jf.SpDeriExpr.atoms(Intermediate)
+    assert jf.IsDeriNumber is False
+    jc = eqs.jac.blocks_sorted['c'][eqs.SYMBOLS['z']]
+    assert jc.DeriExpr == -1 and jc.IsDeriNumber is True
+    # the data slice of a block is its place in the running total over the
+    # sorted blocks, which is how print_inner_J itself addresses ``_data_``.
+    # generate_modules prints the module without writing it and returns the
+    # slices; made_numerical hands them to the fingerprint and keeps neither
+    start, want = 0, None
+    for row in eqs.jac.blocks_sorted.values():
+        for jb in row.values():
+            if jb is jc:
+                want = (start, start + jb.SpEleSize)
+            start += jb.SpEleSize
+    assert generate_modules(eqs, y0, numba=False)['constant_data_slices'] == [want], \
+        'k - 1 is evaluated, not baked'
+
+
+def test_an_alias_variable_inside_a_definition():
+    """An FDAE reads the previous step through ``x_tag_0``, which is a
+    parameter of the kernel like any other, so a definition may read it."""
+    eqs_n, y0_n = fdae_model(True)
+    eqs_p, y0_p = fdae_model(False)
+    assert isinstance(eqs_n, FDAE) and 'x_tag_0' in eqs_n.SYMBOLS
+    assert [n.name for n in eqs_n.intermediates] == ['h', 'h_d_x']
+    num_n, code = made_numerical(eqs_n, y0_n, backend='inline', output_code=True)
+    num_p = made_numerical(eqs_p, y0_p, backend='inline')
+    assert len(defines(code['F'], 'h')) == 1 and 'x_tag_0' in code['F']
+    for label, y in zip(('y0', 'perturbed'), points(y0_n)):
+        agree(_F(num_p, eqs_p, y), _F(num_n, eqs_n, y), f'fdae F at {label}')
+        agree(_J(num_p, eqs_p, y), _J(num_n, eqs_n, y), f'fdae J at {label}')
+
+
+def test_a_definition_of_two_slices_of_one_variable():
+    """The two derivatives of the definition are two named nodes, and the
+    Jacobian keeps them apart."""
+    eqs_n, y0_n = sliced_model(True)
+    eqs_p, y0_p = sliced_model(False)
+    num_n, code = made_numerical(eqs_n, y0_n, backend='inline', output_code=True)
+    num_p = made_numerical(eqs_p, y0_p, backend='inline')
+    for name in ('h_d_x_s0_2', 'h_d_x_i2'):
+        assert len(defines(code['J'], name)) == 1, f'{name} is defined once in J_'
+    for label, y in zip(('y0', 'perturbed'), points(y0_n)):
+        agree(_F(num_p, eqs_p, y), _F(num_n, eqs_n, y), f'sliced F at {label}')
+        agree(_J(num_p, eqs_p, y), _J(num_n, eqs_n, y), f'sliced J at {label}')
+
+
+# ----------------------------------------------------------------------
+# determinism
+# ----------------------------------------------------------------------
+
+def test_rendering_a_named_model_is_byte_stable(tmp_path):
+    texts = []
+    for k in range(2):
+        eqs, y0 = three_unit_dae(True)
+        module_printer(eqs, y0, 'three_unit_k', directory=str(tmp_path / f'r{k}'), jit=False).render()
+        with open(tmp_path / f'r{k}' / 'three_unit_k' / 'num_func.py') as f:
+            texts.append(f.read())
+    assert texts[0] == texts[1] and 'h2_d_x1' in texts[0]
+
+
+def test_named_rendering_is_byte_stable_across_hash_seeds():
+    """The order of the definitions is the dependency order and, among
+    siblings, the name order, neither of which is a set iteration order. A
+    text that varied per process would defeat the fingerprint cache and
+    recompile at every import."""
+    script = textwrap.dedent('''
+        import hashlib
+        from tests.test_intermediate import three_unit_dae
+        from Solverz import made_numerical
+        eqs, y0 = three_unit_dae(True)
+        _, code = made_numerical(eqs, y0, backend='inline', output_code=True)
+        print('SHA', hashlib.sha256((code['F'] + code['J']).encode()).hexdigest())
+    ''')
+    digests = []
+    for seed in ('1', '2'):
+        env = dict(os.environ, PYTHONHASHSEED=seed, SOLVERZ_BACKEND='inline')
+        env.pop('SOLVERZ_CSE', None)
+        r = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True,
+                           text=True, check=True, cwd=os.path.dirname(os.path.dirname(__file__)))
+        digests.append(r.stdout.split('SHA ')[1].split()[0])
+    assert digests[0] == digests[1]

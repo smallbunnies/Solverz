@@ -25,6 +25,7 @@ from Solverz.utilities.address import Address
 from Solverz.utilities.type_checker import is_number
 from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
 from Solverz.code_printer.python.cse import cse_statements
+from Solverz.sym_algebra.intermediate import intermediate_statements, symbol_names
 
 
 # %%
@@ -302,6 +303,20 @@ def extract_matmuls(expr):
     return new_expr, matmul_list
 
 
+def print_definitions(stmts, cse=True):
+    """The assignments of the intermediate definitions ``stmts``, each
+    preceded by the temporaries of its own repeated subexpressions when
+    ``cse``, named from ``_sz_cse_0`` again for every statement, so that a
+    definition prints the same text in every kernel and in both printers
+    and is accumulated in the same order."""
+    declaration = []
+    for st in stmts:
+        temps, rhs = cse_statements(st.rhs) if cse else ([], st.rhs)
+        declaration.extend(temps)
+        declaration.append(Assignment(st.lhs, rhs))
+    return declaration
+
+
 def print_eqn_assignment(EQNs: Dict[str, Eqn],
                          EqnAddr: Address,
                          module_printer=False,
@@ -309,6 +324,15 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
     _F_ = iVar('_F_', internal_use=True)
     eqn_declaration = []
     count = 0
+    reduced = {}
+    if not module_printer:
+        # the inline F_ is one function: the definitions every equation
+        # needs are printed once, ahead of the first residual assignment
+        plain = [name for name, eqn in EQNs.items() if not isinstance(eqn, LoopEqn)]
+        reserved = set().union(*[set(EQNs[name].SYMBOLS) for name in plain]) if plain else set()
+        stmts, exprs = intermediate_statements([EQNs[name].RHS for name in plain], reserved=reserved)
+        reduced = dict(zip(plain, exprs))
+        eqn_declaration.extend(print_definitions(stmts, cse))
     for eqn_name in EQNs.keys():
         eqn_address = EqnAddr[eqn_name]
         eqn = EQNs[eqn_name]
@@ -357,7 +381,8 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
                 # equation prints the text of its module kernel: the printer
                 # orders the terms of a sum by name, and a sum accumulated
                 # in another order is another number
-                temps, rhs = cse_statements(eqn.RHS) if cse else ([], eqn.RHS)
+                rhs = reduced[eqn_name]
+                temps, rhs = cse_statements(rhs) if cse else ([], rhs)
                 eqn_declaration.extend(temps)
                 eqn_declaration.append(Assignment(_F_[eqn_address], rhs))
     return eqn_declaration

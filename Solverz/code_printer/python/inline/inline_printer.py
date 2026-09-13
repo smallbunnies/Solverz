@@ -71,21 +71,28 @@ def print_J(eqs_type: str,
 
 
 def print_J_blocks(jac: Jac, sparse: bool, cse=True):
-    eqn_declaration = []
-    for eqn_name, jbs_row in jac.blocks_sorted.items():
-        for var, jb in jbs_row.items():
-            eqn_declaration.extend(print_J_block(jb,
-                                                 sparse,
-                                                 cse))
+    """The statements of every block. The intermediate definitions the
+    blocks need are printed once, ahead of the first block, since the
+    inline ``J_`` is one function; a matrix block never holds one."""
+    blocks = [jb for jbs_row in jac.blocks_sorted.values() for jb in jbs_row.values()]
+    exprs = [None if jb.DeriType == 'matrix' else (jb.SpDeriExpr if sparse else jb.DenDeriExpr)
+             for jb in blocks]
+    stmts, reduced = intermediate_statements(exprs, reserved=symbol_names(exprs))
+    eqn_declaration = print_definitions(stmts, cse)
+    for jb, expr in zip(blocks, reduced):
+        eqn_declaration.extend(print_J_block(jb, sparse, cse, expr=expr))
     return eqn_declaration
 
 
-def print_J_block(jb: JacBlock, sparse: bool, cse=True) -> List:
+def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None) -> List:
     """The statements of one block. With ``cse`` a vector or scalar block
     computes each subexpression it repeats once, into temporaries named
     from ``_sz_cse_0`` again for every block, so that the block prints the
     text of its module kernel and the two builds agree to the bit; matrix
-    blocks are printed whole."""
+    blocks are printed whole. ``expr`` is the derivative with its
+    intermediates reduced to their names; ``None`` prints the attribute."""
+    sp_expr = jb.SpDeriExpr if expr is None else expr
+    den_expr = jb.DenDeriExpr if expr is None else expr
     if sparse:
         match jb.DeriType:
             case 'matrix':
@@ -105,7 +112,7 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True) -> List:
                     # namespace set in ``made_numerical``) to a
                     # call into the wrapped kernel.
                     stmts.append(extend(iVar('data', internal_use=True),
-                                        jb.SpDeriExpr))
+                                        sp_expr))
                 elif jb.is_mutable_matrix:
                     # Mutable matrix derivative: evaluate expression at runtime,
                     # then extract values at pre-determined COO positions using
@@ -113,7 +120,7 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True) -> List:
                     # dense/sparse matrix; we index into it with the COO positions
                     # from the initial Value0 to get the data in the correct order.
                     stmts.append(extend(iVar('data', internal_use=True),
-                                        MutableMatJacData(jb.SpDeriExpr,
+                                        MutableMatJacData(sp_expr,
                                                           jb.CooRow,
                                                           jb.CooCol)))
                 else:
@@ -122,14 +129,14 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True) -> List:
                                         SolList(*jb.Value0.tocoo().data)))
                 return stmts
             case 'vector' | 'scalar':
-                temps, rhs = (cse_statements(jb.SpDeriExpr) if cse
-                              else ([], jb.SpDeriExpr))
+                temps, rhs = (cse_statements(sp_expr) if cse
+                              else ([], sp_expr))
                 return temps + [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
                                 extend(iVar('col', internal_use=True),
                                        SolList(*jb.SpVarAddr.tolist())),
                                 extend(iVar('data', internal_use=True), rhs)]
     else:
-        expr, temps = jb.DenDeriExpr, []
+        expr, temps = den_expr, []
         if cse and isinstance(expr, Diag):
             # a vector block prints as ``Diag(expr)``; the elementwise
             # expression inside is what repeats

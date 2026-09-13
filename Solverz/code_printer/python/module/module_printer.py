@@ -159,8 +159,10 @@ def print_inner_Hvp(var_addr: Address,
                 # def inner_Hvp0(v_, t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_Hvp{int(count)}', SymbolsInDeri)
-                temps, reduced = cse_statements(rhs) if cse else ([], rhs)
-                body1 = [*temps, Return(reduced)]
+                stmts, (rhs_reduced,) = intermediate_statements(
+                    [rhs], reserved=[s.name for s in SymbolsInDeri])
+                temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
+                body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 code_sub_inner_Hvp_blocks.append(pycode(fd1, fully_qualified_modules=False))
                 count += 1
@@ -501,10 +503,12 @@ def print_inner_J(var_addr: Address,
                 # def inner_J0(t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_J{int(count)}', SymbolsInDeri)
-                # the arguments come from the whole ``rhs``; the reduced form
-                # and its temporaries read the same symbols
-                temps, reduced = cse_statements(rhs) if cse else ([], rhs)
-                body1 = [*temps, Return(reduced)]
+                # the arguments come from the whole ``rhs``; the definitions,
+                # the reduced form and its temporaries read the same symbols
+                stmts, (rhs_reduced,) = intermediate_statements(
+                    [rhs], reserved=[s.name for s in SymbolsInDeri])
+                temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
+                body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 _doc = (f"d({eqn_name})/d({var.name})"
                         f"{format_source(source_map.get(eqn_name))}")
@@ -1450,8 +1454,9 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn], cse=True):
         if not eqn.mixed_matrix_vector:
             args = [symbols(v, real=True) for v in eqn.SYMBOLS.keys()]
             fp = FunctionPrototype(real, f'inner_F{count}', args)
-            temps, reduced = cse_statements(eqn.RHS) if cse else ([], eqn.RHS)
-            body = [*temps, Return(reduced)]
+            stmts, (rhs,) = intermediate_statements([eqn.RHS], reserved=eqn.SYMBOLS.keys())
+            temps, reduced = cse_statements(rhs) if cse else ([], rhs)
+            body = [*print_definitions(stmts, cse), *temps, Return(reduced)]
             fd = FunctionDefinition.from_FunctionPrototype(fp, body)
             _doc = f"{eqn_name}{format_source(getattr(eqn, 'source', None))}"
             code_blocks.append(_with_docstring(
