@@ -116,7 +116,9 @@ Solverz_internal_name = ['y_', 'F_', 'F__' 'p_', 'J_', 'p__'
 #                 (e.g. ``_sz_mm_0 = G @ e``).
 # - ``_sz_mb_`` : mutable-matrix Jacobian block helpers (diag inners,
 #                 row/col-scale scaling vectors, mapping arrays).
-Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_']
+# - ``_sz_cse_``: the temporaries of the subexpressions a printed kernel
+#                 computes once (``Solverz/code_printer/python/cse.py``).
+Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_']
 
 
 def ValueKey(value) -> tuple:
@@ -151,8 +153,9 @@ class SolSymBasic(Symbol):
                         f"Symbol name {name!r} starts with Solverz-reserved "
                         f"internal prefix {prefix!r}. This prefix is used by "
                         f"the code generator for Mat_Mul / mutable-matrix "
-                        f"Jacobian helper names and cannot be used for user "
-                        f"variables or parameters.")
+                        f"Jacobian helper names and for the temporaries of a "
+                        f"kernel, and cannot be used for user variables or "
+                        f"parameters.")
         # Not through Symbol.__new__, whose cache is keyed on the name alone:
         # every construction of one name would get the same instance back,
         # and the assignments below would rewrite the dim and value of an

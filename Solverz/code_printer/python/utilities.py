@@ -24,6 +24,7 @@ from Solverz.sym_algebra.functions import *
 from Solverz.utilities.address import Address
 from Solverz.utilities.type_checker import is_number
 from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
+from Solverz.code_printer.python.cse import cse_statements
 
 
 # %%
@@ -303,7 +304,8 @@ def extract_matmuls(expr):
 
 def print_eqn_assignment(EQNs: Dict[str, Eqn],
                          EqnAddr: Address,
-                         module_printer=False):
+                         module_printer=False,
+                         cse=True):
     _F_ = iVar('_F_', internal_use=True)
     eqn_declaration = []
     count = 0
@@ -351,7 +353,13 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
                                  list(eqn.SYMBOLS.values()))
                 ))
             else:
-                eqn_declaration.append(Assignment(_F_[eqn_address], eqn.RHS))
+                # a fresh supply of temporaries per equation, so that each
+                # equation prints the text of its module kernel: the printer
+                # orders the terms of a sum by name, and a sum accumulated
+                # in another order is another number
+                temps, rhs = cse_statements(eqn.RHS) if cse else ([], eqn.RHS)
+                eqn_declaration.extend(temps)
+                eqn_declaration.append(Assignment(_F_[eqn_address], rhs))
     return eqn_declaration
 
 

@@ -14,7 +14,8 @@ def print_F(eqs_type: str,
             EqnAddr: Address,
             var_addr: Address,
             PARAM: Dict[str, ParamBase],
-            nstep: int = 0):
+            nstep: int = 0,
+            cse=True):
     fp = print_F_J_prototype(eqs_type,
                              'F_',
                              nstep,
@@ -27,7 +28,8 @@ def print_F(eqs_type: str,
     body.extend(print_trigger(PARAM))
     body.extend(print_eqn_assignment(EQNs,
                                      EqnAddr,
-                                     False))
+                                     False,
+                                     cse=cse))
     temp = iVar('_F_', internal_use=True)
     body.extend([Return(temp)])
     fd = PyFunctionDefinition.from_FunctionPrototype(fp, body)
@@ -40,7 +42,8 @@ def print_J(eqs_type: str,
             var_addr: Address,
             PARAM: Dict[str, ParamBase],
             nstep: int = 0,
-            sparse=False):
+            sparse=False,
+            cse=True):
     fp = print_F_J_prototype(eqs_type,
                              'J_',
                              nstep)
@@ -55,28 +58,34 @@ def print_J(eqs_type: str,
     if not sparse:
         body.append(Assignment(temp, zeros(
             EqnAddr.total_size, var_addr.total_size)))
-        body.extend(print_J_blocks(jac, False))
+        body.extend(print_J_blocks(jac, False, cse))
         body.append(Return(temp))
     else:
         body.extend([Assignment(iVar('row', internal_use=True), SolList()),
                      Assignment(iVar('col', internal_use=True), SolList()),
                      Assignment(iVar('data', internal_use=True), SolList())])
-        body.extend(print_J_blocks(jac, True))
+        body.extend(print_J_blocks(jac, True, cse))
         body.append(Return(coo_2_csc(EqnAddr.total_size, var_addr.total_size)))
     Jd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(Jd, fully_qualified_modules=False)
 
 
-def print_J_blocks(jac: Jac, sparse: bool):
+def print_J_blocks(jac: Jac, sparse: bool, cse=True):
     eqn_declaration = []
     for eqn_name, jbs_row in jac.blocks_sorted.items():
         for var, jb in jbs_row.items():
             eqn_declaration.extend(print_J_block(jb,
-                                                 sparse))
+                                                 sparse,
+                                                 cse))
     return eqn_declaration
 
 
-def print_J_block(jb: JacBlock, sparse: bool) -> List:
+def print_J_block(jb: JacBlock, sparse: bool, cse=True) -> List:
+    """The statements of one block. With ``cse`` a vector or scalar block
+    computes each subexpression it repeats once, into temporaries named
+    from ``_sz_cse_0`` again for every block, so that the block prints the
+    text of its module kernel and the two builds agree to the bit; matrix
+    blocks are printed whole."""
     if sparse:
         match jb.DeriType:
             case 'matrix':
@@ -113,13 +122,24 @@ def print_J_block(jb: JacBlock, sparse: bool) -> List:
                                         SolList(*jb.Value0.tocoo().data)))
                 return stmts
             case 'vector' | 'scalar':
-                return [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
-                        extend(iVar('col', internal_use=True),
-                               SolList(*jb.SpVarAddr.tolist())),
-                        extend(iVar('data', internal_use=True), jb.SpDeriExpr)]
+                temps, rhs = (cse_statements(jb.SpDeriExpr) if cse
+                              else ([], jb.SpDeriExpr))
+                return temps + [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
+                                extend(iVar('col', internal_use=True),
+                                       SolList(*jb.SpVarAddr.tolist())),
+                                extend(iVar('data', internal_use=True), rhs)]
     else:
-        return [AddAugmentedAssignment(iVar('J_', internal_use=True)[jb.DenEqnAddr, jb.DenVarAddr],
-                                       jb.DenDeriExpr)]
+        expr, temps = jb.DenDeriExpr, []
+        if cse and isinstance(expr, Diag):
+            # a vector block prints as ``Diag(expr)``; the elementwise
+            # expression inside is what repeats
+            temps, inner = cse_statements(expr.args[0])
+            if temps:
+                expr = Diag(inner)
+        elif cse:
+            temps, expr = cse_statements(expr)
+        return temps + [AddAugmentedAssignment(iVar('J_', internal_use=True)[jb.DenEqnAddr, jb.DenVarAddr],
+                                               expr)]
 
 
 def print_Hvp(eqs_type: str,
@@ -128,7 +148,8 @@ def print_Hvp(eqs_type: str,
               var_addr: Address,
               PARAM: Dict[str, ParamBase],
               nstep: int = 0,
-              sparse=True):
+              sparse=True,
+              cse=True):
     fp = print_Hvp_prototype(eqs_type,
                              nstep=nstep)
     # initialize temp
@@ -142,13 +163,13 @@ def print_Hvp(eqs_type: str,
     if not sparse:
         body.append(Assignment(temp, zeros(
             EqnAddr.total_size, var_addr.total_size)))
-        body.extend(print_J_blocks(hvp, False))
+        body.extend(print_J_blocks(hvp, False, cse))
         body.append(Return(temp))
     else:
         body.extend([Assignment(iVar('row', internal_use=True), SolList()),
                      Assignment(iVar('col', internal_use=True), SolList()),
                      Assignment(iVar('data', internal_use=True), SolList())])
-        body.extend(print_J_blocks(hvp, True))
+        body.extend(print_J_blocks(hvp, True, cse))
         body.append(Return(coo_2_csc(EqnAddr.total_size, var_addr.total_size)))
     Jd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(Jd, fully_qualified_modules=False)
@@ -158,7 +179,8 @@ def made_numerical(eqs: SymEquations,
                    y: Vars,
                    sparse=False,
                    output_code=False,
-                   make_hvp=False):
+                   make_hvp=False,
+                   cse=True):
     """
     factory method of numerical equations
     """
@@ -171,14 +193,16 @@ def made_numerical(eqs: SymEquations,
                      eqs.a,
                      eqs.var_address,
                      eqs.PARAM,
-                     eqs.nstep)
+                     eqs.nstep,
+                     cse=cse)
     code_J = print_J(eqs.__class__.__name__,
                      eqs.jac,
                      eqs.a,
                      eqs.var_address,
                      eqs.PARAM,
                      eqs.nstep,
-                     sparse)
+                     sparse,
+                     cse=cse)
     code = {'F': code_F, 'J': code_J}
     if make_hvp:
         eqs.hvp = Hvp(eqs.jac)
@@ -188,7 +212,8 @@ def made_numerical(eqs: SymEquations,
                              eqs.var_address,
                              eqs.PARAM,
                              eqs.nstep,
-                             sparse)
+                             sparse,
+                             cse=cse)
         code['HVP'] = code_HVP
     custom_func = dict()
     custom_func.update(parse_trigger_func(eqs.PARAM))

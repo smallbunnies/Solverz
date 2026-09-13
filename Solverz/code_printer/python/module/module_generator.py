@@ -60,8 +60,12 @@ def _has_sparse_in_param_list(PARAM) -> bool:
 def generate_modules(eqs: SymEquations,
                      y,
                      numba=False,
-                     make_hvp=False):
+                     make_hvp=False,
+                     cse=True):
     """Print the code of a module without writing it.
+
+    With ``cse`` each kernel computes every subexpression it repeats once,
+    see ``Solverz/code_printer/python/cse.py``.
 
     Returns a dict with ``code_dict``, ``eqn_type``, ``p``, ``eqn_parameter``
     and ``constant_data_slices``, the ``(start, stop)`` ranges of the
@@ -83,7 +87,7 @@ def generate_modules(eqs: SymEquations,
 
     code_dict = dict()
     # Extract Mat_Mul precompute info first; used by F, inner_F, and sub_inner_F.
-    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs)
+    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse)
     code_dict["sub_inner_F"] = sub_inner_F_codes
     # Precompute architecture: sub_inner_F no longer receives sparse matrices,
     # so all sub-functions can now be @njit (empty no_njit set).
@@ -134,7 +138,8 @@ def generate_modules(eqs: SymEquations,
                       eqs.PARAM,
                       eqs.jac,
                       eqs.nstep,
-                      source_map=source_map)
+                      source_map=source_map,
+                      cse=cse)
     code_dict["J"] = print_J(eqs.__class__.__name__,
                              eqs.eqn_size,
                              eqs.var_address,
@@ -199,7 +204,8 @@ def generate_modules(eqs: SymEquations,
         inner_Hvp = print_inner_Hvp(eqs.var_address,
                                     eqs.PARAM,
                                     eqs.hvp,
-                                    eqs.nstep)
+                                    eqs.nstep,
+                                    cse=cse)
         code_dict["inner_Hvp"] = inner_Hvp['code_inner_Hvp']
         code_dict["sub_inner_Hvp"] = inner_Hvp['code_sub_inner_Hvp']
 
@@ -256,11 +262,12 @@ def render_modules(eqs: SymEquations,
                    name,
                    directory=None,
                    numba=False,
-                   make_hvp=False):
+                   make_hvp=False,
+                   cse=True):
     """
     factory method of numerical equations
     """
-    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp)
+    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp, cse=cse)
     print(f"Rendering python modules!")
     render_as_modules(name,
                       gen['code_dict'],

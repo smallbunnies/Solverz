@@ -58,3 +58,17 @@ class backend:
 def resolve_backend(name=None):
     """An explicit backend name, or the global selection when ``None``."""
     return _check_name(name) if name is not None else _BACKEND.get()
+
+
+_OFF = ('0', 'false', 'no', 'off')
+
+
+def resolve_cse(flag=None):
+    """Whether the printed kernels compute each repeated subexpression once.
+
+    An explicit ``flag`` wins. ``None`` reads ``SOLVERZ_CSE``, which is on
+    unless it is ``0``, ``false``, ``no`` or ``off``.
+    """
+    if flag is not None:
+        return bool(flag)
+    return os.environ.get('SOLVERZ_CSE', '1').strip().lower() not in _OFF

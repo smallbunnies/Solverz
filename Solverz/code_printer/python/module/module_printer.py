@@ -10,6 +10,7 @@ import sympy as sp
 from sympy import Add, Function, IndexedBase, Mul, Number, S
 from Solverz.sym_algebra.functions import transpose
 from Solverz.code_printer.python.utilities import *
+from Solverz.code_printer.python.cse import cse_statements
 from Solverz.code_printer.python.module.mutable_mat_analyzer import (
     analyze_mutable_mat_expr,
     generate_block_function_code,
@@ -128,7 +129,8 @@ def print_Hvp(eqs_type: str,
 def print_inner_Hvp(var_addr: Address,
                     PARAM: Dict[str, ParamBase],
                     hvp: Hvp,
-                    nstep: int = 0):
+                    nstep: int = 0,
+                    cse=True):
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
     param_assignments, param_list = print_param(PARAM)
@@ -157,7 +159,8 @@ def print_inner_Hvp(var_addr: Address,
                 # def inner_Hvp0(v_, t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_Hvp{int(count)}', SymbolsInDeri)
-                body1 = [Return(rhs)]
+                temps, reduced = cse_statements(rhs) if cse else ([], rhs)
+                body1 = [*temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 code_sub_inner_Hvp_blocks.append(pycode(fd1, fully_qualified_modules=False))
                 count += 1
@@ -303,7 +306,8 @@ def print_inner_J(var_addr: Address,
                   PARAM: Dict[str, ParamBase],
                   jac: Jac,
                   nstep: int = 0,
-                  source_map=None):
+                  source_map=None,
+                  cse=True):
     source_map = source_map or {}
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
@@ -497,7 +501,10 @@ def print_inner_J(var_addr: Address,
                 # def inner_J0(t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_J{int(count)}', SymbolsInDeri)
-                body1 = [Return(rhs)]
+                # the arguments come from the whole ``rhs``; the reduced form
+                # and its temporaries read the same symbols
+                temps, reduced = cse_statements(rhs) if cse else ([], rhs)
+                body1 = [*temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 _doc = (f"d({eqn_name})/d({var.name})"
                         f"{format_source(source_map.get(eqn_name))}")
@@ -1378,8 +1385,11 @@ def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info):
     return eqn_declaration
 
 
-def print_sub_inner_F(EQNs: Dict[str, Eqn]):
+def print_sub_inner_F(EQNs: Dict[str, Eqn], cse=True):
     """Generate inner_F0, inner_F1, ... sub-functions, one per equation.
+
+    With ``cse`` each sub-function computes every subexpression it repeats
+    once, into temporaries ahead of its ``return``.
 
     For equations containing Mat_Mul, extract the matrix-vector products and
     replace them with placeholder variables (_sz_mm_0, _sz_mm_1, ...). The
@@ -1440,7 +1450,8 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn]):
         if not eqn.mixed_matrix_vector:
             args = [symbols(v, real=True) for v in eqn.SYMBOLS.keys()]
             fp = FunctionPrototype(real, f'inner_F{count}', args)
-            body = [Return(eqn.RHS)]
+            temps, reduced = cse_statements(eqn.RHS) if cse else ([], eqn.RHS)
+            body = [*temps, Return(reduced)]
             fd = FunctionDefinition.from_FunctionPrototype(fp, body)
             _doc = f"{eqn_name}{format_source(getattr(eqn, 'source', None))}"
             code_blocks.append(_with_docstring(
@@ -1507,7 +1518,10 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn]):
                 ordered_args.append(symbols(ph.name, real=True))
 
         fp = FunctionPrototype(real, f'inner_F{count}', ordered_args)
-        body = [Return(new_rhs)]
+        # ``precompute_info`` keeps ``new_rhs`` whole: the placeholder
+        # classification reads its free symbols
+        temps, reduced = cse_statements(new_rhs) if cse else ([], new_rhs)
+        body = [*temps, Return(reduced)]
         fd = FunctionDefinition.from_FunctionPrototype(fp, body)
         _doc = f"{eqn_name}{format_source(getattr(eqn, 'source', None))}"
         code_blocks.append(_with_docstring(

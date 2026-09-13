@@ -29,7 +29,7 @@ import tempfile
 import numpy as np
 from scipy.sparse import issparse
 
-from Solverz.code_printer.backend import resolve_backend
+from Solverz.code_printer.backend import resolve_backend, resolve_cse
 from Solverz.code_printer.python.inline.inline_printer import made_numerical as _made_numerical_inline
 from Solverz.code_printer.python.module.module_generator import (generate_modules, module_sources,
                                                                 create_python_module)
@@ -42,7 +42,7 @@ _IMPORTED = {}
 
 
 def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
-                   backend=None, name=None, directory=None, jit=True):
+                   backend=None, name=None, directory=None, jit=True, cse=None):
     """The numerical form of ``eqs`` at the initial values ``y``.
 
     Parameters
@@ -69,12 +69,18 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         ``~/.cache/Solverz/models``.
     jit : bool
         Whether the module's kernels are compiled by Numba.
+    cse : bool or None
+        Whether each repeated subexpression of a kernel is computed once,
+        into a temporary ``_sz_cse_<n>``. ``None`` takes ``SOLVERZ_CSE``,
+        on by default. The printed text shrinks by the repetition, and the
+        values agree with the plain printing to rounding, not to the bit.
     """
+    cse = resolve_cse(cse)
     if resolve_backend(backend) == 'inline':
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
-                                      make_hvp=make_hvp)
+                                      make_hvp=make_hvp, cse=cse)
     return _build_module(eqs, y, name=name, directory=directory, jit=jit,
-                         make_hvp=make_hvp, output_code=output_code)
+                         make_hvp=make_hvp, output_code=output_code, cse=cse)
 
 
 def cache_root(directory=None):
@@ -179,8 +185,8 @@ def _import(dirname, location):
     return module
 
 
-def _build_module(eqs, y, name, directory, jit, make_hvp, output_code):
-    gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp)
+def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True):
+    gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp, cse=cse)
     code_dict, eqn_type, p, eqn_param = gen['code_dict'], gen['eqn_type'], gen['p'], gen['eqn_parameter']
     base = module_name(name if name is not None else getattr(eqs, 'name', None))
     _, module_code, _ = module_sources(base, code_dict, eqn_type, eqn_param, modules, jit)
