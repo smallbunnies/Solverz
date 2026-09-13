@@ -285,6 +285,8 @@ set_backend('inline')                             # the rest of the script
 ```
 The environment variable `SOLVERZ_BACKEND` sets the default for a whole process. `made_numerical(sdae, y0, jit=False)` renders the module without Numba, which is the form to debug in.
 
+Both backends compute each repeated subexpression of a kernel once. `sympy.cse` names every subtree that occurs more than once in an expression, and the printed function computes it into a temporary `_sz_cse_<n>` ahead of the statement that uses it, so a Jacobian kernel that repeats a substituted intermediate quantity along every chain-rule path prints once per subtree instead of once per path. The operations are the same, so the values agree with the plain printing to rounding, though not always to the bit, since a sum may be accumulated in another order. `made_numerical(sdae, y0, cse=False)` prints the expressions as they were differentiated, for instance to compare with a module rendered before, and `SOLVERZ_CSE=0` does so for a whole process; `module_printer` takes the same keyword.
+
 If one wants the module as a named package to import from a script, for instance to ship a simulation model, `module_printer` renders it to a directory of one's choice.
 An illustrative example is
 ```python

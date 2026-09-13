@@ -101,6 +101,10 @@ from Solverz import made_numerical, backend, set_backend
 mdl = made_numerical(eqs, y0)                     # default: a Numba module, cached on disk by the model's structure
 mdl = made_numerical(eqs, y0, backend='inline')   # lambdify in this process, no file, no compile, slower to evaluate
 mdl = made_numerical(eqs, y0, jit=False)          # the module without Numba: the form to debug in
+mdl = made_numerical(eqs, y0, cse=False)          # the kernels as differentiated; by default each repeated
+                                                  # subexpression is computed once (SOLVERZ_CSE=0 for the process)
+mdl = made_numerical(eqs, y0, cse=False)          # the kernels as differentiated; by default each repeated
+                                                  # subexpression is computed once (SOLVERZ_CSE=0 for the process)
 with backend('inline'):                           # for a block; set_backend('inline') for the script;
     mdl = made_numerical(eqs, y0)                 # SOLVERZ_BACKEND=inline for the process
 # mdl.F(t, y, p, out=None) → residual (into ``out`` when given); mdl.J(t, y, p) → sparse Jacobian
