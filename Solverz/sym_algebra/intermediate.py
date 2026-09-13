@@ -45,6 +45,8 @@ from sympy import Basic, Derivative, Expr, Idx, Indexed, IndexedBase, S, Sum, Sy
 from sympy.codegen.ast import Assignment
 from sympy.core.cache import cacheit
 from sympy.core.sorting import default_sort_key
+from sympy.printing.numpy import _known_constants_numpy, _known_functions_numpy
+from sympy.printing.pycode import _known_constants_math, _known_functions, _known_functions_math
 
 from Solverz.sym_algebra.functions import MatrixFunction, MatVecMul
 from Solverz.sym_algebra.symbols import (IdxAliasVar, IdxPara, IdxVar, IndexPrinter, Para,
@@ -61,6 +63,13 @@ FORBIDDEN_IN_DEFINITION = (MatrixFunction, MatVecMul, Indexed, IndexedBase, Sum,
 
 #: names the generated kernels assign or receive besides ``Solverz_internal_name``
 _KERNEL_LOCALS = frozenset(Solverz_internal_name) | frozenset({'t', 'out', '_F_size_'})
+#: names the generated kernels call: the module aliases of the printed code
+#: and the functions and constants the SymPy printers emit bare, ``cos``,
+#: ``sqrt``, ``pi``; a definition of that name would shadow them
+_PRINTED_NAMES = (frozenset({'np', 'sps', 'SolCF', 'numpy', 'scipy', 'math', 'builtins', 'range', 'numba'})
+                  | frozenset(_known_functions_numpy.values()) | frozenset(_known_constants_numpy.values())
+                  | frozenset(_known_functions_math.values()) | frozenset(_known_constants_math.values())
+                  | frozenset(_known_functions.values()))
 #: the stage arguments ``y_0, y_1, ...`` of an FDAE kernel
 _FDAE_STAGE = re.compile(r'^y_\d+$')
 #: every helper the code generator emits starts with this
@@ -75,6 +84,8 @@ def check_name(name) -> str:
         raise ValueError(f"Intermediate name {name!r} is not a Python identifier")
     if name in _KERNEL_LOCALS or _FDAE_STAGE.match(name):
         raise ValueError(f"Intermediate name {name!r} is a local of the generated kernels")
+    if name in _PRINTED_NAMES:
+        raise ValueError(f"Intermediate name {name!r} is a module or function the generated kernels call")
     if name.startswith(_RESERVED_PREFIX) or any(name.startswith(p) for p in Solverz_internal_prefixes):
         raise ValueError(f"Intermediate name {name!r} starts with the prefix {_RESERVED_PREFIX!r}, "
                          f"which the code generator reserves for its helpers")
@@ -204,12 +215,18 @@ class Intermediate(Symbol):
     def _xreplace(self, rule):
         if self in rule:
             return rule[self], True
-        for old in rule:
+        # a rule with keys is checked against the definition; a rule that
+        # only answers ``in``, such as the ``Transform`` that ``simplify``
+        # and ``solve`` pass, cannot be, and nothing descends into an atom
+        for old in (rule.keys() if hasattr(rule, 'keys') else ()):
             if isinstance(old, Basic) and self._touches(old):
                 raise NotImplementedError(
                     f"cannot replace {old} inside the definition of Intermediate {self.name!r}; "
                     f"build the intermediate from the replaced expression instead")
         return self, False
+
+    def _sympyrepr(self, printer, **kwargs):
+        return f"Intermediate({self.name!r}, {printer._print(self.expr)})"
 
     def _numpycode(self, printer, **kwargs):
         return self.name

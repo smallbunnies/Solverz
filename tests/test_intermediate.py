@@ -748,3 +748,126 @@ def test_named_rendering_is_byte_stable_across_hash_seeds():
                            text=True, check=True, cwd=os.path.dirname(os.path.dirname(__file__)))
         digests.append(r.stdout.split('SHA ')[1].split()[0])
     assert digests[0] == digests[1]
+
+
+# ----------------------------------------------------------------------
+# after the review of the branch
+# ----------------------------------------------------------------------
+
+def test_a_rule_without_keys_leaves_the_node_alone():
+    """``simplify``, ``solve`` and ``nfloat`` pass a ``Transform`` to
+    ``xreplace``, a mapping that answers ``in`` but has no keys. Iterating it
+    called its filter on the integer 0 and raised from inside SymPy."""
+    x1, x2, k, a, h1, h2 = three_unit_nodes()
+    assert sp.simplify(2 * h1 + h1) == 3 * h1
+    assert sp.nfloat(h1 + 1) == h1 + 1.0
+    with pytest.raises(NotImplementedError, match='definition of Intermediate'):
+        (h1 + 1).xreplace({x1.symbol: 2})
+
+
+@pytest.mark.parametrize('name', ['cos', 'sin', 'sqrt', 'abs', 'pi', 'np', 'sps', 'SolCF', 'range', 'numpy'])
+def test_a_name_the_kernel_calls_is_refused(name):
+    """A definition named ``cos`` shadowed the ``cos`` a Jacobian kernel
+    calls, ``TypeError: 'numpy.ndarray' object is not callable``; one named
+    ``np`` made the kernel's ``np.sin`` an unbound local."""
+    with pytest.raises(ValueError, match='the generated kernels call'):
+        Intermediate(name, Var('x', 1) * 2)
+
+
+def test_srepr_carries_the_definition():
+    from Solverz.sym_algebra.symbols import iVar, Para
+    x1, x2, k, a, h1, h2 = three_unit_nodes()
+    text = sp.srepr(h2)
+    assert text.startswith("Intermediate('h2', ") and "Intermediate('h1', " in text
+    namespace = dict(vars(sp))
+    namespace.update({'Intermediate': Intermediate, 'iVar': iVar, 'Para': Para, 'sin': sin,
+                      'Saturation': Saturation})
+    assert eval(text, namespace) is h2
+
+
+def test_the_compiled_module_carries_the_definitions_of_its_hvp_kernels(tmp_path):
+    """The module backend with Numba on and ``make_hvp=True``: the
+    ``inner_Hvp<n>`` kernels re-assign ``_sz_cse_0`` and compile, F and J
+    agree with the inline build bit for bit, and the Hvp to 1e-14, which is
+    also where the two backends stand on the substituted model."""
+    eqs, y0 = three_unit_dae(True)
+    inline = made_numerical(eqs, y0, backend='inline', make_hvp=True)
+    module = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True)
+    v = np.random.default_rng(1).standard_normal(y0.array.size)
+    for y in points(y0):
+        np.testing.assert_array_equal(_F(inline, eqs, y), _F(module, eqs, y))
+        np.testing.assert_array_equal(_J(inline, eqs, y), _J(module, eqs, y))
+        agree(inline.HVP(0.0, y, inline.p, v).toarray(), module.HVP(0.0, y, module.p, v).toarray(),
+              'compiled Hvp against inline')
+
+
+def timed_model(use_inter):
+    """A time-varying and a triggered parameter read inside a definition:
+    the definition must print after the parameter load and the trigger."""
+    from Solverz import TimeSeriesParam
+    m = Model()
+    m.x = Var('x', [0.5, 1.5])
+    m.pl = TimeSeriesParam('pl', v_series=[1.0, 3.0], time_series=[0.0, 10.0])
+    m.g = Param('g', [1.0, 2.0], triggerable=True, trigger_var=['x'], trigger_fun=lambda x: 2 * x)
+    h = m.pl * m.x ** 2 + m.g * m.x
+    if use_inter:
+        h = Intermediate('h', h)
+    m.f = Ode('f', -h + 1, m.x)
+    return m.create_instance()
+
+
+@pytest.mark.parametrize('backend', ['inline', 'module'])
+def test_a_time_varying_or_triggered_parameter_inside_a_definition(backend, tmp_path):
+    (eqs, y0), (plain, _) = timed_model(True), timed_model(False)
+    kw = {'backend': 'inline'} if backend == 'inline' else {'directory': str(tmp_path), 'jit': False}
+    named = made_numerical(eqs, y0, output_code=True, **kw)[0]
+    ref = made_numerical(plain, y0, **kw)
+    y = np.asarray(y0.array, dtype=float)
+    for t in (0.0, 5.0):
+        agree(np.asarray(ref.F(t, y, ref.p)), np.asarray(named.F(t, y, named.p)), f'{backend} F at t={t}')
+        agree(ref.J(t, y, ref.p).toarray(), named.J(t, y, named.p).toarray(), f'{backend} J at t={t}')
+    assert not np.array_equal(named.J(0.0, y, named.p).toarray(), named.J(5.0, y, named.p).toarray()), \
+        'the time-varying parameter reaches the Jacobian through the definition'
+
+
+def test_a_definition_inside_an_initial_value():
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.k = Param('k', 3.0)
+    h = Intermediate('h', m.k * m.x ** 2)
+    m.y = Var('y', init=h + 1)
+    m.e = Eqn('e', m.y - h - 1)
+    eqs, y0 = m.create_instance()
+    np.testing.assert_allclose(y0['y'], 3.0 * np.array([1.0, 4.0]) + 1)
+    num = made_numerical(eqs, y0, backend='inline')
+    np.testing.assert_allclose(np.asarray(num.F(np.asarray(y0.array, dtype=float), num.p)), 0, atol=1e-15)
+
+
+def test_a_loop_equation_beside_an_intermediate_equation(tmp_path):
+    """The inline residual printer skips a ``LoopEqn`` when it collects the
+    definitions; only the module backend builds one, so the filter is
+    exercised there."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.z = Var('z', [0.0, 0.0])
+    i = Idx('i')
+    xs = sp.IndexedBase('x')
+    m.f = LoopEqn('f', outer_index=i, n_outer=2, body=2 * xs[i] * xs[i] - xs[i], var_map={'x': m.x})
+    h = Intermediate('h', sin(m.x) + 1)
+    m.g = Eqn('g', m.z - h)
+    eqs, y0 = m.create_instance()
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path), jit=False, output_code=True)
+    assert 'for ' in code['F'] and len(defines(kernel(code['F'], 'inner_F', 'g'), 'h')) == 1
+    y = np.array([1.0, 2.0, 0.0, 0.0])
+    np.testing.assert_allclose(np.asarray(num.F(y, num.p)), np.r_[2 * y[:2] ** 2 - y[:2], -np.sin(y[:2]) - 1])
+
+
+def test_cse_off_on_the_module_backend(tmp_path):
+    eqs, y0 = three_unit_dae(True)
+    fast = made_numerical(eqs, y0, directory=str(tmp_path / 'on'), jit=False, output_code=True)
+    plain, code = made_numerical(eqs, y0, directory=str(tmp_path / 'off'), jit=False, cse=False, output_code=True)
+    assert '_sz_cse_' not in code['F'] and '_sz_cse_' not in code['J']
+    assert len(defines(kernel(code['J'], 'inner_J', 'd(f1)/d(x1)'), 'h2_d_x1')) == 1
+    for y in points(y0):
+        agree(_F(fast[0], eqs, y), _F(plain, eqs, y), 'module F, cse on against off')
+        agree(_J(fast[0], eqs, y), _J(plain, eqs, y), 'module J, cse on against off')
