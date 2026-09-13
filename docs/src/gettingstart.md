@@ -287,6 +287,8 @@ The environment variable `SOLVERZ_BACKEND` sets the default for a whole process.
 
 Both backends compute each repeated subexpression of a kernel once. `sympy.cse` names every subtree that occurs more than once in an expression, and the printed function computes it into a temporary `_sz_cse_<n>` ahead of the statement that uses it, so a Jacobian kernel that repeats a substituted intermediate quantity along every chain-rule path prints once per subtree instead of once per path. The operations are the same, so the values agree with the plain printing to rounding, though not always to the bit, since a sum may be accumulated in another order. `made_numerical(sdae, y0, cse=False)` prints the expressions as they were differentiated, for instance to compare with a module rendered before, and `SOLVERZ_CSE=0` does so for a whole process; `module_printer` takes the same keyword.
 
+A quantity that a model uses in several equations can be declared once as `Intermediate(name, expr)` instead of being written as a Python local and substituted into each of them. The differentiation then keeps it as one node, so a derivative reads the named quantity and its named derivative rather than a copy of the whole expression per chain-rule path, and every kernel prints the definitions it needs once, in dependency order, ahead of its `return`. See {ref}`Named Intermediates <intermediate>` for the rules a definition must satisfy, for the measurements of the printed text and of the differentiation time, and for the one effect on the sparsity pattern.
+
 If one wants the module as a named package to import from a script, for instance to ship a simulation model, `module_printer` renders it to a directory of one's choice.
 An illustrative example is
 ```python
