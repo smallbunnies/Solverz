@@ -15,6 +15,7 @@ from Solverz.equation.eqn import Eqn, Ode, EqnDiff, LoopEqn, LoopEqnDiff
 from Solverz.equation.param import ParamBase, Param, IdxParam, TimeSeriesParam
 from Solverz.sym_algebra.symbols import iVar, idx, IdxVar, Para, iAliasVar
 from Solverz.sym_algebra.functions import Slice, Mat_Mul, Diag, SpDiag
+from Solverz.sym_algebra.intermediate import Intermediate, all_intermediates
 from Solverz.variable.variables import Vars
 from Solverz.utilities.address import Address, combine_Address
 from Solverz.utilities.type_checker import is_integer
@@ -45,6 +46,8 @@ class Equations:
         self.jac_element_address = Address()
         self.jac: Jac = Jac()
         self.nstep = 0
+        # name -> node, over every equation and every derivative added so far
+        self._intermediates: Dict[str, Intermediate] = dict()
 
         if isinstance(eqn, Eqn):
             eqn = [eqn]
@@ -79,6 +82,35 @@ class Equations:
                 self.PARAM[symbol_.name] = IdxParam(symbol_.name, value=symbol_.value)
 
         self.EQNs[eqn.name].derive_derivative()
+        self._register_intermediates(eqn)
+
+    def _register_intermediates(self, eqn: Eqn):
+        """Record the intermediates of the equation and of its derivatives.
+
+        A name is the local variable of a kernel, and the inline ``F_``
+        prints every equation into one function, so across the system a name
+        can neither be bound to two definitions nor name a variable or
+        parameter, also one that only another equation reads.
+        """
+        nodes = all_intermediates([eqn.RHS] + [d.RHS for d in eqn.derivatives.values()])
+        for node in nodes:
+            known = self._intermediates.get(node.name)
+            if known is not None and known != node:
+                raise ValueError(
+                    f"Intermediate {node.name!r} of equation {eqn.name!r} is bound to another "
+                    f"definition by an earlier equation: {node.expr} against {known.expr}")
+            self._intermediates[node.name] = node
+        clash = sorted(set(self._intermediates) & set(self.SYMBOLS))
+        if clash:
+            raise ValueError(
+                f"Intermediate name(s) {clash} are also names of variables or parameters of "
+                f"the system (equation {eqn.name!r})")
+
+    @property
+    def intermediates(self) -> List[Intermediate]:
+        """The ``Intermediate`` nodes of every equation and every derivative,
+        each once, in dependency order."""
+        return list(self._intermediates.values())
 
     def assign_eqn_var_address(self, *args):
         pass

@@ -8,6 +8,7 @@ from Solverz.equation.eqn import Eqn, Ode
 from Solverz.utilities.address import Address
 from Solverz.variable.variables import Vars
 from Solverz.variable.ssymbol import Var, AliasVar
+from Solverz.sym_algebra.intermediate import Intermediate
 from Solverz.num_api.Array import Array
 from Solverz.utilities.miscellaneous import rearrange_list
 
@@ -19,6 +20,7 @@ class Model:
         self.var_dict: Dict[str, Var] = dict()
         self.param_dict = dict()
         self.alias_dict = dict()
+        self.inter_dict: Dict[str, Intermediate] = dict()
 
     def init_var(self, name):
         init_func = Eqn(f'init_func_{name}', self.var_dict[name].init)
@@ -62,6 +64,8 @@ class Model:
                 nstep = 1 if nstep is None else nstep
                 self.alias_dict[key] = value
                 nstep = np.max([nstep, value.step])
+            elif isinstance(value, Intermediate):
+                self.inter_dict[key] = value
             else:
                 # IndexSet attributes carry an auxiliary 1-D int Param
                 # that the generated kernel needs whenever the body
@@ -92,6 +96,20 @@ class Model:
         for name, param in self.param_dict.items():
             if isinstance(param, ParamBase):
                 eqs.param_initializer(name, param)
+
+        # an intermediate is a local variable of the generated kernels, so
+        # its name can be that of no variable, parameter or alias, also one
+        # that no equation reads
+        taken = set()
+        for d in (self.var_dict, self.param_dict, self.alias_dict):
+            taken.update(d)
+            taken.update(getattr(v, 'name', k) for k, v in d.items())
+        taken.update(eqs.PARAM)
+        named = {n.name for n in eqs.intermediates} | {n.name for n in self.inter_dict.values()}
+        clash = sorted(named & taken)
+        if clash:
+            raise ValueError(f"Intermediate name(s) {clash} are also names of variables, "
+                             f"parameters or aliases of the model")
 
         a = Address()
         # initialize variables and assign the addresses
@@ -130,7 +148,7 @@ class Model:
     def add(self, m):
         if isinstance(m, Model):
             self._merge_with_collision_check(m.__dict__)
-        elif isinstance(m, (Var, ParamBase, Eqn, Ode)):
+        elif isinstance(m, (Var, ParamBase, Eqn, Ode, Intermediate)):
             self._merge_with_collision_check({m.name: m})
         elif isinstance(m, dict):
             self._merge_with_collision_check(m)
