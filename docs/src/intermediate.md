@@ -67,7 +67,7 @@ An equation lists the nodes its right-hand side reads as `Eqn.intermediates`, an
 
 ## The rules
 
-The name becomes the local variable of every kernel that reads the node, so it must be a Python identifier that no generated kernel already binds. The internal names such as `y_`, `p_`, `row` and `data`, the names `t`, `out` and `_F_size_`, the stage arguments `y_<n>` of a finite-difference kernel, and every name starting with the reserved prefix `_sz_` are refused at construction.
+The name becomes the local variable of every kernel that reads the node, so it must be a Python identifier that no generated kernel already binds. The internal names such as `y_`, `p_`, `row` and `data`, the names `t`, `out` and `_F_size_`, the stage arguments `y_<n>` of a finite-difference kernel, and every name starting with the reserved prefix `_sz_` are refused at construction. So are the modules and functions the printed kernels call, namely the aliases `np`, `sps` and `SolCF` and the functions and constants the SymPy printers emit bare, such as `cos`, `sqrt`, `abs` and `pi`, since a definition of that name would shadow the call.
 
 For the same reason a name may be neither a variable nor a parameter of the system. This holds even when the clashing variable or parameter is read only by another equation, since the inline `F_` prints every equation of the system into one function. `Eqn` refuses a clash inside one equation, the equation system refuses a clash across equations, and `create_instance` refuses a name that is also a variable, parameter or alias of the model.
 

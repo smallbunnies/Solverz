@@ -105,7 +105,7 @@ m.g = Eqn('g', m.y - h2)                                      # the same node, r
 ```
 
 **Rules for a definition**
-- The name becomes a local variable of every kernel, so it must be a Python identifier that no kernel binds. `t`, `out`, `row`, `data`, `y_`, `p_`, `_F_size_`, the FDAE stage arguments `y_<n>` and every `_sz_` prefix are refused, and so is a name that is also a variable or parameter of the model, including one that only another equation reads.
+- The name becomes a local variable of every kernel, so it must be a Python identifier that no kernel binds. `t`, `out`, `row`, `data`, `y_`, `p_`, `_F_size_`, the FDAE stage arguments `y_<n>`, every `_sz_` prefix and the names the kernels call, `np`, `SolCF`, `cos`, `sqrt` and the like, are refused, and so is a name that is also a variable or parameter of the model, including one that only another equation reads.
 - One name is bound to one definition across the whole system. Two equations that build the same name from the same definition share one node, and two different definitions under one name are refused.
 - A definition is elementwise. It may hold no `Mat_Mul`, `Diag`, `SpDiag`, `transpose`, `Indexed`, `Sum` or `Idx` and no `dim=2` `Param`, an equation that holds `Mat_Mul` beside an intermediate raises `NotImplementedError`, and a `LoopEqn` body may hold none.
 - Never `subs` or `xreplace` into a definition. It raises `NotImplementedError`. Build the intermediate from the substituted expression instead. Replacing the node itself is allowed.
@@ -292,7 +292,8 @@ m.x = Var('x', [0.0, 0.0])
 m.A = Param('A', csc_array, dim=2, sparse=True)
 m.b = Param('b', [1.0, 2.0])
 m.eq = Eqn('eq', Mat_Mul(m.A, m.x) - m.b)
-m.h = Intermediate('h', sin(m.x) * m.b)                              # one node for a quantity several equations read
+m.h = Intermediate('h', sin(m.x) * m.b)                              # one node for a quantity several equations read;
+m.eq2 = Eqn('eq2', m.x ** 2 - m.h)                                   # read it from elementwise equations, never beside Mat_Mul
 eqs, y0 = m.create_instance()
 
 # === COMPILE ===
