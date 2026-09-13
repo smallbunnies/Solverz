@@ -23,8 +23,9 @@ but SymPy walks the arguments of every ``Function`` in ``has``, ``atoms``,
 ``xreplace``, ``sort_key`` and, above all, in the ``replace`` epilogue of
 ``Derivative.__new__``, which runs after every ``diff``; a chain of six
 such nodes then differentiated in 1.3 s and one of eight more slowly than
-the inlined tree it replaces. Nothing descends into an atom: the chain of
-eight differentiates in 3 ms and one of 32 in 29 ms.
+the inlined tree it replaces. Nothing descends into an atom: with the
+SymPy caches cleared, a chain of 8 differentiates in 25 ms, one of 32 in
+101 ms and one of 128 in 401 ms, linear in the depth.
 
 Three consequences of being an atom are guarded here. ``free_symbols``
 returns the free symbols of the definition, never the name, so that
@@ -170,15 +171,25 @@ class Intermediate(Symbol):
     def _eval_derivative(self, s):
         if s in self._deriv:
             return self._deriv[s]
-        d = self.expr.diff(s)
-        if d == 0:
-            r = S.Zero
-        elif not (any(isinstance(f, VARIABLES) for f in d.free_symbols) or direct_children(d)):
-            r = d  # a parameter-only or numeric derivative stays a constant slice
-        else:
-            r = Intermediate(f'{self.name}_d_{sanitize_var(s)}', d)
+        # The derivative of a definition reaches every intermediate it reads,
+        # so the descendants are differentiated first, deepest first: the
+        # recursion below then stops at the memo of each child, and the
+        # Python stack does not grow with the depth of a chain. With the
+        # SymPy caches cleared, a chain of 32 overflowed the stack.
+        for node in all_intermediates([self.expr]):
+            if s not in node._deriv:
+                node._deriv[s] = node._derivative(s)
+        r = self._derivative(s)
         self._deriv[s] = r
         return r
+
+    def _derivative(self, s):
+        d = self.expr.diff(s)
+        if d == 0:
+            return S.Zero
+        if not (any(isinstance(f, VARIABLES) for f in d.free_symbols) or direct_children(d)):
+            return d  # a parameter-only or numeric derivative stays a constant slice
+        return Intermediate(f'{self.name}_d_{sanitize_var(s)}', d)
 
     def _touches(self, old) -> bool:
         return bool(self.expr.has(old)) or bool(getattr(old, 'free_symbols', set()) & self._free)

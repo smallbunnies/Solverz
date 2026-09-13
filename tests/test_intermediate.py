@@ -161,6 +161,23 @@ def test_statements_come_once_each_in_dependency_order():
     assert all_intermediates([h2]) == [h1, h2] and all_intermediates([h1, h2]) == [h1, h2]
 
 
+def test_a_deep_chain_differentiates_without_growing_the_stack():
+    """The derivative of a definition reaches every intermediate it reads,
+    so the descendants are differentiated first, deepest first, and the
+    recursion stops at the memo of each child. With the SymPy caches
+    cleared, so that no memo is warm, a chain of 32 overflowed the stack
+    before this order was imposed; 128 is well past that."""
+    sp.core.cache.clear_cache()
+    x = Var('x', [0.3])
+    h = x
+    for i in range(1, 129):
+        h = Intermediate(f'h{i}', sin(h) * h + h ** 2 / (1 + h ** 2))
+    d = h.diff(x.symbol)
+    assert d.name == 'h128_d_x'
+    stmts, (reduced,) = intermediate_statements([d])
+    assert len(stmts) == 2 * 128 - 1 and str(reduced) == 'h128_d_x'
+
+
 def test_two_definitions_of_one_name_or_a_reserved_name_raise_at_print_time():
     x1, x2, k, a, h1, h2 = three_unit_nodes()
     other = Intermediate('h1', sin(x1) * x2)
