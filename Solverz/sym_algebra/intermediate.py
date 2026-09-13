@@ -1,0 +1,297 @@
+"""A named elementwise sub-expression that Solverz keeps as one node.
+
+An intermediate quantity that a model writes as a Python local and uses in
+several equations is substituted into each of them. SymPy holds a tree, not
+a graph, so the chain rule copies the substituted expression along every
+path of every derivative, and the Jacobian kernels of a model with a few
+chained intermediates print tens of kilobytes each. Print-time ``cse``
+(``Solverz/code_printer/python/cse.py``) recovers the copies inside one
+kernel, after the differentiation has paid for them.
+
+``Intermediate(name, expr)`` keeps ``expr`` as ONE node through
+construction, differentiation and printing. The residual and every Jacobian
+block are expressed in terms of the named intermediates and of their
+derivatives, which are themselves named intermediates, and a kernel prints
+the definitions it needs once, in dependency order, ahead of its
+``return``. This is forward-mode differentiation on the expression graph.
+The DAE gains no unknown, no row and no initial value, and its sparsity
+pattern is the true dependency pattern.
+
+The node is a ``Symbol`` subclass, an atom, with the definition as
+metadata. A ``Function`` node with ``(name, expr)`` as arguments works too,
+but SymPy walks the arguments of every ``Function`` in ``has``, ``atoms``,
+``xreplace``, ``sort_key`` and, above all, in the ``replace`` epilogue of
+``Derivative.__new__``, which runs after every ``diff``; a chain of six
+such nodes then differentiated in 1.3 s and one of eight more slowly than
+the inlined tree it replaces. Nothing descends into an atom: the chain of
+eight differentiates in 3 ms and one of 32 in 29 ms.
+
+Three consequences of being an atom are guarded here. ``free_symbols``
+returns the free symbols of the definition, never the name, so that
+``Eqn.SYMBOLS`` and ``derive_derivative`` see the true variables. A
+substitution into the definition, by ``subs`` or ``xreplace``, raises
+``NotImplementedError`` instead of leaving a stale definition in silence.
+A definition may hold no matrix or indexed node, because ``has(Mat_Mul)``
+and the ``LoopEqn`` body rewriter cannot look inside an atom.
+"""
+from __future__ import annotations
+
+import keyword
+import re
+from typing import Dict, Iterable, List, Sequence, Tuple
+
+from sympy import Basic, Derivative, Expr, Idx, Indexed, IndexedBase, S, Sum, Symbol, sympify
+from sympy.codegen.ast import Assignment
+from sympy.core.cache import cacheit
+from sympy.core.sorting import default_sort_key
+
+from Solverz.sym_algebra.functions import MatrixFunction, MatVecMul
+from Solverz.sym_algebra.symbols import (IdxAliasVar, IdxPara, IdxVar, IndexPrinter, Para,
+                                         Solverz_internal_name, Solverz_internal_prefixes,
+                                         iAliasVar, iVar)
+from Solverz.variable.ssymbol import sSym2Sym
+
+#: the symbols a derivative may depend on and still be a Jacobian kernel
+VARIABLES = (iVar, IdxVar, iAliasVar, IdxAliasVar)
+
+#: node types a definition may not hold: an atom hides them from
+#: ``has(Mat_Mul)``, ``has(Diag)`` and the ``LoopEqn`` body rewriter
+FORBIDDEN_IN_DEFINITION = (MatrixFunction, MatVecMul, Indexed, IndexedBase, Sum, Idx, Derivative)
+
+#: names the generated kernels assign or receive besides ``Solverz_internal_name``
+_KERNEL_LOCALS = frozenset(Solverz_internal_name) | frozenset({'t', 'out', '_F_size_'})
+#: the stage arguments ``y_0, y_1, ...`` of an FDAE kernel
+_FDAE_STAGE = re.compile(r'^y_\d+$')
+#: every helper the code generator emits starts with this
+_RESERVED_PREFIX = '_sz_'
+
+
+def check_name(name) -> str:
+    """The name, if it can be the local variable of a generated kernel."""
+    if isinstance(name, Symbol):
+        name = name.name
+    if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+        raise ValueError(f"Intermediate name {name!r} is not a Python identifier")
+    if name in _KERNEL_LOCALS or _FDAE_STAGE.match(name):
+        raise ValueError(f"Intermediate name {name!r} is a local of the generated kernels")
+    if name.startswith(_RESERVED_PREFIX) or any(name.startswith(p) for p in Solverz_internal_prefixes):
+        raise ValueError(f"Intermediate name {name!r} starts with the prefix {_RESERVED_PREFIX!r}, "
+                         f"which the code generator reserves for its helpers")
+    return name
+
+
+def check_definition(name: str, expr) -> Expr:
+    """The definition, if it is an elementwise expression."""
+    if not isinstance(expr, Expr):
+        raise TypeError(f"the definition of Intermediate {name!r} must be an expression, "
+                        f"not {type(expr).__name__}")
+    kinds = sorted({type(n).__name__ for n in expr.atoms(*FORBIDDEN_IN_DEFINITION)})
+    if kinds:
+        raise ValueError(f"the definition of Intermediate {name!r} holds {', '.join(kinds)}; "
+                         f"an intermediate is elementwise, and an atom hides such a node from the "
+                         f"matrix calculus and the LoopEqn rewriter")
+    for s in expr.free_symbols:
+        if isinstance(s, (Para, IdxPara)) and s.dim == 2:
+            raise ValueError(f"the definition of Intermediate {name!r} holds the matrix parameter "
+                             f"{getattr(s, 'name0', s.name)!r}; an intermediate is elementwise")
+    return expr
+
+
+def sanitize_var(s) -> str:
+    """The part of a derivative's name that says what it is a derivative by.
+
+    ``x`` gives ``x``; an indexed variable keeps its index, ``x[0]`` gives
+    ``x_i0``, ``x[1:3]`` gives ``x_s1_3``, ``x[:3]`` gives ``x_s_3`` and
+    ``x[-1]`` gives ``x_im1``, so that the derivatives by two slices of one
+    variable are two names.
+    """
+    if isinstance(s, (IdxVar, IdxAliasVar)):
+        index = s.index
+        if isinstance(index, slice):
+            tag = 's' + '_'.join('' if v is None else str(v)
+                                 for v in (index.start, index.stop, index.step)).rstrip('_')
+        else:
+            tag = 'i' + IndexPrinter(index)
+        return f"{s.name0}_{re.sub(r'[^0-9A-Za-z_]', '_', tag.replace('-', 'm'))}"
+    return str(getattr(s, 'name', s))
+
+
+class Intermediate(Symbol):
+    """``Intermediate(name, expr)``: a named elementwise sub-expression.
+
+    The node is an atom to SymPy and carries ``expr``, its definition, as
+    metadata. Two constructions with an equal name and definition return the
+    same object, so a copied or pickled node equals the original and
+    ``atoms`` and ``==`` see one node.
+
+    ``free_symbols`` is that of the definition. ``diff`` applies the chain
+    rule to the definition and returns a new node ``<name>_d_<var>``, or the
+    plain derivative when it holds neither a variable nor an intermediate,
+    so that a parameter-only or numeric derivative stays a constant slice of
+    the Jacobian, or zero. ``subs`` and ``xreplace`` into the definition
+    raise. The printers emit the name only, since each kernel prints the
+    definition once ahead of its use.
+    """
+    is_real = True
+    _iterable = False  # sp.lambdify gets into an infinite loop otherwise
+    _diff_wrt = False  # nothing is differentiated by an intermediate
+
+    def __new__(cls, name, expr):
+        name = check_name(name)
+        expr = check_definition(name, sympify(sSym2Sym(expr)))
+        return cls._make(name, expr)
+
+    @staticmethod
+    @cacheit
+    def _make(name: str, expr: Expr):
+        # Not through Symbol.__new__, whose cache is keyed on the name alone;
+        # cacheit on (name, expr) returns one object for equal arguments.
+        obj = Symbol.__xnew__(Intermediate, name)
+        obj.expr = expr
+        obj._free = frozenset(expr.free_symbols)
+        obj._deriv = {}
+        return obj
+
+    def _hashable_content(self):
+        return super()._hashable_content() + (self.expr,)
+
+    def __getnewargs_ex__(self):
+        return (self.name, self.expr), {}
+
+    @property
+    def free_symbols(self):
+        return set(self._free)
+
+    def _eval_derivative_n_times(self, s, n):
+        # AtomicExpr's version returns Piecewise((self, Eq(n, 0)), (0, True))
+        # without ever calling _eval_derivative
+        return Basic._eval_derivative_n_times(self, s, n)
+
+    def _eval_derivative(self, s):
+        if s in self._deriv:
+            return self._deriv[s]
+        d = self.expr.diff(s)
+        if d == 0:
+            r = S.Zero
+        elif not (any(isinstance(f, VARIABLES) for f in d.free_symbols) or direct_children(d)):
+            r = d  # a parameter-only or numeric derivative stays a constant slice
+        else:
+            r = Intermediate(f'{self.name}_d_{sanitize_var(s)}', d)
+        self._deriv[s] = r
+        return r
+
+    def _touches(self, old) -> bool:
+        return bool(self.expr.has(old)) or bool(getattr(old, 'free_symbols', set()) & self._free)
+
+    def _eval_subs(self, old, new):
+        if self._touches(old):
+            raise NotImplementedError(
+                f"cannot substitute {old} into the definition of Intermediate {self.name!r}; "
+                f"build the intermediate from the substituted expression instead")
+        return None
+
+    def _xreplace(self, rule):
+        if self in rule:
+            return rule[self], True
+        for old in rule:
+            if isinstance(old, Basic) and self._touches(old):
+                raise NotImplementedError(
+                    f"cannot replace {old} inside the definition of Intermediate {self.name!r}; "
+                    f"build the intermediate from the replaced expression instead")
+        return self, False
+
+    def _numpycode(self, printer, **kwargs):
+        return self.name
+
+    def _pythoncode(self, printer, **kwargs):
+        return self.name
+
+    def _lambdacode(self, printer, **kwargs):
+        return self.name
+
+
+def direct_children(expr) -> set:
+    """The intermediates ``expr`` holds directly; an atom is never descended
+    into, so these are exactly the direct children."""
+    return expr.atoms(Intermediate) if isinstance(expr, Basic) else set()
+
+
+def _by_name(node: Intermediate):
+    return node.name, default_sort_key(node.expr)
+
+
+def all_intermediates(exprs: Iterable) -> List[Intermediate]:
+    """Every intermediate the expressions need, transitively, each once, in
+    dependency order: a definition comes after the definitions it reads.
+    Children are visited in name order, so the order is the same in every
+    process."""
+    roots = set()
+    for e in exprs:
+        roots |= direct_children(e)
+    order, done, active = [], set(), set()
+    stack = [(node, False) for node in sorted(roots, key=_by_name, reverse=True)]
+    while stack:
+        node, expanded = stack.pop()
+        if node in done:
+            continue
+        if expanded:
+            done.add(node)
+            active.discard(node)
+            order.append(node)
+            continue
+        if node in active:
+            continue
+        active.add(node)
+        stack.append((node, True))
+        for child in sorted(direct_children(node.expr), key=_by_name, reverse=True):
+            if child not in done:
+                stack.append((child, False))
+    return order
+
+
+def intermediate_statements(exprs: Sequence, reserved: Iterable[str] = ()) -> Tuple[List[Assignment], list]:
+    """``(assignments, reduced)``: one ``Assignment`` per intermediate the
+    expressions need, in dependency order and each once, and the expressions
+    with their intermediates replaced by plain symbols of the same names.
+
+    Raises ``ValueError`` when two distinct nodes carry one name, since the
+    name is the local variable of the kernel, and when a name is among
+    ``reserved``, the symbols of the kernel. An expression without
+    intermediates is returned as it is.
+    """
+    order = all_intermediates(exprs)
+    by_name: Dict[str, List[Intermediate]] = {}
+    for node in order:
+        by_name.setdefault(node.name, []).append(node)
+    dup = sorted(k for k, v in by_name.items() if len(v) > 1)
+    if dup:
+        raise ValueError(f"Intermediate name(s) {dup} are bound to more than one definition in one kernel")
+    clash = sorted(set(by_name) & set(reserved))
+    if clash:
+        raise ValueError(f"Intermediate name(s) {clash} collide with a variable or parameter of the kernel")
+    alias = {node: Symbol(node.name, real=True) for node in order}
+    stmts = [Assignment(alias[node], _reduce(node.expr, alias)) for node in order]
+    return stmts, [_reduce(e, alias) for e in exprs]
+
+
+def _reduce(expr, alias):
+    children = direct_children(expr)
+    if not children:
+        return expr
+    return expr.xreplace({c: alias[c] for c in children})
+
+
+def symbol_names(exprs: Iterable) -> set:
+    """The names of the variables and parameters the expressions read, as
+    ``Eqn.SYMBOLS`` keys them: an indexed symbol by its base name."""
+    names = set()
+    for e in exprs:
+        if not isinstance(e, Basic):
+            continue
+        for s in e.free_symbols:
+            if isinstance(s, (IdxVar, IdxPara, IdxAliasVar)):
+                names.add(s.name0)
+                names.update(s.SymInIndex)
+            elif isinstance(s, Symbol):
+                names.add(s.name)
+    return names
