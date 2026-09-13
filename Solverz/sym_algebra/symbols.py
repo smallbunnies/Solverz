@@ -103,7 +103,7 @@ def IndexKey(index) -> Basic:
     raise TypeError(f"Unsupported idx type {type(index)}")
 
 
-Solverz_internal_name = ['y_', 'F_', 'F__' 'p_', 'J_', 'p__'
+Solverz_internal_name = ['y_', 'F_', 'F__', 'p_', 'J_', 'p__',
                          'row', 'col', 'data', '_F_', 'data_', 'Hvp_', 'v_', 'row_hvp', 'col_hvp', 'data_hvp',
                          '_data_', '_data_hvp']
 
