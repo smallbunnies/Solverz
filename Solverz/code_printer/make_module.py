@@ -13,7 +13,7 @@ class module_printer:
                  lang='python',
                  make_hvp=False,
                  directory=None,
-                 jit=False):
+                 jit=True):
         self.name = name
         self.lang = lang
         self.mdl = mdl

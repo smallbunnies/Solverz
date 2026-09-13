@@ -15,7 +15,7 @@ Solverz is a Python library for symbolic modeling + high-performance numerical s
 | **DAE** (Differential-Algebraic Equations) | $M\dot{y} = F(t, y, p)$ | Dynamics with algebraic constraints (power systems, IES) |
 | **FDAE** (Finite-Difference Algebraic Equations) | $0 = F(t, y, p, y_0)$ | PDE method-of-characteristics, MPC, fixed-step time stepping |
 
-The user describes the model **symbolically** (sympy-flavored equations on `Var`, `Param`, `Eqn`, `Ode`), and Solverz generates either inline lambdified callables or a Numba-jit-compiled Python module. It provides built-in Newton / Rosenbrock / BDF solvers, but the generated `F(y, p)` and `J(y, p)` interfaces also let users plug in scipy or custom solvers.
+The user describes the model **symbolically** (sympy-flavored equations on `Var`, `Param`, `Eqn`, `Ode`), and Solverz generates a Numba-compiled Python module, cached by the structure of the model, or inline lambdified callables on request. It provides built-in Newton / Rosenbrock / BDF solvers, but the generated `F(y, p)` and `J(y, p)` interfaces also let users plug in scipy or custom solvers.
 
 **Authoritative URLs** (always link these, never `*.readthedocs.io`):
 - Reference docs: <https://docs.solverz.org/>
@@ -94,64 +94,40 @@ eqs, y0 = m.create_instance()                 # 5. compile to symbolic IR
 
 Two paths:
 
-```dot
-digraph compile {
-    rankdir=LR;
-    inline [label="made_numerical()\ninline / lambdify", shape=box];
-    module [label="module_printer().render()\nfile-based + Numba @njit", shape=box];
-    use1 [label="prototype\ndebug\nsmall problem\nsingle run", shape=ellipse, style=dashed];
-    use2 [label="production\nrepeated solves\nlarge problem\nperformance-critical", shape=ellipse, style=dashed];
-    inline -> use1;
-    module -> use2;
-}
-```
-
-#### Inline mode — `made_numerical`
+One entry point, two backends:
 
 ```python
-from Solverz import made_numerical
-mdl = made_numerical(eqs, y0,
-                     sparse=True,           # Sparse Jacobian (almost always True)
-                     output_code=False,     # Set True to return generated source as a string
-                     make_hvp=False)        # Set True if you'll use sicnm
-# mdl.F(y, p) → residual vector
-# mdl.J(y, p) → Jacobian (sparse if sparse=True)
-# mdl.p       → dict of parameter values, mutate at runtime via mdl.p['name'] = ...
+from Solverz import made_numerical, backend, set_backend
+mdl = made_numerical(eqs, y0)                     # default: a Numba module, cached on disk by the model's structure
+mdl = made_numerical(eqs, y0, backend='inline')   # lambdify in this process, no file, no compile, slower to evaluate
+mdl = made_numerical(eqs, y0, jit=False)          # the module without Numba: the form to debug in
+with backend('inline'):                           # for a block; set_backend('inline') for the script;
+    mdl = made_numerical(eqs, y0)                 # SOLVERZ_BACKEND=inline for the process
+# mdl.F(t, y, p, out=None) → residual (into ``out`` when given); mdl.J(t, y, p) → sparse Jacobian
+# mdl.p → dict of parameter values, mutate at runtime via mdl.p['name'] = ...
 ```
 
-When to use: prototyping, debugging, models that change between runs, anything where you don't want to write files to disk.
+The module backend prints the model as a package with `@njit` kernels under `SOLVERZ_CACHE_DIR`, else `~/.cache/Solverz/models`. The module depends on the model's structure only (the printed source, the mass matrix, the Jacobian pattern, the values of constant matrix parameters), so a model of the same structure built again, with other scalar parameter values or initial values, in this or a later process, reuses it: no file is written and the Numba compile is paid once per structure per machine. Measured on a two-state model: the first process compiles for about 1.1 s, a later process builds in 88 ms (Numba loads its cache), and the inline build takes 1 ms. So `backend='inline'` is the choice for many tiny throwaway models in one process; the module backend for anything evaluated more than a few hundred times.
 
-To inspect the generated code:
-```python
-mdl, code = made_numerical(eqs, y0, sparse=True, output_code=True)
-print(code['F'])  # the F_(y_, p_) function
-print(code['J'])  # the J_(y_, p_) function
-```
+`LoopEqn` models build only with the module backend. `output_code=True` returns the printed code with either backend (`code['F']`, `code['J']`, and `code['module']` for the module backend).
 
-#### Module printer mode — `module_printer`
+#### Module printer — `module_printer`
+
+To ship a model as a named package in a directory of your choice:
 
 ```python
 from Solverz import module_printer
 printer = module_printer(eqs, y0,
                          name='mymodel',
                          directory='./codegen',
-                         jit=True,         # Numba @njit on inner functions
+                         jit=True,         # the default; jit=False renders plain Python
                          make_hvp=True)    # Optional: also generate Hessian-vector product (for sicnm)
-printer.render()                            # Writes ./codegen/mymodel/{num_func.py, param.py, setting.pkl, __init__.py}
+printer.render()                            # Writes ./codegen/mymodel/{num_func.py, dependency.py, param_and_setting.pkl, __init__.py}
 
-# Re-import without going through the symbolic layer at all:
-from codegen.mymodel import mdl, y as y0
-# mdl.F(y, p)  → residual vector
-# mdl.J(y, p)  → Jacobian (sparse if sparse=True at render)
-# mdl.HVP(...) → Hessian-vector product (only if make_hvp=True)
-# mdl.p        → parameter dict, mutable at runtime via mdl.p['name'] = ...
+from codegen.mymodel import mdl, y as y0    # re-import without the symbolic layer
 ```
 
-When to use: production, repeated solves, large models, anything you'll run more than a handful of times. The generated module is independent — once `render()` is done you don't need the symbolic layer or even Solverz's symbolic dependencies for `mdl.F` / `mdl.J` to work (only the runtime). First call pays the Numba compile cost (cached on disk).
-
-**Re-render after every model change**: the module is frozen at render time. If you add a `Var`, change an `Eqn`, or modify a `Param`'s shape, call `render()` again — the previous module on disk is overwritten. There is no incremental rebuild.
-
-Recommendation: **`jit=False` while debugging the model, then re-render with `jit=True` for production**. Numba compile errors are easier to diagnose against the pure-Python rendered code first.
+**Re-render after every model change**: the module is frozen at render time. If you add a `Var`, change an `Eqn`, or modify a `Param`'s shape, call `render()` again — the previous module on disk is overwritten. `made_numerical` does this bookkeeping for you through its cache.
 
 ### Step 4: Pick a solver and run
 
@@ -291,10 +267,8 @@ m.b = Param('b', [1.0, 2.0])
 m.eq = Eqn('eq', Mat_Mul(m.A, m.x) - m.b)
 eqs, y0 = m.create_instance()
 
-# === COMPILE (pick one) ===
-mdl = made_numerical(eqs, y0, sparse=True)                          # inline
-# OR
-module_printer(eqs, y0, 'mymodel', directory='out', jit=True).render()  # module mode
+# === COMPILE ===
+mdl = made_numerical(eqs, y0)                                       # Numba module, cached; backend='inline' for a throwaway
 
 # === SOLVE ===
 sol = nr_method(mdl, y0, Opt(ite_tol=1e-8))                         # AE

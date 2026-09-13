@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 import warnings
 from typing import Any, Set, Tuple
 
@@ -175,8 +177,9 @@ def print_J(eqs_type: str,
             nstep: int = 0,
             mutable_matrix_blocks=None,
             inner_J_extra_args=()):
-    if eqn_size != var_addr.total_size:
-        raise ValueError(f"Jac matrix, with size ({eqn_size}*{var_addr.total_size}), not square")
+    # The Jacobian need not be square: ``J_`` gathers its values into the
+    # CSC pattern of ``setting["jac_shape"]``, whatever that shape is, so an
+    # under- or over-determined system prints like a square one.
     fp = print_F_J_prototype(eqs_type,
                              'J_',
                              nstep)
@@ -320,6 +323,9 @@ def print_inner_J(var_addr: Address,
     count = 0
     addr_by_ele_0 = 0
     eqn_size_by_name = {}
+    # (start, stop) of every block inner_J never writes: their values stay
+    # the ones of ``setting["data"]``, so they are part of the module
+    constant_slices = []
     for eqn_name, jbs_row in jac.blocks_sorted.items():
         for var, jb in jbs_row.items():
             rhs = jb.SpDeriExpr
@@ -498,6 +504,8 @@ def print_inner_J(var_addr: Address,
                 code_sub_inner_J_blocks.append(
                     _with_docstring(pycode(fd1, fully_qualified_modules=False), _doc))
                 count += 1
+            else:
+                constant_slices.append((int(addr_by_ele.start), int(addr_by_ele.stop)))
             addr_by_ele_0 += jb.SpEleSize
 
     # Move ``loop_eqn`` block kernel calls INSIDE ``inner_J`` so the
@@ -552,7 +560,8 @@ def print_inner_J(var_addr: Address,
             'no_njit_sub_inner_J': no_njit_indices,
             'mutable_matrix_blocks': mutable_matrix_blocks,
             'mut_mat_block_funcs': mut_mat_block_funcs,
-            'mut_mat_mappings': mut_mat_mappings}
+            'mut_mat_mappings': mut_mat_mappings,
+            'constant_data_slices': constant_slices}
 
 
 def _classify_matmul_placeholders(precompute_info, PARAM, emit_warnings=False):
@@ -918,16 +927,24 @@ def _format_fallback_warning(header, body):
     return header + "\n" + "\n".join(lines)
 
 
-# stacklevel from ``warnings.warn`` to user code, traced through the
-# production call chain ``render_modules → print_F →
-# _classify_matmul_placeholders → _emit_l1_fallback_warnings → warn``
-# (5 frames) and ``render_modules → print_inner_J →
-# _emit_l2_fallback_warnings → warn`` (4 frames). When the emitters are
-# called directly from a test, the stacklevel overshoots into pytest
-# internals — that's fine because tests assert on message content, not
-# on warning location.
-_L1_STACKLEVEL = 5
-_L2_STACKLEVEL = 4
+# The fallback warnings blame the first frame outside ``Solverz/code_printer``,
+# whichever entry point led here: ``made_numerical``, ``module_printer``,
+# ``render_modules`` or ``generate_modules`` all add their own frames, so the
+# level is found by walking the stack rather than counted.
+_CODE_PRINTER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _user_stacklevel():
+    """The ``stacklevel`` for a ``warnings.warn`` in the caller of this
+    function that points at the first frame outside the code printer."""
+    level = 1
+    frame = sys._getframe(1)
+    while frame is not None:
+        if not os.path.abspath(frame.f_code.co_filename).startswith(_CODE_PRINTER_DIR):
+            return level
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
@@ -966,7 +983,7 @@ def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
                     [(f"Fix the upstream fallback ({upstream!r}) first",
                       "demoted placeholders recover automatically")],
                 ),
-                UserWarning, stacklevel=_L1_STACKLEVEL
+                UserWarning, stacklevel=_user_stacklevel()
             )
             continue
         reason, expression_str, suggestion = _classify_l1_fallback_reason(
@@ -981,7 +998,7 @@ def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
                     ("Suggested rewrite", suggestion),
                 ],
             ),
-            UserWarning, stacklevel=_L1_STACKLEVEL
+            UserWarning, stacklevel=_user_stacklevel()
         )
 
 
@@ -1103,7 +1120,7 @@ def _emit_l2_fallback_warnings(eqn_name, var_name, fallback_pieces):
                     ("Suggested rewrite", suggestion),
                 ],
             ),
-            UserWarning, stacklevel=_L2_STACKLEVEL
+            UserWarning, stacklevel=_user_stacklevel()
         )
 
 

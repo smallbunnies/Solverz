@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+import textwrap
 import inspect
 import os
 import re
@@ -55,14 +57,17 @@ def _has_sparse_in_param_list(PARAM) -> bool:
     return False
 
 
-def render_modules(eqs: SymEquations,
-                   y,
-                   name,
-                   directory=None,
-                   numba=False,
-                   make_hvp=False):
-    """
-    factory method of numerical equations
+def generate_modules(eqs: SymEquations,
+                     y,
+                     numba=False,
+                     make_hvp=False):
+    """Print the code of a module without writing it.
+
+    Returns a dict with ``code_dict``, ``eqn_type``, ``p``, ``eqn_parameter``
+    and ``constant_data_slices``, the ``(start, stop)`` ranges of the
+    Jacobian data array that the generated ``J_`` never writes, whose
+    values are therefore part of the module rather than of the instance.
+    ``render_modules`` writes what this returns.
     """
     print(f"Printing python codes of {eqs.name}...")
     eqs.FormJac(y)
@@ -139,6 +144,7 @@ def render_modules(eqs: SymEquations,
                              mutable_matrix_blocks=J.get('mutable_matrix_blocks'),
                              inner_J_extra_args=J.get('inner_J_extra_args', []))
     code_dict["inner_J"] = J['code_inner_J']
+    code_dict['constant_data_slices'] = J.get('constant_data_slices', [])
     code_dict["sub_inner_J"] = J['code_sub_inner_J']
     if J.get('no_njit_sub_inner_J'):
         code_dict["no_njit_sub_inner_J"] = J['no_njit_sub_inner_J']
@@ -200,12 +206,8 @@ def render_modules(eqs: SymEquations,
     def print_trigger_func_code():
         code_tfuc = dict()
         trigger_func = parse_trigger_func(eqs.PARAM)
-        # rename trigger_func
         for func_name, func in trigger_func.items():
-            name0 = func.__name__
-            func_code = inspect.getsource(func).replace(name0, func_name)
-            func_code = func_code.replace('np.', '')
-            code_tfuc[func_name] = func_code
+            code_tfuc[func_name] = trigger_func_source(func, func_name)
         return code_tfuc
 
     code_dict["tfunc_dict"] = print_trigger_func_code()
@@ -242,17 +244,65 @@ def render_modules(eqs: SymEquations,
                           'col_hvp': col_hvp,
                           'data_hvp': data_hvp})
 
+    return {'code_dict': code_dict,
+            'eqn_type': eqn_type,
+            'p': p,
+            'eqn_parameter': eqn_parameter,
+            'constant_data_slices': list(code_dict.get('constant_data_slices', []))}
+
+
+def render_modules(eqs: SymEquations,
+                   y,
+                   name,
+                   directory=None,
+                   numba=False,
+                   make_hvp=False):
+    """
+    factory method of numerical equations
+    """
+    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp)
     print(f"Rendering python modules!")
     render_as_modules(name,
-                      code_dict,
-                      eqn_type,
-                      p,
-                      eqn_parameter,
+                      gen['code_dict'],
+                      gen['eqn_type'],
+                      gen['p'],
+                      gen['eqn_parameter'],
                       y,
                       modules,
                       numba,
                       directory)
     print('Complete!')
+
+
+def trigger_func_source(func, func_name):
+    """The definition of the trigger function ``func`` under the name
+    ``func_name``, as the module's source. A ``def`` is taken from its
+    file verbatim. A ``lambda`` has no definition of its own, so it is
+    rebuilt from the AST of the file that holds it."""
+    try:
+        src = inspect.getsource(func)
+    except (OSError, TypeError) as e:
+        raise ValueError(
+            f"The source of the trigger function {func_name!r} is not available, so it "
+            f"cannot be written into a module; define it in a file, or build with "
+            f"made_numerical(..., backend='inline')") from e
+    if func.__name__ != '<lambda>':
+        return textwrap.dedent(src).replace(func.__name__, func_name).replace('np.', '')
+    with open(inspect.getsourcefile(func), encoding='utf-8') as f:
+        tree = ast.parse(f.read())
+    lineno = func.__code__.co_firstlineno
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == lineno]
+    if len(nodes) > 1:
+        nodes = [n for n in nodes
+                 if eval(compile(ast.Expression(n), '<lambda>', 'eval')).__code__.co_code == func.__code__.co_code]
+    if len(nodes) != 1:
+        raise ValueError(
+            f"The trigger function {func_name!r} is a lambda that cannot be told apart from "
+            f"another on line {lineno}; give it a name with def, or build with "
+            f"made_numerical(..., backend='inline')")
+    node = nodes[0]
+    return (f'def {func_name}({ast.unparse(node.args)}):\n'
+            f'    return {ast.unparse(node.body)}\n').replace('np.', '')
 
 
 def is_valid_python_module_name(module_name):
@@ -484,6 +534,16 @@ def print_dependency_code(modules):
     return code
 
 
+def module_sources(module_name, code_dict, eqn_type, eqn_param, modules=None, numba=False):
+    """The three source files of a module: ``__init__.py``, ``num_func.py``,
+    ``dependency.py``. Only the first carries a timestamp."""
+    init_code = print_init_code(eqn_type, module_name, eqn_param,
+                                manifest=code_dict.get('manifest'))
+    module_code = print_module_code(code_dict, numba=numba)
+    dependency_code = print_dependency_code(modules)
+    return init_code, module_code, dependency_code
+
+
 def render_as_modules(name,
                       code_dict: Dict[str, str],
                       eqn_type: str,
@@ -498,10 +558,8 @@ def render_as_modules(name,
     else:
         raise ValueError("Invalid python module name!")
 
-    init_code = print_init_code(eqn_type, module_name, eqn_param,
-                                manifest=code_dict.get('manifest'))
-    module_code = print_module_code(code_dict, numba=numba)
-    dependency_code = print_dependency_code(modules)
+    init_code, module_code, dependency_code = module_sources(
+        module_name, code_dict, eqn_type, eqn_param, modules, numba)
 
     create_python_module(module_name,
                          init_code,

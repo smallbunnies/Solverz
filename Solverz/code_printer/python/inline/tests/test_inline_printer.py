@@ -482,9 +482,9 @@ def test_made_numerical_rejects_loopeqn():
                          var_map={'x': m.x, 'b': m.b})
     spf, y0 = m.create_instance()
     with pytest.raises(NotImplementedError, match='LoopEqn'):
-        made_numerical(spf, y0, sparse=True)
+        made_numerical(spf, y0, sparse=True, backend='inline')
     with pytest.raises(NotImplementedError, match='LoopEqn'):
-        made_numerical(spf, y0, sparse=False)
+        made_numerical(spf, y0, sparse=False, backend='inline')
 
 
 def test_form_partial_jac_rejects_loopeqn():

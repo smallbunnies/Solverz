@@ -973,6 +973,7 @@ def _guard_loopeqn_not_supported(eqs, caller: str) -> None:
         raise NotImplementedError(
             f"{caller} does not support LoopEqn. Offending equations: "
             f"{offenders}. LoopEqn is designed for the Numba-JIT module "
-            f"printer path; use Solverz.module_printer(..., jit=True) "
-            f"instead. See issue #132."
+            f"printer path; build with made_numerical(..., backend='module'), "
+            f"the default, or Solverz.module_printer(..., jit=True) instead. "
+            f"See issue #132."
         )

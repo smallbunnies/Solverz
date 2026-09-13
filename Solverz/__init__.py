@@ -6,7 +6,7 @@ from Solverz.sym_algebra.functions import (Sign, Abs, transpose, exp, Diag, Mat_
                                            MatVecMul)
 from Solverz.variable.variables import Vars, TimeVars
 from Solverz.solvers import *
-from Solverz.code_printer import made_numerical, module_printer
+from Solverz.code_printer import made_numerical, module_printer, set_backend, get_backend, backend
 from Solverz.utilities.io import save, load, save_result
 from Solverz.utilities.profile import count_time
 from Solverz.utilities.miscellaneous import derive_incidence_matrix

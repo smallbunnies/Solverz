@@ -1,0 +1,213 @@
+"""One entry point to build the numerical form of a model.
+
+``made_numerical(eqs, y)`` returns an ``nAE``, ``nFDAE`` or ``nDAE`` either
+way; the ``backend`` decides how its ``F`` and ``J`` are made.
+
+``'module'``, the default, prints the model as a Python module whose kernels
+Numba compiles, and keeps the module on disk. The module depends only on
+the STRUCTURE of the model: the printed source, the mass matrix, the
+sparsity pattern of the Jacobian, the index arrays of its matrix blocks,
+and the Jacobian entries the generated ``J_`` never rewrites, which are the
+values of the constant matrix parameters. A model with that structure, met
+again in this or a later process, whatever its scalar parameter values or
+initial values, reuses the module without writing a file, so the Numba
+compile is paid once per structure; the parameters of the instance at hand
+are the ones the returned object carries. Rewriting the files would make
+Numba compile again, since its cache is keyed on the file.
+
+``'inline'`` compiles the printed code in the running process, which takes
+no file and no Numba compile and evaluates more slowly.
+"""
+import hashlib
+import importlib.util
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+from scipy.sparse import issparse
+
+from Solverz.code_printer.backend import resolve_backend
+from Solverz.code_printer.python.inline.inline_printer import made_numerical as _made_numerical_inline
+from Solverz.code_printer.python.module.module_generator import (generate_modules, module_sources,
+                                                                create_python_module)
+from Solverz.num_api.module_parser import modules
+from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
+
+_FINGERPRINT_FILE = 'fingerprint.txt'
+#: modules imported by this process, by directory
+_IMPORTED = {}
+
+
+def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
+                   backend=None, name=None, directory=None, jit=True):
+    """The numerical form of ``eqs`` at the initial values ``y``.
+
+    Parameters
+    ----------
+    eqs : AE | FDAE | DAE
+        The symbolic equations, from ``Model.create_instance()``.
+    y : Vars
+        The initial values, which also fix the sparsity pattern.
+    sparse : bool
+        Whether the Jacobian is sparse. The module backend always returns a
+        sparse Jacobian; the flag matters to the inline backend only.
+    output_code : bool
+        Also return the printed code.
+    make_hvp : bool
+        Also print the Hessian-vector product.
+    backend : {'module', 'inline'} or None
+        ``None`` takes the global selection, ``'module'`` by default; see
+        ``set_backend`` and the ``backend`` context manager.
+    name : str or None
+        The module name, a Python identifier; the model's name, else
+        ``'model'``. The directory of the module is ``<name>_<hash>``.
+    directory : str or None
+        Where the modules live: ``SOLVERZ_CACHE_DIR`` if set, else
+        ``~/.cache/Solverz/models``.
+    jit : bool
+        Whether the module's kernels are compiled by Numba.
+    """
+    if resolve_backend(backend) == 'inline':
+        return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
+                                      make_hvp=make_hvp)
+    return _build_module(eqs, y, name=name, directory=directory, jit=jit,
+                         make_hvp=make_hvp, output_code=output_code)
+
+
+def cache_root(directory=None):
+    """The directory the modules are kept in."""
+    root = directory or os.environ.get('SOLVERZ_CACHE_DIR') or os.path.join(
+        os.path.expanduser('~'), '.cache', 'Solverz', 'models')
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def module_name(name):
+    """``name`` as a Python identifier, ``'model'`` when there is none."""
+    s = re.sub(r'\W', '_', str(name)) if name else 'model'
+    if not re.match(r'[A-Za-z_]', s):
+        s = 'm_' + s
+    return s
+
+
+def _feed(h, value):
+    if issparse(value):
+        value = value.tocsc()
+        h.update(repr(value.shape).encode())
+        for a in (value.indptr, value.indices, value.data):
+            _feed(h, a)
+    elif isinstance(value, np.ndarray):
+        h.update(str(value.dtype).encode())
+        h.update(repr(value.shape).encode())
+        h.update(np.ascontiguousarray(value).tobytes())
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _feed(h, v)
+    else:
+        h.update(repr(value).encode())
+
+
+def fingerprint(module_code, eqn_parameter, constant_data_slices):
+    """What a module depends on: its source, the structural settings, and the
+    Jacobian entries its ``J_`` never writes. The initial values and the
+    parameter dictionary are left out, since the instance supplies them."""
+    from Solverz._version import __version__
+    h = hashlib.sha256()
+    h.update(str(__version__).encode())
+    h.update(module_code.encode('utf-8'))
+    for key in sorted(eqn_parameter):
+        # the mass matrix is not baked into the module: the object built
+        # here carries the instance's own, so its values do not count
+        if key in ('data', 'data_hvp', 'M'):
+            continue
+        h.update(key.encode())
+        _feed(h, eqn_parameter[key])
+    data = np.asarray(eqn_parameter['data'])
+    for start, stop in constant_data_slices:
+        _feed(h, data[start:stop])
+    data_hvp = eqn_parameter.get('data_hvp', 0)
+    if not isinstance(data_hvp, int):
+        # which Hessian entries are constant is not recorded, so all of them count
+        _feed(h, np.asarray(data_hvp))
+    return h.hexdigest()
+
+
+def _is_hit(location, key):
+    try:
+        with open(os.path.join(location, _FINGERPRINT_FILE)) as f:
+            return f.read().strip() == key and os.path.exists(os.path.join(location, 'num_func.py'))
+    except OSError:
+        return False
+
+
+def _write(root, dirname, key, sources, auxiliary):
+    """Write the module next to its fingerprint, atomically: into a temporary
+    directory first, moved into place when complete."""
+    location = os.path.join(root, dirname)
+    tmp_parent = tempfile.mkdtemp(prefix=dirname + '-', dir=root)
+    try:
+        init_code, module_code, dependency_code = sources
+        create_python_module(dirname, init_code, module_code, dependency_code,
+                             auxiliary, directory=tmp_parent)
+        with open(os.path.join(tmp_parent, dirname, _FINGERPRINT_FILE), 'w') as f:
+            f.write(key + '\n')
+        if os.path.exists(location):
+            shutil.rmtree(location)
+        os.replace(os.path.join(tmp_parent, dirname), location)
+    finally:
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+    return location
+
+
+def _import(dirname, location):
+    module = _IMPORTED.get(location)
+    if module is not None:
+        return module
+    init_path = os.path.join(location, '__init__.py')
+    modname = dirname
+    if modname in sys.modules and getattr(sys.modules[modname], '__file__', None) != init_path:
+        modname = f'{dirname}_{len(_IMPORTED)}'
+    spec = importlib.util.spec_from_file_location(modname, init_path,
+                                                  submodule_search_locations=[location])
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[modname] = module
+    spec.loader.exec_module(module)
+    _IMPORTED[location] = module
+    return module
+
+
+def _build_module(eqs, y, name, directory, jit, make_hvp, output_code):
+    gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp)
+    code_dict, eqn_type, p, eqn_param = gen['code_dict'], gen['eqn_type'], gen['p'], gen['eqn_parameter']
+    base = module_name(name if name is not None else getattr(eqs, 'name', None))
+    _, module_code, _ = module_sources(base, code_dict, eqn_type, eqn_param, modules, jit)
+    key = fingerprint(module_code, eqn_param, gen['constant_data_slices'])
+    dirname = f'{base}_{key[:8]}'
+    root = cache_root(directory)
+    location = os.path.join(root, dirname)
+    if not _is_hit(location, key):
+        print(f"Rendering python modules!")
+        sources = module_sources(dirname, code_dict, eqn_type, eqn_param, modules, jit)
+        _write(root, dirname, key, sources, {'p': p, 'eqn_param': eqn_param, 'vars': y})
+        print('Complete!')
+    module = _import(dirname, location)
+    if eqn_type == 'AE':
+        num = nAE(module.F_, module.J_, p)
+    elif eqn_type == 'FDAE':
+        num = nFDAE(module.F_, module.J_, p, eqn_param['nstep'])
+    else:
+        num = nDAE(eqn_param['M'], module.F_, module.J_, p)
+    if make_hvp:
+        num.HVP = module.Hvp_
+    num.module = module
+    if output_code:
+        # the whole of F and of J, the wrapper with the kernels it calls
+        code = {'F': '\n\n'.join([code_dict['F'], code_dict['inner_F']] + list(code_dict['sub_inner_F'])),
+                'J': '\n\n'.join([code_dict['J'], code_dict['inner_J']] + list(code_dict['sub_inner_J'])
+                                 + list(code_dict.get('mut_mat_block_funcs', []))),
+                'module': module_code}
+        return num, code
+    return num
