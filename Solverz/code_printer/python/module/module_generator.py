@@ -489,15 +489,19 @@ def print_init_code(eqn_type: str, module_name, eqn_param, manifest=None):
         lines.append('')
 
     if manifest:
+        # the columns fit the longest name, since a kernel row is listed
+        # under its kernel, ``F_<class>__<variant>``, not ``inner_F<N>``
+        w_func = max(12, max(len(row['func']) for row in manifest) + 2)
+        w_eqn = max(24, max(len(row['eqn']) for row in manifest) + 2)
         lines.append('Equations:')
-        lines.append(f"  {'function':<12}{'equation':<24}{'rows':<14}source")
+        lines.append(f"  {'function':<{w_func}}{'equation':<{w_eqn}}{'rows':<14}source")
         for row in manifest:
             r0, r1 = row['rows']
             rng = f'[{r0}:{r1}]'
             s = row.get('source')
             src = (f"{s.get('package', '?')} {s.get('version', '?')} / "
                    f"{s.get('component', '?')}") if s else '(user-defined)'
-            lines.append(f"  {row['func']:<12}{row['eqn']:<24}{rng:<14}{src}")
+            lines.append(f"  {row['func']:<{w_func}}{row['eqn']:<{w_eqn}}{rng:<14}{src}")
         lines.append('')
 
     code = '"""\n' + '\n'.join(lines) + '\n"""\n'
