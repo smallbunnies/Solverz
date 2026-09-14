@@ -18,6 +18,7 @@ from Solverz.code_printer.python.module.mutable_mat_analyzer import (
     MutableMatBlockMapping,
 )
 from Solverz.equation.eqn import numba_freezes
+from Solverz.equation.kernel_eqn import check_kernel_arguments
 from Solverz.equation.source import format_source
 
 
@@ -292,6 +293,10 @@ def print_J(eqs_type: str,
                 # do in the ``J_`` wrapper — the returned ``data``
                 # from ``inner_J`` already holds the block values.
                 pass
+            elif mb.get('mode') == 'kernel':
+                # a kernel block is written inside ``inner_J`` as well,
+                # see ``kernel_eqn.py``
+                pass
             else:
                 # Fallback: scipy sparse fancy indexing
                 body.append(Assignment(
@@ -362,6 +367,35 @@ def print_inner_J(var_addr: Address,
             jac_constant = jb.IsDeriNumber
 
             if jb.DeriType == 'matrix':
+                # A kernel block, see ``kernel_eqn.py``: its values are a
+                # slice of the output of its kernel, which ``inner_J``
+                # calls once for every block that reads it. The block
+                # was built from the declared pattern in the stored
+                # order; a block whose positions were declared in another
+                # order is gathered through a permutation that is a
+                # module-level constant, ``_sz_kernel_perm_<N>``, or an
+                # argument of ``inner_J`` when Numba would not freeze it.
+                if hasattr(jb, '_kernel_block'):
+                    kd = jb._kernel_block
+                    block_idx = len(mutable_matrix_blocks)
+                    perm_key = None
+                    if kd.perm is not None:
+                        perm_key = f'_sz_kernel_perm_{block_idx}'
+                        mut_mat_mappings[perm_key] = kd.perm
+                    mutable_matrix_blocks.append({
+                        'addr_slice': addr_by_ele,
+                        'mode': 'kernel',
+                        'block_idx': block_idx,
+                        'kernel_name': kd.kernel_name,
+                        'kernel_symbols': list(kd.SYMBOLS),
+                        'index': kd.index,
+                        'perm_key': perm_key,
+                        'perm_args': ([perm_key] if perm_key is not None
+                                      and not numba_freezes(kd.perm) else []),
+                    })
+                    addr_by_ele_0 += jb.SpEleSize
+                    continue
+
                 # LoopEqn-native J block path (Phase J3.3). The
                 # JacBlock carries a reference to its source
                 # LoopEqnDiff via ``_loop_eqn_diff``, which owns a
@@ -594,6 +628,30 @@ def print_inner_J(var_addr: Address,
                 kernel_args + [row_sym, col_sym] + walker_syms + pos_syms + hoist_syms,
             ),
         ))
+
+    # The kernel blocks, see ``kernel_eqn.py``: each kernel is called once,
+    # ahead of the blocks that read it, and each block takes its slice of
+    # the output, gathered into the stored order where the positions were
+    # declared in another. A permutation Numba would not freeze enters as
+    # an argument, like the arrays of the LoopEqn kernels above.
+    kernel_blocks = [mb for mb in mutable_matrix_blocks if mb.get('mode') == 'kernel']
+    arg_names = {a.name for a in args}
+    called = set()
+    for mb in kernel_blocks:
+        missing = [nm for nm in mb['kernel_symbols'] if nm not in arg_names]
+        if missing:
+            raise RuntimeError(f"inner_J does not receive {missing}, which the kernel "
+                               f"{mb['kernel_name']!r} reads")
+        for nm in mb['perm_args']:
+            if nm not in extra_names:
+                extra_names.append(nm)
+        if mb['kernel_name'] not in called:
+            body.append(kernel_call_statement(mb['kernel_name'], mb['kernel_symbols']))
+            called.add(mb['kernel_name'])
+    for mb in kernel_blocks:
+        body.append(Assignment(
+            iVar('_data_', internal_use=True)[mb['addr_slice']],
+            kernel_gather(mb['kernel_name'], mb['index'], mb['perm_key'])))
 
     fp = FunctionPrototype(real, 'inner_J',
                            [symbols('_data_', real=True)] + SharedNodes.buffer_symbols(tables) + args
@@ -1395,6 +1453,8 @@ def print_inner_F(EQNs: Dict[str, Eqn],
          for name, spec in eqn.hoisted_vectors().items()},
         [a.name for a in args], 'inner_F'))
 
+    # a kernel row reads its arguments from the dispatcher's scope
+    check_kernel_arguments(EQNs, [a.name for a in args], 'inner_F')
     body.extend(print_eqn_assignment_with_precompute(EQNs,
                                                      EqnAddr,
                                                      precompute_info,
@@ -1432,9 +1492,20 @@ def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info, sharing
             raise ValueError("the kernels printed with sharing take the arguments of precompute_info, "
                              "which is missing")
         return print_eqn_assignment(EQNs, EqnAddr, True)
+    called = set()
     for count, (eqn_name, eqn_info) in enumerate(zip(EQNs.keys(), precompute_info)):
         eqn_address = EqnAddr[eqn_name]
         eqn = EQNs[eqn_name]
+        if isinstance(eqn, KernelEqn):
+            # a kernel row, see ``kernel_eqn.py``: the kernel is called
+            # once, at the first row that reads it, and every row takes
+            # its slice of the output; no ``inner_F<N>`` is printed
+            if eqn.kernel_name not in called:
+                eqn_declaration.append(kernel_call_statement(eqn.kernel_name, eqn.SYMBOLS))
+                called.add(eqn.kernel_name)
+            eqn_declaration.append(Assignment(_F_[eqn_address],
+                                              kernel_gather(eqn.kernel_name, eqn.index)))
+            continue
         if eqn.mixed_matrix_vector:
             sub_args = [symbols(a.name, real=True) for a in eqn_info['args']]
         elif isinstance(eqn, LoopEqn):
@@ -1496,6 +1567,21 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn], cse=True, sharing: SharedNodes | Non
     global_mm_counter = [0]
     count = 0
     for eqn_name, eqn in EQNs.items():
+        # A kernel row, see ``kernel_eqn.py``, prints no sub-function: the
+        # dispatcher calls its kernel, imported by the module, and takes
+        # the row's slice of the output. The count advances so that the
+        # dispatcher's ``inner_F<N>`` names still follow the equation order.
+        if isinstance(eqn, KernelEqn):
+            precompute_info.append({
+                'eqn_name': eqn_name,
+                'new_rhs': eqn.RHS,
+                'matmuls': [],
+                'args': [symbols(nm, real=True) for nm in eqn.SYMBOLS],
+                'matrix_symbols_removed': set(),
+            })
+            count += 1
+            continue
+
         # LoopEqn path: pycode cannot translate ``Sum`` over ``Idx``,
         # so we emit a hand-built source string with explicit nested
         # ``for`` loops (Numba-friendly) instead of going through the

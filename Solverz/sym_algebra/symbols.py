@@ -127,7 +127,15 @@ Solverz_internal_name = ['y_', 'F_', 'F__', 'p_', 'J_', 'p__',
 #                 dispatcher share, computed once per call ahead of them.
 # - ``_ai_``:     the intermediates ``Model.extract_intermediates`` names,
 #                 see ``Solverz/sym_algebra/intermediate.py``.
-Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_', '_sz_shared_', '_ai_']
+# - ``_sz_out_``: the local of a dispatcher that holds the output of a
+#                 kernel, ``_sz_out_<kernel>``, see ``Solverz/equation/kernel_eqn.py``.
+# - ``_sz_kernel_``: the module-level constants of the kernel blocks, the
+#                 permutations ``_sz_kernel_perm_<n>``.
+# - ``_sz_loop_``, ``_sz_csr_``, ``_mut_block_``: the LoopEqn functions and
+#                 their CSR and index arrays, and the mutable-matrix block
+#                 functions, which the generated module binds as well.
+Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_', '_sz_shared_', '_ai_',
+                             '_sz_out_', '_sz_kernel_', '_sz_loop_', '_sz_csr_', '_mut_block_']
 
 
 def ValueKey(value) -> tuple:

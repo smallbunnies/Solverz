@@ -15,6 +15,7 @@ from scipy.sparse import sparray, csc_array
 from numbers import Number
 
 from Solverz.equation.eqn import Eqn, LoopEqn
+from Solverz.equation.kernel_eqn import KernelEqn, gather as kernel_gather, output_name as kernel_output
 from Solverz.equation.equations import Equations as SymEquations, FDAE as SymFDAE, DAE as SymDAE, AE as SymAE
 from Solverz.equation.jac import JacBlock, Jac
 from Solverz.equation.hvp import Hvp
@@ -344,6 +345,14 @@ def print_definitions(stmts, cse=True):
     return declaration
 
 
+def kernel_call_statement(name: str, arg_names) -> Assignment:
+    """``_sz_out_<name> = <name>(<args>)``: the one call of a kernel per
+    dispatcher call, whose output the rows or blocks that read it slice, see
+    ``kernel_eqn.py``."""
+    return Assignment(iVar(kernel_output(name), internal_use=True),
+                      FunctionCall(name, [symbols(nm, real=True) for nm in arg_names]))
+
+
 def print_eqn_assignment(EQNs: Dict[str, Eqn],
                          EqnAddr: Address,
                          module_printer=False,
@@ -353,10 +362,12 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
     count = 0
     reduced = {}
     locals_ = {}
+    called = set()
     if not module_printer:
         # the inline F_ is one function: the definitions every equation
-        # needs are printed once, ahead of the first residual assignment
-        plain = [name for name, eqn in EQNs.items() if not isinstance(eqn, LoopEqn)]
+        # needs are printed once, ahead of the first residual assignment;
+        # a kernel row holds no expression
+        plain = [name for name, eqn in EQNs.items() if not isinstance(eqn, (LoopEqn, KernelEqn))]
         reserved = set().union(*[set(EQNs[name].SYMBOLS) for name in plain]) if plain else set()
         stmts, exprs = intermediate_statements([EQNs[name].RHS for name in plain], reserved=reserved)
         reduced = dict(zip(plain, exprs))
@@ -390,6 +401,17 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
             # numba cannot handle. For non-LoopEqn equations and dense
             # LoopEqns, this is a no-op (``njit_arg_names`` falls back
             # to all SYMBOLS).
+            if isinstance(eqn, KernelEqn):
+                # a kernel row prints no ``inner_F<N>``: the kernel is
+                # called once and the row takes its slice, as in
+                # ``print_eqn_assignment_with_precompute``
+                if eqn.kernel_name not in called:
+                    eqn_declaration.append(kernel_call_statement(eqn.kernel_name, eqn.SYMBOLS))
+                    called.add(eqn.kernel_name)
+                eqn_declaration.append(Assignment(_F_[eqn_address],
+                                                  kernel_gather(eqn.kernel_name, eqn.index)))
+                count = count + 1
+                continue
             if isinstance(eqn, LoopEqn):
                 call_args = ([eqn.SYMBOLS[nm] for nm in eqn.njit_arg_names()]
                              + [symbols(w, real=True) for w in eqn.walker_arg_names()]
@@ -414,6 +436,15 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
                     FunctionCall(f'_sz_loop_{eqn_name}',
                                  list(eqn.SYMBOLS.values()))
                 ))
+            elif isinstance(eqn, KernelEqn):
+                # the kernel is called once, at the first row that reads
+                # it, and every row takes its slice of the output; the
+                # name resolves through the namespace of ``made_numerical``
+                if eqn.kernel_name not in called:
+                    eqn_declaration.append(kernel_call_statement(eqn.kernel_name, eqn.SYMBOLS))
+                    called.add(eqn.kernel_name)
+                eqn_declaration.append(Assignment(_F_[eqn_address],
+                                                  kernel_gather(eqn.kernel_name, eqn.index)))
             else:
                 # a fresh supply of temporaries per equation, so that each
                 # equation prints the text of its module kernel: the printer

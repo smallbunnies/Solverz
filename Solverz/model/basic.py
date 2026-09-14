@@ -5,6 +5,7 @@ import numpy as np
 from Solverz.equation.equations import AE, FDAE, DAE
 from Solverz.equation.param import ParamBase, Param
 from Solverz.equation.eqn import Eqn, Ode, LoopEqn
+from Solverz.equation.kernel_eqn import KernelEqn
 from Solverz.utilities.address import Address
 from Solverz.variable.variables import Vars
 from Solverz.variable.ssymbol import Var, AliasVar
@@ -40,17 +41,18 @@ class Model:
         equation or across several, as an ``Intermediate`` ``<prefix><n>``,
         and replace the equations by ones that read the nodes, see
         :func:`Solverz.sym_algebra.intermediate.extract_intermediates`.
-        The nodes the model already holds stay; a ``LoopEqn``, an equation
-        holding ``Mat_Mul``, ``Diag``, an indexed node or a matrix
-        parameter, and one holding a ``Piecewise`` or a relational, are left
-        alone. Returns the new nodes. The equation attributes are replaced
+        The nodes the model already holds stay; a ``LoopEqn``, a
+        ``KernelEqn``, an equation holding ``Mat_Mul``, ``Diag``, an indexed
+        node or a matrix parameter, and one holding a ``Piecewise`` or a
+        relational, are left alone. Returns the new nodes. The equation attributes are replaced
         by new ``Eqn`` or ``Ode`` objects of the same name, with the
         provenance ``source`` copied, so a reference taken before the call
         is stale. A second call finds nothing to name and numbers from the
         last node of the prefix, so it changes nothing.
         """
         names = [k for k, v in vars(self).items()
-                 if isinstance(v, Eqn) and not isinstance(v, LoopEqn) and not v.mixed_matrix_vector]
+                 if isinstance(v, Eqn) and not isinstance(v, (LoopEqn, KernelEqn))
+                 and not v.mixed_matrix_vector]
         eqns = [getattr(self, k) for k in names]
         held = [n.name for n in all_intermediates([e.RHS for e in eqns]) if n.name.startswith(prefix)]
         start = 1 + max((int(n[len(prefix):]) for n in held if n[len(prefix):].isdigit()), default=-1)

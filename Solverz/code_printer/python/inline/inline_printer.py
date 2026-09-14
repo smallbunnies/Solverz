@@ -82,6 +82,14 @@ def print_J_blocks(jac: Jac, sparse: bool, cse=True):
              for jb in blocks]
     stmts, reduced = intermediate_statements(exprs, reserved=symbol_names(exprs))
     eqn_declaration = print_definitions(stmts, cse)
+    # the kernels of the kernel blocks, each called once ahead of the
+    # blocks that slice its output, see ``kernel_eqn.py``
+    kernel_calls = {}
+    for jb in blocks:
+        kd = getattr(jb, '_kernel_block', None)
+        if kd is not None and kd.kernel_name not in kernel_calls:
+            kernel_calls[kd.kernel_name] = list(kd.SYMBOLS)
+    eqn_declaration.extend(kernel_call_statement(name, names) for name, names in kernel_calls.items())
     temps = [None] * len(blocks)
     if cse and sparse:
         # the blocks that are kernels of the module: a numeric block is
@@ -114,7 +122,17 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None, temps=None) -
                 stmts = [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
                          extend(iVar('col', internal_use=True),
                                 SolList(*jb.SpVarAddr.tolist()))]
-                if hasattr(jb, '_loop_eqn_diff'):
+                if hasattr(jb, '_kernel_block'):
+                    # A kernel block, see ``kernel_eqn.py``: its values are
+                    # the slice of the output of its kernel, called once
+                    # ahead of the blocks by ``print_J_blocks``, gathered
+                    # into the stored order when the positions were
+                    # declared in another; the permutation is a list
+                    # literal, like the addresses.
+                    kd = jb._kernel_block
+                    stmts.append(extend(iVar('data', internal_use=True),
+                                        kernel_gather(kd.kernel_name, kd.index, kd.perm)))
+                elif hasattr(jb, '_loop_eqn_diff'):
                     # LoopEqn-native J block (Phase J4). The
                     # ``LoopEqnDiff.NUM_EQN`` wraps the @njit
                     # sparse kernel and returns a 1-D ``(nnz,)``
@@ -154,6 +172,10 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None, temps=None) -
                                        SolList(*jb.SpVarAddr.tolist())),
                                 extend(iVar('data', internal_use=True), rhs)]
     else:
+        if hasattr(jb, '_kernel_block'):
+            raise NotImplementedError(
+                f"the kernel block d({jb.EqnName})/d({jb.DiffVar.name}) prints into a sparse "
+                f"Jacobian only; build with sparse=True")
         expr, temps = den_expr, []
         if cse and isinstance(expr, Diag):
             # a vector block prints as ``Diag(expr)``; the elementwise
@@ -242,6 +264,9 @@ def made_numerical(eqs: SymEquations,
         code['HVP'] = code_HVP
     custom_func = dict()
     custom_func.update(parse_trigger_func(eqs.PARAM))
+    # the kernels of the kernel rows and blocks, called by name from the
+    # printed code, see ``kernel_eqn.py``
+    custom_func.update(eqs.kernels)
     F = Solverzlambdify(code_F, 'F_', modules=[custom_func]+modules)
     J = Solverzlambdify(code_J, 'J_', modules=[custom_func]+modules)
     if make_hvp:

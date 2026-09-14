@@ -8,6 +8,7 @@ import re
 from typing import Dict
 
 from Solverz.equation.equations import AE as SymAE, FDAE as SymFDAE, DAE as SymDAE
+from Solverz.equation.kernel_eqn import KernelEqn, kernel_imports
 from Solverz.equation.param import TimeSeriesParam
 from Solverz.utilities.io import save
 from Solverz.code_printer.python.utilities import parse_p, parse_trigger_func
@@ -153,12 +154,27 @@ def generate_modules(eqs: SymEquations,
         _start = getattr(_addr, 'start', None)
         _stop = getattr(_addr, 'stop', None)
         manifest.append({
-            'func': f'inner_F{_idx}',
+            # a kernel row is evaluated by its kernel, see ``kernel_eqn.py``
+            'func': _eqn.kernel_name if isinstance(_eqn, KernelEqn) else f'inner_F{_idx}',
             'eqn': _eqn_name,
             'rows': (_start, _stop),
             'source': getattr(_eqn, 'source', None),
         })
     code_dict['manifest'] = manifest
+    # the kernels the module imports, ``(module, name, digest)``, see
+    # ``kernel_eqn.py``; the digest of a kernel's file is part of the
+    # printed module, so a changed kernel is a new module. A compiled
+    # dispatcher calls its kernels from Numba, so each must be a Numba
+    # dispatcher; Numba's own error would name neither the kernel nor
+    # the remedy.
+    code_dict['kernel_imports'] = kernel_imports(eqs.EQNs)
+    if numba:
+        from numba.core.dispatcher import Dispatcher
+        plain = sorted(name for name, k in eqs.kernels.items() if not isinstance(k, Dispatcher))
+        if plain:
+            raise ValueError(f"the compiled module calls its kernels from @njit dispatchers, and "
+                             f"{plain} are not Numba dispatchers; compile them with "
+                             f"numba.njit(cache=True), or build with jit=False")
 
     J = print_inner_J(eqs.var_address,
                       eqs.PARAM,
@@ -474,6 +490,10 @@ def print_init_code(eqn_type: str, module_name, eqn_param, manifest=None):
 
 def print_module_code(code_dict: Dict[str, str], numba=False):
     code = 'from .dependency import *\n'
+    # the kernels of the kernel rows and blocks, each imported by name
+    # from its own module; the digest names the version of its file
+    for module, name, digest in code_dict.get('kernel_imports', []):
+        code += f'from {module} import {name}  # {digest}\n'
     code += """_data_ = setting["data"]\n"""
     code += """_data_hvp = setting["data_hvp"]\n"""
     # the CSC pattern of J_ is analysed once at import; J_ only gathers the values (issue #160)

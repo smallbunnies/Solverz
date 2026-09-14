@@ -43,6 +43,7 @@ from sympy.codegen.ast import Assignment, FunctionDefinition, FunctionPrototype,
 from Solverz.code_printer.python.cse import shared_cse_statements
 from Solverz.code_printer.python.utilities import FunctionCall, print_definitions, with_docstring
 from Solverz.equation.eqn import LoopEqn
+from Solverz.equation.kernel_eqn import KernelEqn
 from Solverz.num_api.module_parser import modules
 from Solverz.sym_algebra.functions import zeros
 from Solverz.sym_algebra.intermediate import (Intermediate, all_intermediates, definitions_of,
@@ -195,7 +196,9 @@ class SharedNodes:
     def __init__(self, eqs, y, hvp=None, cse=True):
         self.cse = cse
         EQNs = eqs.EQNs
-        plain = [n for n, e in EQNs.items() if not isinstance(e, LoopEqn) and not e.mixed_matrix_vector]
+        # a kernel row holds no expression, see ``kernel_eqn.py``
+        plain = [n for n, e in EQNs.items()
+                 if not isinstance(e, (LoopEqn, KernelEqn)) and not e.mixed_matrix_vector]
         F_exprs = [EQNs[n].RHS for n in plain]
         reserved = set().union(*[set(EQNs[n].SYMBOLS) for n in plain]) if plain else set()
         _, reduced = intermediate_statements(F_exprs, reserved=reserved)
