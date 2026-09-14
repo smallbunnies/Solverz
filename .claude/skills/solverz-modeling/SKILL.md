@@ -92,7 +92,7 @@ eqs, y0 = m.create_instance()                 # 5. compile to symbolic IR
 
 ### Named intermediates
 
-A quantity that several equations read should be declared once with `Intermediate(name, expr)`. Written as a plain Python local it is substituted into every equation that reads it, and the chain rule then copies the substituted expression along every path of every derivative, so the printed kernels grow exponentially with the depth of a chain of such quantities. A named node survives construction, differentiation and printing, the system gains no unknown and no row, and each kernel prints the definitions it needs once, in dependency order, ahead of its `return`.
+A quantity that several equations read should be declared once with `Intermediate(name, expr)`. Written as a plain Python local it is substituted into every equation that reads it, and the chain rule then copies the substituted expression along every path of every derivative, so the printed kernels grow exponentially with the depth of a chain of such quantities. A named node survives construction, differentiation and printing, the system gains no unknown and no row, and the default module backend computes each definition once per call in the node functions `inner_H` and `inner_DH`. The wrappers allocate their buffers per call. `shared_intermediates=False` restores per-kernel definitions for comparison.
 
 ```python
 from Solverz import Intermediate, Saturation, sin
@@ -113,6 +113,18 @@ m.g = Eqn('g', m.y - h2)                                      # the same node, r
 - A derivative that holds neither a variable nor an intermediate is returned as the plain expression, so a parameter-only derivative stays a constant slice of the Jacobian and a numeric one a literal.
 
 Full rules, measurements and the one effect on the sparsity pattern are at <https://docs.solverz.org/intermediate.html>.
+
+### Kernel rows
+
+Use `KernelEqn` or `KernelOde` when a numerical device function already exists and should be reused across models. Declare its ordered variable and parameter arguments, its output slice, and its Jacobian with `KernelBlock`. Block columns refer to the complete variable array. Arguments may be bounded contiguous slices of a variable or a dense one-dimensional parameter. Keep parameter slices live so later parameter replacements reach the function. Steps, negative bounds, open-ended stops, aliases and matrix-parameter slices are unsupported.
+
+A compiled model needs importable module-level `@njit(cache=True)` functions. Each numerical dispatcher calls each kernel once with one argument list, so every declaration of one function must use the same argument order and slice bounds. Sum duplicate derivative contributions inside the function. Kernel rows support sparse Jacobians and do not support symbolic substitution or Hessian-vector products. Verify declared derivatives against the symbolic model or finite differences.
+
+The Python wrappers call a shared compiled assembly with address tables as arguments. The shared file is `assembly/assembly_<key>.py` under the module cache root. Keep it with a moved rendered package. Device functions cache at their source path; shared assembly caches once per kernel set and cache root. A different cache root requires another assembly compilation. `jit=False` interprets the assembly, but a declared Numba kernel still follows its own compilation policy. Full output uses `out_hi=-1`, which preserves length checks.
+
+For SolPSDyn, regenerate and commit `num_api/<class>_num.py` after editing a device. `python -m SolPSDyn.dae.render_device --check --all` verifies committed generated sources. After an install or update, run `python -m SolPSDyn.dae.render_device --compile --all --resume` on each machine that uses the library. It compiles by type signature, reports cache loads, saves each variant, and caps each child at 600 seconds by default. A representative case compiles the shared assembly for its kernel set. A bind-time hint identifies kernels whose first use still requires compilation.
+
+On this feature branch, read the repository's `docs/src/kernel_eqn.md` for the complete API and cache rules. Its documentation URL after publication is <https://docs.solverz.org/kernel_eqn.html>. Treat bitwise numerical equality across different CSE partitions as case-dependent. Require exact matrix positions and mass matrices, and document measured rounding differences in values.
 
 ### Step 3: Compile to numerical
 

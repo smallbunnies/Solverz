@@ -41,7 +41,7 @@ dae = made_numerical(eqs, y0)
 
 A `Model` may hold the node as an attribute, as `m.h1` does here, and it need not, as `h2` shows. An attribute is convenient when several equations read the node, and it changes nothing in the model. The system gains no unknown, no row and no initial value from either form, so `y0` holds `x1`, `x2` and `y`, and the mass matrix is the one that the two `Ode` and the one `Eqn` give.
 
-The residual and the Jacobian are expressed in the named intermediates and in their derivatives, which are named `<name>_d_<var>` and are themselves intermediates. Each kernel prints the definitions it needs once, in dependency order, ahead of its `return`. The Jacobian kernel of `d(f1)/d(x1)` in the module backend reads `h1`, its derivative `h1_d_x1` and the derivative `h2_d_x1` that reads both.
+The residual and the Jacobian are expressed in the named intermediates and in their derivatives, which are named `<name>_d_<var>` and are themselves intermediates. The default module backend computes each definition once per call in shared node functions. With `shared_intermediates=False`, each kernel instead prints its required definitions before its return. The following diagnostic form shows the definitions needed by `d(f1)/d(x1)`.
 
 ```python
 def inner_J0(a, k, x1, x2):
@@ -64,6 +64,20 @@ _F_[0:3] = -k*h2 + u
 ```
 
 An equation lists the nodes its right-hand side reads as `Eqn.intermediates`, and the system lists those of every equation together with those of every derivative as `Equations.intermediates`, each once and in dependency order. Here `eqs.EQNs['f1'].intermediates` gives `h1` and `h2`, and `eqs.intermediates` gives `h1`, `h2`, `h1_d_x1`, `h2_d_x1`, `h1_d_x2` and `h2_d_x2`. The symbols of the equation are the true variables and parameters and never a name, so `eqs.EQNs['f1'].SYMBOLS` gives `a`, `k`, `u`, `x1` and `x2`.
+
+## Shared node functions and common subexpressions
+
+With the default `shared_intermediates=True`, `inner_H` computes the nodes needed by the residual into `_H_`. `inner_DH` computes the additional derivative nodes into `_DH_`, and `inner_D2H` computes the additional second-derivative nodes needed by a Hessian-vector product. The wrappers allocate these buffers per call. Compiled dispatchers fill them in dependency order and pass each equation kernel the slices it reads. A dispatcher that needs a node level computes that complete level.
+
+With `cse=True`, the printers also analyze the expressions of one dispatcher together. A repeated subexpression read by two or more kernels becomes a `_sz_shared_<n>` temporary computed once in the dispatcher. A repeated subexpression read only by one kernel remains its local `_sz_cse_<n>`. The inline backend applies the same analysis to the same expressions. `shared_intermediates=False` restores separate definitions in every module kernel and disables this cross-kernel sharing. `cse=False` disables algebraic CSE but leaves node-function sharing enabled.
+
+On the three-layer SolPSDyn data-center model, separate definitions produce 290.3 kB of Jacobian text and take 93.9 seconds to build with an empty Numba cache. Node functions produce 87.2 kB and take 56.7 seconds. Adding shared algebraic temporaries produces 80.7 kB and takes 58.3 seconds in that measurement. Jacobian calls take 222.5, 54.8 and 47.0 microseconds, respectively. A later 20-case batch measures 53.6 seconds for the complete sharing configuration. Compilation and call time must be compared separately.
+
+## Automatic extraction before differentiation
+
+`Model.extract_intermediates(prefix='_ai_')` names repeated subexpressions before differentiation. `Model.create_instance(auto_intermediates=True)` performs that operation during construction. An optional string selects another prefix. Existing named nodes remain. `LoopEqn`, matrix expressions, kernel rows and other unsupported expression forms remain unchanged. Repeating extraction does not create duplicate nodes.
+
+Automatic extraction can improve differentiation and auditing without improving runtime. On a two-unit gfm model, construction and differentiation decrease from 2.44 to 0.45 seconds, while module compilation increases from 28.0 to 36.6 seconds and Jacobian calls increase from 23.6 to 29.6 microseconds. The shared CSE of the substituted derivatives is more compact in this case. Choose extraction for its symbolic structure or audit benefit, and measure runtime separately.
 
 ## The rules
 
@@ -120,4 +134,4 @@ Where an author multiplies a quantity back out, the substituted form cancels the
 
 ## Not covered
 
-A `LoopEqn` body may hold no intermediate, an intermediate may not be matrix-valued, the module backend prints a definition once per kernel rather than sharing it across the kernels of a module, and the Hessian-vector product prints the two symmetric second derivatives of a definition separately rather than merging them.
+A `LoopEqn` body may hold no intermediate, and an intermediate may not be matrix-valued. The Hessian-vector product keeps the two symmetric second derivatives of a definition as separate nodes. Precompiled kernel rows are opaque and do not support Hessian-vector products. See {ref}`kernel_eqn` for device kernels and shared assembly across cases.

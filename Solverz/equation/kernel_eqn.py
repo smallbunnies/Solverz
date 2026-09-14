@@ -469,11 +469,11 @@ class KernelEqn(Eqn):
     ----------
     name : str
         The name of the row.
-    symbols : sequence of Var, Param or IdxParam
+    symbols : sequence of Var, Param, IdxParam or contiguous array slices
         The arguments of the kernel, in the order it takes them.
     kernel : callable
         A module-level function returning a one-dimensional array.
-    diff_var : Var, optional
+    diff_var : Var or contiguous variable slice, optional
         The state whose time derivative the row is.
     index : slice, (start, stop) or None
         The slice of the kernel's output that is this row; ``None`` is the
