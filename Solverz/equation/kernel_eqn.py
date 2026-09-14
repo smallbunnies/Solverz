@@ -60,7 +60,7 @@ from Solverz.equation.eqn import Eqn, EqnDiff, Ode
 from Solverz.equation.param import ParamBase
 from Solverz.num_api.module_parser import module_dict
 from Solverz.sym_algebra.symbols import (Para, Solverz_internal_name, Solverz_internal_prefixes,
-                                         iVar, idx)
+                                         IdxVar, IdxPara, iVar, idx)
 from Solverz.variable.ssymbol import Var, sSym2Sym, sSymBasic
 
 #: the local of a dispatcher that holds the output of a kernel: ``_sz_out_<kernel>``
@@ -170,12 +170,29 @@ def output_name(name: str) -> str:
     return OUTPUT_PREFIX + name
 
 
+def argument_base(symbol):
+    """The whole variable or parameter an argument reads."""
+    return symbol.symbol0 if isinstance(symbol, (IdxVar, IdxPara)) else symbol
+
+
+def argument_expression(name):
+    """A printed argument as one symbol, without interpreting slice colons.
+
+    ``sympy.symbols`` treats a colon as a range constructor. A single
+    ``Symbol`` preserves the validated slice text in the Python wrapper.
+    """
+    return name if isinstance(name, Symbol) else Symbol(name, real=True)
+
+
 def declared_symbols(symbols: Iterable) -> Dict[str, Symbol]:
     """The symbols a kernel takes, keyed by name in the declared order,
     which is the order of the kernel's arguments.
 
     A symbol is a ``Var``, a ``Param`` or an ``IdxParam``, or the sympy
-    symbol behind one. A sparse 2-D ``Param`` is refused, since the
+    symbol behind one. A contiguous, bounded slice of a one-dimensional
+    variable or dense parameter is also accepted. Slice bounds are part
+    of the declaration, so two calls with different bounds cannot share
+    one kernel name. A sparse 2-D ``Param`` is refused, since the
     dispatchers receive its CSC arrays and not the matrix; declare those
     arrays as 1-D parameters instead.
     """
@@ -192,6 +209,13 @@ def declared_symbols(symbols: Iterable) -> Dict[str, Symbol]:
                 sym._solverz_dtype = getattr(obj, 'dtype', float)
         elif isinstance(obj, Var):
             sym = obj.symbol
+        elif isinstance(obj, (IdxVar, IdxPara)):
+            # Slices are arguments, not separate unknowns or parameters.
+            if obj.dim != 1 or not isinstance(obj.index, slice):
+                raise TypeError(f"kernel argument {obj}: only contiguous slices of a dense "
+                                f"one-dimensional Var or Param are supported")
+            parse_index(obj.index)
+            sym = obj
         elif isinstance(obj, (iVar, Para, idx)):
             sym = obj
         elif isinstance(obj, sSymBasic):
@@ -490,7 +514,7 @@ class KernelEqn(Eqn):
                 raise TypeError(f"blocks of {name!r} must be KernelBlock, got {type(block).__name__}")
             if block.var_name in self.derivatives:
                 raise ValueError(f"row {name!r} declares two blocks wrt {block.var_name!r}")
-            if block.var_name not in self.SYMBOLS:
+            if block.var_name not in {argument_base(s).name for s in self.SYMBOLS.values()}:
                 raise ValueError(f"row {name!r} declares a block wrt {block.var_name!r}, which is "
                                  f"not among its arguments")
             self.derivatives[block.var_name] = KernelBlockDiff(self, block)
@@ -565,7 +589,7 @@ def check_kernel_arguments(EQNs: Dict[str, Eqn], available: Iterable[str], where
     have = set(available)
     for eqn in EQNs.values():
         if isinstance(eqn, KernelEqn):
-            missing = [nm for nm in eqn.SYMBOLS if nm not in have]
+            missing = [s.name for s in eqn.SYMBOLS.values() if argument_base(s).name not in have]
             if missing:
                 raise RuntimeError(f"{where} does not receive {missing}, which the kernel "
                                    f"{eqn.kernel_name!r} of {eqn.name!r} reads")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from Solverz.equation.kernel_eqn import argument_expression
+
 import os
 import sys
 import warnings
@@ -220,7 +222,7 @@ def print_J(eqs_type: str,
         # dispatcher; a Python call, so that the module compiles nothing
         # of the kernels, see ``assembly.py``
         body.append(FunctionCall(J_ASSEMBLY, [symbols('_data_', real=True)]
-                                 + [symbols(nm, real=True) for nm in kernel_args]))
+                                 + [argument_expression(nm) for nm in kernel_args]))
     body.extend([Assignment(iVar('data', internal_use=True),
                             FunctionCall('inner_J', [symbols('_data_', real=True)]
                                          + SharedNodes.buffer_symbols(buffers) + var_list + param_list
@@ -1333,7 +1335,7 @@ def print_F(eqs_type: str,
         # dispatcher; a Python call, so that the module compiles nothing
         # of the kernels, see ``assembly.py``
         body.append(FunctionCall(F_ASSEMBLY, [symbols('_F_', real=True)]
-                                 + [symbols(nm, real=True) for nm in kernel_args]))
+                                 + [argument_expression(nm) for nm in kernel_args]))
     body.extend(
         [Return(FunctionCall('inner_F',
                              [symbols('_F_', real=True)] + SharedNodes.buffer_symbols(buffers)

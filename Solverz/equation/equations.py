@@ -12,7 +12,7 @@ from scipy.sparse import csc_array, coo_array, issparse
 # from cvxopt import spmatrix, matrix
 
 from Solverz.equation.eqn import Eqn, Ode, EqnDiff, LoopEqn, LoopEqnDiff
-from Solverz.equation.kernel_eqn import KernelEqn, KernelBlockDiff
+from Solverz.equation.kernel_eqn import KernelEqn, KernelBlockDiff, argument_base
 from Solverz.equation.param import ParamBase, Param, IdxParam, TimeSeriesParam
 from Solverz.sym_algebra.symbols import iVar, idx, IdxVar, Para, iAliasVar
 from Solverz.sym_algebra.functions import Slice, Mat_Mul, Diag, SpDiag
@@ -63,14 +63,15 @@ class Equations:
         if eqn.name in self.EQNs.keys():
             raise ValueError(f"Equation {eqn.name} already defined!")
         self.EQNs.update({eqn.name: eqn})
-        self.SYMBOLS.update(eqn.SYMBOLS)
+        base_symbols = {argument_base(s).name: argument_base(s) for s in eqn.SYMBOLS.values()}
+        self.SYMBOLS.update(base_symbols)
         self.a.add(eqn.name)
         if isinstance(eqn, Eqn) and not isinstance(eqn, Ode):
             self.g_list = self.g_list + [eqn.name]
         elif isinstance(eqn, Ode):
             self.f_list = self.f_list + [eqn.name]
 
-        for symbol_ in eqn.SYMBOLS.values():
+        for symbol_ in base_symbols.values():
             if isinstance(symbol_, Para):
                 # this is not fully initialize of Parameters, please use param_initializer
                 self.PARAM[symbol_.name] = Param(symbol_.name,
@@ -644,7 +645,8 @@ class Equations:
         self.trigger_param_updater(y)
 
         args = []
-        for symbol in SYMBOLS.values():
+        for declared in SYMBOLS.values():
+            symbol = argument_base(declared)
             value_obtained = False
             if symbol.name in self.PARAM:
                 temp = self.PARAM[symbol.name].get_v_t(t)
@@ -658,6 +660,12 @@ class Equations:
                     value_obtained = True
             if not value_obtained:
                 raise ValueError(f'Cannot find the values of variable {symbol.name}')
+            if symbol is not declared:
+                index = declared.index
+                if index.stop > len(args[-1]):
+                    raise ValueError(f'Kernel argument {declared.name} exceeds the length '
+                                     f'{len(args[-1])} of {symbol.name}')
+                args[-1] = args[-1][index]
         return args
 
     def eval_diffs(self, eqn_name: str, var_name: str, *args: np.ndarray) -> np.ndarray:

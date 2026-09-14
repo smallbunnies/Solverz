@@ -201,7 +201,7 @@ def generate_modules(eqs: SymEquations,
                       sharing=sharing)
     kernel_blocks = [mb for mb in J.get('mutable_matrix_blocks', []) if mb.get('mode') == 'kernel']
     for mb in kernel_blocks:
-        missing = [nm for nm in mb['kernel_symbols'] if nm not in wrapper_scope]
+        missing = [nm for nm in mb['kernel_symbols'] if nm.split('[', 1)[0] not in wrapper_scope]
         if missing:
             raise RuntimeError(f"J_ does not receive {missing}, which the kernel "
                                f"{mb['kernel_name']!r} reads")

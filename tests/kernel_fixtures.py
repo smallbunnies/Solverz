@@ -97,3 +97,13 @@ def k_trigger_func(x):
 def J_two_short(x, y, k):
     """``J_two`` without its last block: 9 values for 12 declared."""
     return np.concatenate((k * y, k * x, 2.0 * x))
+
+
+@njit(cache=True)
+def F_segment(x, k):
+    return k * x ** 2 - 1.0
+
+
+@njit(cache=True)
+def J_segment(x, k):
+    return 2.0 * k * x

@@ -15,7 +15,8 @@ from scipy.sparse import sparray, csc_array
 from numbers import Number
 
 from Solverz.equation.eqn import Eqn, LoopEqn
-from Solverz.equation.kernel_eqn import KernelEqn, gather as kernel_gather, output_name as kernel_output
+from Solverz.equation.kernel_eqn import (KernelEqn, gather as kernel_gather,
+                                          output_name as kernel_output, argument_expression)
 from Solverz.equation.equations import Equations as SymEquations, FDAE as SymFDAE, DAE as SymDAE, AE as SymAE
 from Solverz.equation.jac import JacBlock, Jac
 from Solverz.equation.hvp import Hvp
@@ -350,7 +351,7 @@ def kernel_call_statement(name: str, arg_names) -> Assignment:
     dispatcher call, whose output the rows or blocks that read it slice, see
     ``kernel_eqn.py``."""
     return Assignment(iVar(kernel_output(name), internal_use=True),
-                      FunctionCall(name, [symbols(nm, real=True) for nm in arg_names]))
+                      FunctionCall(name, [argument_expression(nm) for nm in arg_names]))
 
 
 def print_eqn_assignment(EQNs: Dict[str, Eqn],

@@ -774,3 +774,67 @@ def test_render_modules_writes_the_shared_file_beside_the_module(tmp_path, monke
     F0, J0 = values(reference)
     np.testing.assert_array_equal(mod.mdl.F(POINT, mod.mdl.p), F0)
     np.testing.assert_array_equal(mod.mdl.J(POINT, mod.mdl.p).toarray(), J0)
+
+
+@pytest.mark.parametrize('ode', [False, True])
+def test_contiguous_variable_and_parameter_slices_on_both_backends(tmp_path, ode):
+    from tests.kernel_fixtures import F_segment, J_segment
+    nums = []
+    for kernels in (False, True):
+        m = Model()
+        m.x = Var('x', np.ones(5))
+        m.k = Param('k', [19., 1., 1., 1., 23.])
+        x, k = m.x[1:4], m.k[1:4]
+        if kernels:
+            m.f = KernelEqn('f', [x, k], F_segment,
+                diff_var=x if ode else None,
+                blocks=[KernelBlock(m.x, J_segment, [0, 1, 2], [1, 2, 3])])
+        else:
+            rhs = k * x ** 2 - 1.0
+            m.f = Ode('f', rhs, x) if ode else Eqn('f', rhs)
+        m.left = Eqn('left', m.x[0:1] - 1.)
+        m.right = Eqn('right', m.x[4:5] - 1.)
+        eqs, y = m.create_instance()
+        assert eqs.eqn_size == eqs.vsize == 5
+        nums.append(builds(eqs, y, tmp_path / str(kernels)))
+    ref = nums[0]['inline']
+    for pchange in (False, True):
+        for built in nums:
+            for num in built.values():
+                if pchange:
+                    num.p['k'] = np.array([31., 2., 3., 4., 41.])
+        for pt in (np.ones(5), np.array([1.2, .7, 1.1, 1.4, .8])):
+            args = (0., pt, ref.p) if ode else (pt, ref.p)
+            f0, j0 = ref.F(*args), ref.J(*args).toarray()
+            if not pchange and np.array_equal(pt, np.ones(5)):
+                assert np.max(np.abs(f0)) < 1e-10
+            for num in nums[1].values():
+                args = (0., pt, num.p) if ode else (pt, num.p)
+                np.testing.assert_array_equal(num.F(*args), f0)
+                np.testing.assert_array_equal(num.J(*args).toarray(), j0)
+                if ode:
+                    np.testing.assert_array_equal(num.M.toarray(), ref.M.toarray())
+
+
+def test_sliced_kernel_arguments_must_have_one_declaration():
+    from tests.kernel_fixtures import F_segment
+    x, p = Var('sliced_x', np.ones(4)), Param('sliced_p', np.ones(4))
+    a = KernelEqn('a', [x[0:2], p[0:2]], F_segment)
+    b = KernelEqn('b', [x[2:4], p[2:4]], F_segment)
+    with pytest.raises(ValueError, match='same arguments'):
+        AE([a, b])
+
+
+def test_kernel_argument_slice_refusals():
+    from tests.kernel_fixtures import F_segment
+    x, p = Var('sx', np.ones(4)), Param('sp', np.ones((2, 2)), dim=2)
+    for obj in (x[0], x[0:4:2], x[0:4:1], x[-1:2], x[2:2], x[:], p[0:1]):
+        with pytest.raises((TypeError, ValueError)):
+            KernelEqn('a', [obj], F_segment)
+    with pytest.raises(ValueError, match='declared twice'):
+        KernelEqn('a', [x[0:2], x[0:2]], F_segment)
+    m = Model()
+    m.sx = x
+    m.a = KernelEqn('a', [x[0:5], x], F_segment)
+    with pytest.raises(ValueError, match='exceeds the length'):
+        m.create_instance()
