@@ -4,11 +4,11 @@ import warnings
 import numpy as np
 from Solverz.equation.equations import AE, FDAE, DAE
 from Solverz.equation.param import ParamBase, Param
-from Solverz.equation.eqn import Eqn, Ode
+from Solverz.equation.eqn import Eqn, Ode, LoopEqn
 from Solverz.utilities.address import Address
 from Solverz.variable.variables import Vars
 from Solverz.variable.ssymbol import Var, AliasVar
-from Solverz.sym_algebra.intermediate import Intermediate
+from Solverz.sym_algebra.intermediate import Intermediate, AUTO_PREFIX, all_intermediates, extract_intermediates
 from Solverz.num_api.Array import Array
 from Solverz.utilities.miscellaneous import rearrange_list
 
@@ -35,7 +35,49 @@ class Model:
                     args += [self.init_var(arg)]
         self.var_dict[name].value = Array(init_func.NUM_EQN(*args), dim=1)
 
-    def create_instance(self, eqn_sequence=None, var_sequence=None):
+    def extract_intermediates(self, prefix: str = AUTO_PREFIX):
+        """Name each subtree that the model's equations repeat, in one
+        equation or across several, as an ``Intermediate`` ``<prefix><n>``,
+        and replace the equations by ones that read the nodes, see
+        :func:`Solverz.sym_algebra.intermediate.extract_intermediates`.
+        The nodes the model already holds stay; a ``LoopEqn``, an equation
+        holding ``Mat_Mul``, ``Diag``, an indexed node or a matrix
+        parameter, and one holding a ``Piecewise`` or a relational, are left
+        alone. Returns the new nodes. The equation attributes are replaced
+        by new ``Eqn`` or ``Ode`` objects of the same name, with the
+        provenance ``source`` copied, so a reference taken before the call
+        is stale. A second call finds nothing to name and numbers from the
+        last node of the prefix, so it changes nothing.
+        """
+        names = [k for k, v in vars(self).items()
+                 if isinstance(v, Eqn) and not isinstance(v, LoopEqn) and not v.mixed_matrix_vector]
+        eqns = [getattr(self, k) for k in names]
+        held = [n.name for n in all_intermediates([e.RHS for e in eqns]) if n.name.startswith(prefix)]
+        start = 1 + max((int(n[len(prefix):]) for n in held if n[len(prefix):].isdigit()), default=-1)
+        nodes, reduced = extract_intermediates([e.RHS for e in eqns], prefix=prefix, start=start)
+        if not nodes:
+            return []
+        for key, eqn, rhs in zip(names, eqns, reduced):
+            if rhs is eqn.RHS:
+                continue
+            new = Ode(eqn.name, rhs, eqn.diff_var) if isinstance(eqn, Ode) else Eqn(eqn.name, rhs)
+            source = getattr(eqn, 'source', None)
+            new.source = dict(source) if isinstance(source, dict) else source
+            setattr(self, key, new)
+        return nodes
+
+    def create_instance(self, eqn_sequence=None, var_sequence=None, auto_intermediates=False):
+        """The equations and the initial values of the model.
+
+        With ``auto_intermediates`` the subtrees the equations repeat are
+        named as intermediates first, see :meth:`extract_intermediates`,
+        which replaces the model's equation attributes, so that the
+        derivatives are taken on the expression graph and the printers
+        compute each once; a string names the prefix of the nodes instead
+        of ``_ai_``.
+        """
+        if auto_intermediates:
+            self.extract_intermediates(auto_intermediates if isinstance(auto_intermediates, str) else AUTO_PREFIX)
         attr_dict = vars(self)
 
         eqn_type = 'AE'

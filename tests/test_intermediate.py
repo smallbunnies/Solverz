@@ -23,7 +23,7 @@ import pytest
 import sympy as sp
 from sympy import Symbol, pycode
 
-from Solverz import (Intermediate, Var, Param, Eqn, Ode, Model, LoopEqn, Idx, Mat_Mul, Saturation, sin,
+from Solverz import (Intermediate, Var, Param, Eqn, Ode, Model, LoopEqn, Idx, Mat_Mul, Saturation, sin, exp,
                      AliasVar, made_numerical, module_printer)
 from Solverz.equation.equations import AE, DAE, FDAE
 from Solverz.code_printer.python.module.module_generator import generate_modules, module_sources
@@ -770,11 +770,13 @@ def test_named_rendering_is_byte_stable_across_hash_seeds():
     recompile at every import."""
     script = textwrap.dedent('''
         import hashlib
-        from tests.test_intermediate import three_unit_dae, module_text
+        from tests.test_intermediate import three_unit_dae, module_text, auto_model
         from Solverz import made_numerical
         eqs, y0 = three_unit_dae(True)
         _, code = made_numerical(eqs, y0, backend='inline', output_code=True)
         text = code['F'] + code['J'] + module_text(eqs, y0, make_hvp=True)
+        eqs, y0 = auto_model().create_instance(auto_intermediates=True)
+        text += module_text(eqs, y0)
         print('SHA', hashlib.sha256(text.encode()).hexdigest())
     ''')
     digests = []
@@ -1054,6 +1056,196 @@ def test_a_matrix_block_with_a_triggerable_parameter_prints_as_before():
     assert 'inner_H(_H_, z)' in cd['inner_F'] and 'inner_DH(_DH_, z)' in cd['inner_J']
     assert any('inner_J0(A)' in line for line in cd['inner_J'].splitlines()), cd['inner_J']
     assert 'def inner_J0(A):' in cd['sub_inner_J'][0]
+
+
+# ----------------------------------------------------------------------
+# automatic extraction
+# ----------------------------------------------------------------------
+# A model that names nothing can have its repeated subtrees named by one
+# cse over its right-hand sides, before differentiation, as ``_ai_<n>``
+# nodes; the derivatives are then taken on the graph and the module shares
+# the nodes like hand-named ones.
+
+
+def auto_model():
+    """The three-unit DAE written with nothing named, extracted."""
+    m = Model()
+    m.x1 = Var('x1', [0.1, 0.2, 0.3])
+    m.x2 = Var('x2', [1.0, 2.0, 3.0])
+    m.k = Param('k', [0.5, 0.7, 0.9])
+    m.a = Param('a', [0.5, 1.0, 1.5])
+    m.u = Param('u', 0.3)
+    h1 = sin(m.x1) * m.x2 + m.a * m.x1
+    h2 = h1 ** 2 / (1 + h1 ** 2) + Saturation(h1, 0, 1)
+    x1v, x2v, av = np.array([0.1, 0.2, 0.3]), np.array([1.0, 2.0, 3.0]), np.array([0.5, 1.0, 1.5])
+    h1v = np.sin(x1v) * x2v + av * x1v
+    m.y = Var('y', h1v ** 2 / (1 + h1v ** 2) + np.clip(h1v, 0, 1))
+    m.f1 = Ode('f1', -m.k * h2 + m.u, m.x1)
+    m.f2 = Ode('f2', h1 * m.x2 - m.x1, m.x2)
+    m.g = Eqn('g', m.y - h2)
+    return m
+
+
+def test_extract_intermediates_names_the_repeated_subtrees():
+    from Solverz.sym_algebra.intermediate import extract_intermediates, can_be_extracted
+    x1, x2, k, a, h1, h2 = three_unit_nodes()
+    e_h1 = sin(x1) * x2 + a * x1
+    e_h2 = e_h1 ** 2 / (1 + e_h1 ** 2) + Saturation(e_h1, 0, 1)
+    nodes, reduced = extract_intermediates([-k * e_h2 + 0.3, e_h1 * x2 - x1, 2.0, None])
+    # e_h1 is read by both expressions, so it is the node; e_h1**2, twice
+    # inside e_h2, is an integer power of the node, one multiplication, and
+    # is put back; e_h2 itself occurs once
+    assert [n.name for n in nodes] == ['_ai_0']
+    assert nodes[0].expr == e_h1 and reduced[2] == 2.0 and reduced[3] is None
+    assert reduced[1] == nodes[0] * x2.symbol - x1.symbol
+    assert str(reduced[0]).count('_ai_0**2') == 2
+    # a hand-named node is an atom to the search and stays
+    nodes2, reduced2 = extract_intermediates([-k * h2 + 0.3, h2 * x2, h1 * 2])
+    assert [n.name for n in nodes2] == [] and reduced2[0] == -k.symbol * h2 + 0.3
+    assert not can_be_extracted(Mat_Mul(Param('A', [[1.0, 2.0], [3.0, 4.0]], dim=2, sparse=True), x1))
+    # numbering continues from ``start``, and the prefix is free
+    nodes3, _ = extract_intermediates([-k * e_h2 + 0.3, e_h1 * x2], prefix='_ai_dc_', start=4)
+    assert [n.name for n in nodes3] == ['_ai_dc_4']
+    # a negation or a scalar multiple of an atom is not worth a node
+    y = Var('y', [1.0, 2.0, 3.0])
+    nodes4, reduced4 = extract_intermediates([y - (sin(x1) * k + sin(x1) ** 2), sin(x1) * k * 3 - y, 2 * x2 - 2 * x2 * y])
+    assert [(n.name, str(n.expr)) for n in nodes4] == [('_ai_0', 'sin(x1)'), ('_ai_1', '_ai_0*k')], \
+        'sin(x1) and sin(x1)*k are nodes; -y, 2*x2 and sin(x1)**2 are put back'
+    assert str(reduced4[1]) == '3*_ai_1 - y' and str(reduced4[2]) == '-2*x2*y + 2*x2'
+    # a condition of a Piecewise is a subtree cse would lift out; such an
+    # expression takes no part
+    cond = sp.And(x1.symbol > 0, x2.symbol > 0)
+    pw = sp.Piecewise((sin(x1) * x2, cond), (0, True))
+    assert not can_be_extracted(pw)
+    nodes5, reduced5 = extract_intermediates([pw, sp.Piecewise((sin(x1), cond), (1, True))])
+    assert nodes5 == [] and reduced5[0] is pw
+
+
+def test_the_extracted_model_is_the_named_one(tmp_path):
+    """The extracted three-unit DAE agrees with the hand-named and with the
+    substituted one to rounding on both backends, its nodes are the two
+    hand-named quantities under other names, and its Jacobian is the
+    named form's, the true dependency pattern included."""
+    eqs_a, y0_a = auto_model().create_instance(auto_intermediates=True)
+    eqs_n, y0_n = three_unit_dae(True)
+    eqs_p, y0_p = three_unit_dae(False)
+    assert [n.name for n in eqs_a.intermediates][:2] == ['_ai_0', '_ai_1'], 'h1 and h2 under other names'
+    assert eqs_a.EQNs['f1'].RHS.atoms(Intermediate) and not eqs_p.EQNs['f1'].RHS.atoms(Intermediate)
+    assert eqs_a.EQNs['f1'].source is None
+    names = lambda e: {(row, v.name) for row, blocks in e.jac.blocks_sorted.items() for v in blocks}  # noqa: E731
+    for e, y in ((eqs_a, y0_a), (eqs_n, y0_n)):
+        e.FormJac(y)
+    assert names(eqs_a) == names(eqs_n)
+    num_a = made_numerical(eqs_a, y0_a, backend='inline')
+    num_n = made_numerical(eqs_n, y0_n, backend='inline')
+    num_p = made_numerical(eqs_p, y0_p, backend='inline')
+    mod_a, code = made_numerical(eqs_a, y0_a, directory=str(tmp_path), jit=False, output_code=True)
+    assert 'inner_H(_H_, a, x1, x2)' in code['F'] and '_ai_0 = a*x1 + x2*np.sin(x1)' in code['F']
+    for label, y in zip(('y0', 'perturbed'), points(y0_a)):
+        agree(_F(num_n, eqs_n, y), _F(num_a, eqs_a, y), f'auto against named F at {label}')
+        agree(_J(num_n, eqs_n, y), _J(num_a, eqs_a, y), f'auto against named J at {label}')
+        agree(_F(num_p, eqs_p, y), _F(num_a, eqs_a, y), f'auto against substituted F at {label}')
+        agree(_J(num_p, eqs_p, y), _J(num_a, eqs_a, y), f'auto against substituted J at {label}')
+        np.testing.assert_array_equal(_F(num_a, eqs_a, y), _F(mod_a, eqs_a, y))
+        np.testing.assert_array_equal(_J(num_a, eqs_a, y), _J(mod_a, eqs_a, y))
+
+
+def test_extraction_is_deterministic_and_idempotent():
+    m1, m2 = auto_model(), auto_model()
+    n1, n2 = m1.extract_intermediates(), m2.extract_intermediates()
+    assert [(n.name, n.expr) for n in n1] == [(n.name, n.expr) for n in n2]
+    assert m1.extract_intermediates() == [], 'nothing left to name'
+    assert m1.f1.RHS == m2.f1.RHS
+    # a second extraction after an edit numbers from the last node
+    m1.h = Eqn('h', sin(m1.x1) * m1.x2 * 2 + sin(m1.x1) * m1.x2 * m1.k)
+    more = m1.extract_intermediates()
+    assert [n.name for n in more] == ['_ai_2']
+    eqs, y0 = m1.create_instance()
+    assert len(eqs.intermediates) >= 3
+
+
+def test_extraction_leaves_the_named_nodes_and_the_matrix_equations_alone():
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.y = Var('y', [0.5, 1.5])
+    m.k = Param('k', 2.0)
+    m.A = Param('A', [[1.0, 3.0], [-1.0, 2.0]], dim=2, sparse=True)
+    m.h = Intermediate('h', m.k * m.x ** 2)
+    m.e1 = Eqn('e1', exp(m.h) * m.y - 1)
+    m.e2 = Eqn('e2', exp(m.h) + m.x * m.y ** 2 + m.x * m.y ** 2 * m.k)
+    m.e3 = Eqn('e3', Mat_Mul(m.A, m.x) * 2 + Mat_Mul(m.A, m.x) - m.y)
+    m.e4 = Eqn('e4', m.x - Mat_Mul(m.A, m.y))
+    plain = Model()
+    for key, value in vars(m).items():
+        setattr(plain, key, value)
+    eqs_p, y0_p = plain.create_instance()
+    nodes = m.extract_intermediates()
+    assert [n.name for n in nodes] == ['_ai_0', '_ai_1'] and m.h is nodes[0].expr.atoms(Intermediate).pop()
+    assert m.e3.mixed_matrix_vector and m.e3.RHS.has(Mat_Mul) and not m.e3.RHS.atoms(Intermediate)
+    eqs, y0 = m.create_instance()
+    assert {n.name for n in eqs.intermediates} >= {'h', '_ai_0', '_ai_1'}
+    num, num_p = made_numerical(eqs, y0, backend='inline'), made_numerical(eqs_p, y0_p, backend='inline')
+    for label, y in zip(('y0', 'perturbed'), points(y0)):
+        agree(_F(num_p, eqs_p, y), _F(num, eqs, y), f'extraction beside names F at {label}')
+        agree(_J(num_p, eqs_p, y), _J(num, eqs, y), f'extraction beside names J at {label}')
+
+
+def test_the_extraction_prefix_is_reserved_to_the_nodes():
+    """No variable, parameter or hand-named intermediate may carry it, so
+    an extracted node can shadow nothing; an extracted node copies and
+    pickles to itself like any other."""
+    with pytest.raises(ValueError, match='_ai_'):
+        Var('_ai_0', 1)
+    with pytest.raises(ValueError, match='_ai_'):
+        Param('_ai_1', 1.0)
+    with pytest.raises(ValueError, match='reserved to the nodes of extract_intermediates'):
+        Intermediate('_ai_x', Var('x', 1) * 2)
+    from Solverz.sym_algebra.intermediate import extract_intermediates
+    x = Var('x', [1.0, 2.0])
+    (node,), _ = extract_intermediates([sin(x) * 2 + sin(x) ** 3])
+    assert node.name == '_ai_0' and pickle.loads(pickle.dumps(node)) is node and copy.deepcopy(node) is node
+
+
+def test_extraction_keeps_what_the_printers_and_the_devices_need(tmp_path):
+    """The provenance of a rebuilt equation, a ``LoopEqn`` and a sliced
+    variable beside the extraction, and the compiled module."""
+    from Solverz import TimeSeriesParam
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.z = Var('z', [0.0, 0.0])
+    m.w = Var('w', [0.5, 1.5])
+    m.pl = TimeSeriesParam('pl', v_series=[1.0, 3.0], time_series=[0.0, 10.0])
+    i = Idx('i')
+    xs = sp.IndexedBase('x')
+    m.f = LoopEqn('f', outer_index=i, n_outer=2, body=2 * xs[i] * xs[i] - xs[i], var_map={'x': m.x})
+    u = sin(m.x) * m.pl + m.x[0:2] * m.w
+    m.g = Ode('g', m.z - u ** 2, m.z)
+    m.h = Eqn('h', exp(u) - m.w)
+    m.g.source = {'component': 'unit', 'package': 'pkg', 'version': '1'}
+    plain = Model()
+    for key, value in vars(m).items():
+        setattr(plain, key, value)
+    eqs_p, y0_p = plain.create_instance()
+    nodes = m.extract_intermediates()
+    assert [n.name for n in nodes] == ['_ai_0'] and m.f is plain.f and m.g is not plain.g
+    assert m.g.source == {'component': 'unit', 'package': 'pkg', 'version': '1'} and m.g.source is not plain.g.source
+    eqs, y0 = m.create_instance()
+    assert eqs.EQNs['g'].source['component'] == 'unit'
+    num_p = made_numerical(eqs_p, y0_p, directory=str(tmp_path / 'p'), jit=False)
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 'a'), jit=False, output_code=True)
+    assert 'inner_H(_H_, pl, w, x)' in code['F'] and 'for ' in code['F']
+    y = np.array([1.0, 2.0, 0.0, 0.0, 0.5, 1.5])
+    for t in (0.0, 5.0):
+        agree(np.asarray(num_p.F(t, y, num_p.p)), np.asarray(num.F(t, y, num.p)), f'extraction beside a loop, F at t={t}')
+        agree(num_p.J(t, y, num_p.p).toarray(), num.J(t, y, num.p).toarray(), f'extraction beside a loop, J at t={t}')
+    # compiled, the extracted three-unit DAE against the inline named one
+    eqs_a, y0_a = auto_model().create_instance(auto_intermediates=True)
+    eqs_n, y0_n = three_unit_dae(True)
+    inline = made_numerical(eqs_n, y0_n, backend='inline')
+    compiled = made_numerical(eqs_a, y0_a, directory=str(tmp_path / 'c'))
+    for label, y in zip(('y0', 'perturbed'), points(y0_a)):
+        agree(_F(inline, eqs_n, y), _F(compiled, eqs_a, y), f'compiled extracted F at {label}')
+        agree(_J(inline, eqs_n, y), _J(compiled, eqs_a, y), f'compiled extracted J at {label}')
 
 
 def test_the_buffer_and_node_function_names_are_reserved():

@@ -34,6 +34,13 @@ substitution into the definition, by ``subs`` or ``xreplace``, raises
 ``NotImplementedError`` instead of leaving a stale definition in silence.
 A definition may hold no matrix or indexed node, because ``has(Mat_Mul)``
 and the ``LoopEqn`` body rewriter cannot look inside an atom.
+
+A model that names nothing can have its nodes extracted: ``extract_intermediates``
+runs one ``sympy.cse`` over the right-hand sides before differentiation and
+wraps each subtree that occurs more than once as a node ``_ai_<n>``, so
+that the chain rule copies nothing and the printers share the node like a
+hand-named one; ``Model.create_instance(auto_intermediates=True)`` does
+this for every plain equation of a model.
 """
 from __future__ import annotations
 
@@ -41,8 +48,11 @@ import keyword
 import re
 from typing import Dict, Iterable, List, Sequence, Tuple
 
-from sympy import Basic, Derivative, Expr, Idx, Indexed, IndexedBase, S, Sum, Symbol, sympify
+from sympy import (Basic, Derivative, Expr, Idx, Indexed, IndexedBase, Mul, Pow, S, Sum, Symbol, cse,
+                   numbered_symbols, sympify)
 from sympy.codegen.ast import Assignment
+from sympy.core.relational import Relational
+from sympy.logic.boolalg import BooleanAtom, BooleanFunction
 from sympy.core.cache import cacheit
 from sympy.core.sorting import default_sort_key
 from sympy.printing.numpy import _known_constants_numpy, _known_functions_numpy
@@ -74,10 +84,15 @@ _PRINTED_NAMES = (frozenset({'np', 'sps', 'SolCF', 'numpy', 'scipy', 'math', 'bu
 _FDAE_STAGE = re.compile(r'^y_\d+$')
 #: every helper the code generator emits starts with this
 _RESERVED_PREFIX = '_sz_'
+#: the prefix of the nodes ``extract_intermediates`` names; reserved to it in
+#: ``Solverz_internal_prefixes``, so that no variable, parameter or hand-named
+#: intermediate can carry it
+AUTO_PREFIX = '_ai_'
 
 
-def check_name(name) -> str:
-    """The name, if it can be the local variable of a generated kernel."""
+def check_name(name, auto: bool = False) -> str:
+    """The name, if it can be the local variable of a generated kernel;
+    ``auto`` admits the prefix of ``extract_intermediates``."""
     if isinstance(name, Symbol):
         name = name.name
     if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
@@ -86,6 +101,11 @@ def check_name(name) -> str:
         raise ValueError(f"Intermediate name {name!r} is a local of the generated kernels")
     if name in _PRINTED_NAMES:
         raise ValueError(f"Intermediate name {name!r} is a module or function the generated kernels call")
+    if name.startswith(AUTO_PREFIX):
+        if auto:
+            return name
+        raise ValueError(f"Intermediate name {name!r} starts with the prefix {AUTO_PREFIX!r}, "
+                         f"which is reserved to the nodes of extract_intermediates")
     if name.startswith(_RESERVED_PREFIX) or any(name.startswith(p) for p in Solverz_internal_prefixes):
         raise ValueError(f"Intermediate name {name!r} starts with the prefix {_RESERVED_PREFIX!r}, "
                          f"which the code generator reserves for its helpers")
@@ -148,8 +168,9 @@ class Intermediate(Symbol):
     _iterable = False  # sp.lambdify gets into an infinite loop otherwise
     _diff_wrt = False  # nothing is differentiated by an intermediate
 
-    def __new__(cls, name, expr):
-        name = check_name(name)
+    def __new__(cls, name, expr, _auto: bool = False):
+        # ``_auto`` is the extractor's: it admits the prefix reserved to it
+        name = check_name(name, auto=_auto)
         expr = check_definition(name, sympify(sSym2Sym(expr)))
         return cls._make(name, expr)
 
@@ -168,7 +189,7 @@ class Intermediate(Symbol):
         return super()._hashable_content() + (self.expr,)
 
     def __getnewargs_ex__(self):
-        return (self.name, self.expr), {}
+        return (self.name, self.expr), {'_auto': self.name.startswith(AUTO_PREFIX)}
 
     @property
     def free_symbols(self):
@@ -200,7 +221,8 @@ class Intermediate(Symbol):
             return S.Zero
         if not (any(isinstance(f, VARIABLES) for f in d.free_symbols) or direct_children(d)):
             return d  # a parameter-only or numeric derivative stays a constant slice
-        return Intermediate(f'{self.name}_d_{sanitize_var(s)}', d)
+        # the derivative of an extracted node carries its prefix
+        return Intermediate(f'{self.name}_d_{sanitize_var(s)}', d, _auto=self.name.startswith(AUTO_PREFIX))
 
     def _touches(self, old) -> bool:
         return bool(self.expr.has(old)) or bool(getattr(old, 'free_symbols', set()) & self._free)
@@ -313,6 +335,75 @@ def _reduce(expr):
     if not children:
         return expr
     return expr.xreplace({c: Symbol(c.name, real=True) for c in children})
+
+
+#: the boolean nodes a definition cannot hold: ``cse`` lifts a condition of
+#: a ``Piecewise`` out on its own, and an intermediate is an expression
+_BOOLEAN = (Relational, BooleanFunction, BooleanAtom)
+
+
+def can_be_extracted(expr) -> bool:
+    """Whether ``extract_intermediates`` may take a subtree of ``expr`` as a
+    definition: an elementwise expression with no matrix, indexed,
+    unevaluated or boolean node and no matrix parameter, the rule of
+    ``check_definition`` (which sees the atoms of a subtree; a condition of
+    a ``Piecewise`` is a subtree too)."""
+    if not isinstance(expr, Expr) or expr.has(*FORBIDDEN_IN_DEFINITION, *_BOOLEAN):
+        return False
+    return not any(isinstance(s, (Para, IdxPara)) and s.dim == 2 for s in expr.free_symbols)
+
+
+def _trivial(expr) -> bool:
+    """A definition of one cheap operation on an atom, a negation or a
+    scalar multiple or an integer power of it: not worth a node, whose
+    store and loads cost more than the operation."""
+    if isinstance(expr, Mul) and len(expr.args) == 2 and expr.args[0].is_Number and expr.args[1].is_Atom:
+        return True
+    return isinstance(expr, Pow) and expr.base.is_Atom and expr.exp.is_Integer
+
+
+def extract_intermediates(exprs: Sequence, prefix: str = AUTO_PREFIX, start: int = 0
+                          ) -> Tuple[List[Intermediate], list]:
+    """``(nodes, reduced)``: one ``Intermediate`` per subtree that occurs more
+    than once in the expressions, within one or across several, named
+    ``<prefix><n>`` from ``start`` in dependency order, and the expressions
+    with each subtree replaced by its node. The nodes the expressions
+    already hold are atoms to the search and stay as they are. An
+    expression that :func:`can_be_extracted` refuses takes no part and
+    comes back as it is; a subtree of one cheap operation on an atom, a
+    negation, a scalar multiple, an integer power, is put back where it
+    occurs rather than made a node.
+
+    One ``sympy.cse`` over the right-hand sides before differentiation
+    costs milliseconds; the same repeats found after differentiation, by
+    print-time cse, have been copied along every path of the chain rule
+    first, see the module docstring. The reduced expressions evaluate to
+    the originals to rounding: ``cse`` may factor a common part of a sum,
+    which changes the order of an accumulation.
+    """
+    exprs = list(exprs)
+    take = [i for i, e in enumerate(exprs) if can_be_extracted(e)]
+    if not take:
+        return [], exprs
+    reps, red = cse([exprs[i] for i in take], symbols=numbered_symbols('_sz_ai_tmp_', real=True),
+                    optimizations=None, order='canonical')
+    if not reps:
+        return [], exprs
+    # a temporary maps to its node, or to its expression when it is not
+    # worth a node; a later definition reads earlier temporaries
+    node_of: Dict[Symbol, Expr] = {}
+    nodes: List[Intermediate] = []
+    for sym, ex in reps:
+        ex = ex.xreplace(node_of)
+        if _trivial(ex):
+            node_of[sym] = ex
+            continue
+        node = Intermediate(f'{prefix}{start + len(nodes)}', ex, _auto=True)
+        node_of[sym] = node
+        nodes.append(node)
+    for i, r in zip(take, red):
+        exprs[i] = r.xreplace(node_of)
+    return nodes, exprs
 
 
 def symbol_names(exprs: Iterable) -> set:
