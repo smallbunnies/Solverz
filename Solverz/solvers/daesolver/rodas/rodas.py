@@ -79,9 +79,12 @@ def Rodas(dae: nDAE,
     t = t0
     hmin = 16 * np.spacing(t0)
     uround = np.spacing(1.0)
-    T = np.zeros((10001,))
+    # Dense output may emit many requested points inside one accepted step.
+    # Reserve the full requested grid plus one terminal event before writing it.
+    output_capacity = max(10001, len(tspan) + 1)
+    T = np.zeros((output_capacity,))
     T[nt] = t0
-    Y = np.zeros((10001, vsize))
+    Y = np.zeros((output_capacity, vsize))
     y0 = DaeIc(dae, y0, t0, opt.rtol)  # check and modify initial values
     Y[0, :] = y0
 
