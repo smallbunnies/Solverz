@@ -17,13 +17,15 @@ kernel once per call however many rows or blocks read it.
 The printers write the values of a kernel into the residual and the
 Jacobian data array at the addresses a symbolic row or block gets, so
 placeholder rows and symbolic rows mix in one ``Equations``. The module
-backend imports a kernel from its module by name and calls it inside
-``inner_F`` and ``inner_J``, so with a Numba kernel the call is compiled
-into the dispatcher; the inline backend calls the same function from
-Python. A kernel is therefore a module-level function with a name that is
-an identifier, importable as ``<module>.<name>``, defined in a source
-file; nothing is derived from its body, which is a Python function or,
-for a compiled module, a Numba dispatcher. A row kernel runs once at the
+backend imports a kernel from its module by name into a shared assembly,
+a pair of functions written once per set of kernels and compiled once per
+machine, which the wrappers ``F_`` and ``J_`` call with the addresses of
+the rows and blocks as arrays, see ``Solverz/code_printer/assembly.py``;
+the inline backend calls the same function from Python. A kernel is
+therefore a module-level function with a name that is an identifier,
+importable as ``<module>.<name>``, defined in a source file; nothing is
+derived from its body, which is a Python function or, for a compiled
+module, a Numba dispatcher. A row kernel runs once at the
 initial point, when the row is sized; a block kernel never runs before
 the generated ``J_`` does. Every declaration of one kernel, by a row or a
 block, names the same arguments in the same order.
@@ -31,7 +33,7 @@ block, names the same arguments in the same order.
 The values of a block are declared in any order of its positions. The
 module stores a block in the column-major order of SciPy's CSC format,
 and a block whose positions are declared in another order is gathered
-through a permutation that is a constant of the module. Two positions of
+through a permutation the module passes to the shared assembly. Two positions of
 one block may not coincide, since the module stores one value per
 position; a kernel that has two contributions to one entry sums them.
 
@@ -63,7 +65,9 @@ from Solverz.variable.ssymbol import Var, sSym2Sym, sSymBasic
 
 #: the local of a dispatcher that holds the output of a kernel: ``_sz_out_<kernel>``
 OUTPUT_PREFIX = '_sz_out_'
-#: the module-level constants of the kernel blocks: ``_sz_kernel_perm_<n>``
+#: the address tables of the kernel rows and blocks in a module, arrays
+#: the wrappers pass to the shared assembly: ``_sz_kernel_rows_<kernel>``,
+#: ``_sz_kernel_blocks_<kernel>`` and ``_sz_kernel_perm``
 KERNEL_PREFIX = '_sz_kernel_'
 
 #: names the generated module binds besides the variables and parameters
@@ -72,6 +76,8 @@ _MODULE_NAMES = frozenset({
     'row', 'col', 'row_hvp', 'col_hvp', 'data_hvp', 'p__', 'y__', 'p', 'y', 'mdl', 'time',
     '_sz_coo2csc', '_F_size_', 'F_', 'J_', 'Hvp_', 'inner_F', 'inner_J', 'inner_Hvp',
     'inner_H', 'inner_DH', 'inner_D2H', 't', 'out',
+    # the two functions of the shared assembly, see ``assembly.py``
+    'inner_F_kernels', 'inner_J_kernels',
 })
 _KERNEL_LIKE = re.compile(r'inner_(F|J|Hvp|H|DH|D2H)\d*')
 
@@ -116,14 +122,15 @@ def kernel_import(kernel) -> Tuple[str, str, str]:
 
     The kernel must be a module-level function, ``<module>.<name>`` must
     resolve to the very object, and the module must be importable, since
-    the generated module imports it at load. The digest is part of the
-    printed module, so a model met again after the file that defines the
-    kernel changed prints another module and Numba compiles the assembly
-    again, instead of reusing a compiled dispatcher into which the old
-    kernel was inlined, which Numba's cache would not detect. The digest
-    covers that one file: a change in another file the kernel calls into
-    is not seen, so a kernel keeps what it calls in its own file, or the
-    module cache is cleared by hand.
+    the shared assembly imports it at load. The digest is part of the
+    shared text, whose key is part of the printed module, so a model met
+    again after the file that defines the kernel changed prints another
+    module and another assembly and Numba compiles the assembly again,
+    instead of reusing a compiled one into which the old kernel was
+    inlined, which Numba's cache would not detect. The digest covers that
+    one file: a change in another file the kernel calls into is not seen,
+    so a kernel keeps what it calls in its own file, or the module cache
+    is cleared by hand.
     """
     name = kernel_name(kernel)
     module = getattr(kernel, '__module__', None)
@@ -274,13 +281,14 @@ class KernelCall(Function):
 
 
 class KernelGather(Function):
-    """The values of one row or block read from the output of its kernel:
-    ``<output>``, ``<output>[start:stop]`` when the row or block declared a
-    slice, followed by ``[<perm>]`` when the block's positions were
-    declared in another order than the module stores them. ``index`` is
-    ``Tuple(start, stop)`` or the empty ``Tuple``; ``perm`` a ``Symbol``,
-    the module-level constant, a ``Tuple`` of integers printed as a list
-    literal by the inline backend, or the empty ``Tuple``."""
+    """The values of one row or block read from the output of its kernel by
+    the inline backend: ``<output>``, ``<output>[start:stop]`` when the row
+    or block declared a slice, followed by ``[[<perm>]]`` when the block's
+    positions were declared in another order than the module stores them.
+    ``index`` is ``Tuple(start, stop)`` or the empty ``Tuple``; ``perm`` a
+    ``Tuple`` of integers printed as a list literal, or the empty ``Tuple``.
+    The module backend prints no gather: its shared assembly reads the
+    addresses from arrays, see ``Solverz/code_printer/assembly.py``."""
 
     @classmethod
     def eval(cls, *args):
@@ -291,9 +299,7 @@ class KernelGather(Function):
         text = printer._print(output)
         if len(index) == 2:
             text += f'[{int(index[0])}:{int(index[1])}]'
-        if isinstance(perm, Symbol):
-            text += f'[{perm.name}]'
-        elif len(perm):
+        if len(perm):
             text += '[[' + ', '.join(str(int(p)) for p in perm) + ']]'
         return text
 
@@ -306,15 +312,10 @@ class KernelGather(Function):
 
 def gather(name: str, index: Optional[slice], perm=None) -> KernelGather:
     """The :class:`KernelGather` of the output of the kernel ``name``;
-    ``perm`` is ``None``, the name of the module-level constant, or the
-    permutation itself for a list literal."""
+    ``perm`` is ``None`` or the permutation itself, printed as a list
+    literal."""
     idx_ = SymTuple(Integer(index.start), Integer(index.stop)) if index is not None else SymTuple()
-    if perm is None:
-        perm_ = SymTuple()
-    elif isinstance(perm, str):
-        perm_ = Symbol(perm)
-    else:
-        perm_ = SymTuple(*(Integer(int(p)) for p in perm))
+    perm_ = SymTuple() if perm is None else SymTuple(*(Integer(int(p)) for p in perm))
     return KernelGather(Symbol(output_name(name)), idx_, perm_)
 
 
@@ -556,12 +557,6 @@ def kernel_functions(EQNs: Dict[str, Eqn]) -> Dict[str, Callable]:
             for name, kernel in eqn.kernels.items():
                 out.setdefault(name, kernel)
     return out
-
-
-def kernel_imports(EQNs: Dict[str, Eqn]) -> List[Tuple[str, str, str]]:
-    """``(module, name, digest)`` of every kernel, in name order; the
-    import lines of the generated module."""
-    return sorted(kernel_import(k) for k in kernel_functions(EQNs).values())
 
 
 def check_kernel_arguments(EQNs: Dict[str, Eqn], available: Iterable[str], where: str):

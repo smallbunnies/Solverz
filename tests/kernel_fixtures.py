@@ -71,6 +71,13 @@ def plain_F_two(x, y, k):
     return np.concatenate((s * x - 1.0, s + x ** 2 - 1.0))
 
 
+def plain_first(x, a):
+    """``x`` itself, whatever ``a`` is: a plain kernel that declares an
+    argument it does not read, for the generate-time check of what the
+    wrappers pass on."""
+    return np.array(x, dtype=float)
+
+
 def x(x, y, k):
     """A kernel named like a variable of the model."""
     return x

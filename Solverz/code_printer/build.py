@@ -15,6 +15,12 @@ compile is paid once per structure; the parameters of the instance at hand
 are the ones the returned object carries. Rewriting the files would make
 Numba compile again, since its cache is keyed on the file.
 
+The kernel rows and blocks of a model, see ``Solverz/equation/kernel_eqn.py``,
+are assembled by a pair of functions shared by every module that calls the
+same kernels, written once beside the module directories and compiled once
+per machine, see ``Solverz/code_printer/assembly.py``; a module whose rows
+are all kernel rows compiles nothing of its own.
+
 ``'inline'`` compiles the printed code in the running process, which takes
 no file and no Numba compile and evaluates more slowly.
 """
@@ -29,6 +35,7 @@ import tempfile
 import numpy as np
 from scipy.sparse import issparse
 
+from Solverz.code_printer.assembly import write_assembly
 from Solverz.code_printer.backend import resolve_backend, resolve_cse
 from Solverz.code_printer.python.inline.inline_printer import made_numerical as _made_numerical_inline
 from Solverz.code_printer.python.module.module_generator import (generate_modules, module_sources,
@@ -207,6 +214,10 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
     dirname = f'{base}_{key[:8]}'
     root = cache_root(directory)
     location = os.path.join(root, dirname)
+    if code_dict.get('assembly'):
+        # the shared assembly of the kernel rows, beside the module
+        # directories, written once per text, see ``assembly.py``
+        write_assembly(root, code_dict['assembly_key'], code_dict['assembly'])
     if not _is_hit(location, key):
         print(f"Rendering python modules!")
         sources = module_sources(dirname, code_dict, eqn_type, eqn_param, modules, jit)
@@ -234,5 +245,7 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
                                  + list(code_dict['sub_inner_J'])
                                  + list(code_dict.get('mut_mat_block_funcs', []))),
                 'module': module_code}
+        if code_dict.get('assembly'):
+            code['assembly'] = code_dict['assembly']
         return num, code
     return num

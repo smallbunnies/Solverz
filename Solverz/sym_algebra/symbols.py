@@ -106,6 +106,9 @@ def IndexKey(index) -> Basic:
 Solverz_internal_name = ['y_', 'F_', 'F__', 'p_', 'J_', 'p__',
                          'row', 'col', 'data', '_F_', 'data_', 'Hvp_', 'v_', 'row_hvp', 'col_hvp', 'data_hvp',
                          '_data_', '_data_hvp',
+                         # the two functions of the shared assembly of the kernel rows, see
+                         # ``Solverz/code_printer/assembly.py``
+                         'inner_F_kernels', 'inner_J_kernels',
                          # the node buffers of a module, their lengths and the
                          # functions that fill them, which the dispatchers call, see
                          # ``Solverz/code_printer/python/module/nodes.py``

@@ -402,14 +402,10 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
             # LoopEqns, this is a no-op (``njit_arg_names`` falls back
             # to all SYMBOLS).
             if isinstance(eqn, KernelEqn):
-                # a kernel row prints no ``inner_F<N>``: the kernel is
-                # called once and the row takes its slice, as in
-                # ``print_eqn_assignment_with_precompute``
-                if eqn.kernel_name not in called:
-                    eqn_declaration.append(kernel_call_statement(eqn.kernel_name, eqn.SYMBOLS))
-                    called.add(eqn.kernel_name)
-                eqn_declaration.append(Assignment(_F_[eqn_address],
-                                                  kernel_gather(eqn.kernel_name, eqn.index)))
+                # a kernel row prints nothing in the module form, as in
+                # ``print_eqn_assignment_with_precompute``: the shared
+                # assembly the wrapper calls writes it, see
+                # ``Solverz/code_printer/assembly.py``
                 count = count + 1
                 continue
             if isinstance(eqn, LoopEqn):
