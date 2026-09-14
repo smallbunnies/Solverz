@@ -229,7 +229,11 @@ def Rodas(dae: nDAE,
                 valueold = value
                 value, isterminal, direction = events(t, ynew)
                 value_save = value
-                ff = np.where(value * valueold < 0)[0]
+                # Include a root exactly at the accepted endpoint. A
+                # strict sign-product test loses positive -> zero -> negative.
+                # An initial zero is left alone, preserving the event API's
+                # initial-point convention.
+                ff = np.where((value * valueold < 0) | ((value == 0) & (valueold != 0)))[0]
                 if ff.size > 0:
                     for i in ff:
                         v0 = valueold[i]
@@ -280,9 +284,13 @@ def Rodas(dae: nDAE,
                                 if iterate > 100:
                                     print(f"Lost Event in interval [{told}, {t}].\n")
                                     break
-                            if np.abs(tevent - told) < opt.event_duration:
-                                # We're not going to find events closer than tol.
-                                break
+                            # The exclusion interval separates repeated reports
+                            # of the SAME event. A real crossing can occur
+                            # arbitrarily soon after an accepted step.
+                            previous = te[:nevent + 1][ie[:nevent + 1] == i]
+                            if previous.size and np.abs(tevent - previous[-1]) < opt.event_duration:
+                                value = value_save
+                                continue
                             t = tevent
                             ynew = ynext
                             nevent += 1
