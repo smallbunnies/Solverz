@@ -2051,6 +2051,10 @@ def _translate_loop_body(expr) -> str:
         # both the body (scalar Param element access) and the
         # sparse-walker inner loop.
         return str(int(expr))
+    if expr is sp.oo:
+        return 'np.inf'
+    if expr is -sp.oo:
+        return '-np.inf'
     if isinstance(expr, (sp.Float, sp.Rational)):
         return str(float(expr))
     if isinstance(expr, int):
@@ -2398,6 +2402,10 @@ def _translate_loop_body_njit(expr, state) -> str:
         # both the body (scalar Param element access) and the
         # sparse-walker inner loop.
         return str(int(expr))
+    if expr is sp.oo:
+        return 'np.inf'
+    if expr is -sp.oo:
+        return '-np.inf'
     if isinstance(expr, (sp.Float, sp.Rational)):
         return str(float(expr))
     if isinstance(expr, int):
