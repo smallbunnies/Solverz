@@ -1033,6 +1033,29 @@ def test_a_chain_of_32_prints_each_definition_once_in_the_module():
     assert len(text) < 40_000, len(text)
 
 
+def test_a_matrix_block_with_a_triggerable_parameter_prints_as_before():
+    """A matrix block whose derivative is a triggerable dense ``Para`` is
+    a kernel that the node tables skip; the sharing branch must not claim
+    it. The module prints as it did for that block, the parameter its one
+    argument. Only the printing is checked: a dense triggerable matrix
+    block does not run on the module backend, with or without sharing,
+    since its kernel returns the matrix where the data slice expects its
+    entries."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.z = Var('z', [0.5, 1.5])
+    m.A = Param('A', [[1.0, 3.0], [-1.0, 2.0]], dim=2, sparse=False, triggerable=True, trigger_var=['z'],
+                trigger_fun=lambda z: np.diag(z))
+    m.h = Intermediate('h', m.z ** 2)
+    m.e1 = Eqn('e1', Mat_Mul(m.A, m.x) - 1)
+    m.e2 = Eqn('e2', m.h - m.x)
+    eqs, y0 = m.create_instance()
+    cd = generate_modules(eqs, y0, numba=False)['code_dict']
+    assert 'inner_H(_H_, z)' in cd['inner_F'] and 'inner_DH(_DH_, z)' in cd['inner_J']
+    assert any('inner_J0(A)' in line for line in cd['inner_J'].splitlines()), cd['inner_J']
+    assert 'def inner_J0(A):' in cd['sub_inner_J'][0]
+
+
 def test_the_buffer_and_node_function_names_are_reserved():
     """A variable named ``inner_H`` would enter ``inner_F`` as an argument
     and shadow the node function it calls."""

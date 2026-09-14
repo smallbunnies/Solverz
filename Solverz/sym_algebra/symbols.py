@@ -123,7 +123,9 @@ Solverz_internal_name = ['y_', 'F_', 'F__', 'p_', 'J_', 'p__',
 #                 row/col-scale scaling vectors, mapping arrays).
 # - ``_sz_cse_``: the temporaries of the subexpressions a printed kernel
 #                 computes once (``Solverz/code_printer/python/cse.py``).
-Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_']
+# - ``_sz_shared_``: the temporaries of the subexpressions the kernels of a
+#                 dispatcher share, computed once per call ahead of them.
+Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_', '_sz_shared_']
 
 
 def ValueKey(value) -> tuple:

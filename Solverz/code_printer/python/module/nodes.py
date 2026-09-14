@@ -19,11 +19,14 @@ fills ``_data_``:
   product.
 
 A kernel that reads a node receives it as a slice of the buffer and keeps
-only its own expression; a kernel that reads none is printed as before. The
-definitions go through ``print_definitions`` and the kernel expressions
-through ``cse_statements`` exactly as the inline backend prints them, so the
-text of every statement is the same in the two backends and their values
-agree to the bit.
+only its own expression. The subtrees that two or more kernels of a
+dispatcher repeat are computed once per call as well, in the dispatcher
+ahead of the kernels, as the temporaries ``_sz_shared_<n>`` of
+``shared_cse_statements``; a subtree one kernel repeats stays that kernel's
+own ``_sz_cse_<n>``. The definitions go through ``print_definitions`` and
+the kernel expressions through the same cse exactly as the inline backend
+prints them, so the text of every statement is the same in the two
+backends and their values agree to the bit.
 
 The address of a node is its place in the dependency order, and its length
 is that of its value at the initial point, evaluated here the way
@@ -37,6 +40,7 @@ import numpy as np
 from sympy import Basic, Expr, Symbol, lambdify as splambdify, pycode, symbols
 from sympy.codegen.ast import Assignment, FunctionDefinition, FunctionPrototype, Return, real
 
+from Solverz.code_printer.python.cse import shared_cse_statements
 from Solverz.code_printer.python.utilities import FunctionCall, print_definitions, with_docstring
 from Solverz.equation.eqn import LoopEqn
 from Solverz.num_api.module_parser import modules
@@ -168,13 +172,18 @@ class NodeTable:
 
 
 class SharedNodes:
-    """The node tables of a module and the kernel expressions with their
-    nodes reduced to names.
+    """The node tables of a module, the kernel expressions with their nodes
+    reduced to names, and the temporaries the kernels of each dispatcher
+    share.
 
     ``H`` holds the closure of the residual, ``DH`` what the Jacobian adds,
     ``D2H`` what the Hessian-vector product adds; each may be empty.
     ``f_tables``, ``j_tables`` and ``hvp_tables`` list the buffers each
     wrapper allocates and each dispatcher fills and hands to its kernels.
+    ``reduced_F``, ``reduced_J`` and ``reduced_Hvp`` hold the kernel
+    expressions by row or block, ``locals_*`` the temporaries of each kernel
+    and ``shared_*`` the temporaries the dispatcher computes for all of
+    them; with ``cse`` off there are none of either.
 
     A dispatcher that reads any node of a level fills the whole level: the
     Jacobian of a model whose residual holds many nodes and whose Jacobian
@@ -183,7 +192,8 @@ class SharedNodes:
     subset would remove it, at the cost of a second copy of the text.
     """
 
-    def __init__(self, eqs, y, hvp=None):
+    def __init__(self, eqs, y, hvp=None, cse=True):
+        self.cse = cse
         EQNs = eqs.EQNs
         plain = [n for n, e in EQNs.items() if not isinstance(e, LoopEqn) and not e.mixed_matrix_vector]
         F_exprs = [EQNs[n].RHS for n in plain]
@@ -210,11 +220,26 @@ class SharedNodes:
         self.j_tables = self._used((self.H, self.DH), J_nodes)
         self.hvp_tables = self._used((self.H, self.DH, self.D2H), Hvp_nodes)
 
+        self.shared_F, self.locals_F, self.reduced_F = self._share(self.reduced_F)
+        self.shared_J, self.locals_J, self.reduced_J = self._share(self.reduced_J)
+        self.shared_Hvp, self.locals_Hvp, self.reduced_Hvp = self._share(self.reduced_Hvp)
+
+    def _share(self, reduced: Dict):
+        """``(shared, locals, reduced)`` over the kernel expressions of one
+        dispatcher, in their order, see ``shared_cse_statements``; nothing
+        with ``cse`` off."""
+        keys = list(reduced)
+        if not self.cse or not keys:
+            return [], {k: [] for k in keys}, dict(reduced)
+        shared, locals_, red = shared_cse_statements([reduced[k] for k in keys])
+        return shared, dict(zip(keys, locals_)), dict(zip(keys, red))
+
     @staticmethod
     def _reduce_blocks(jac):
-        """The vector and scalar blocks of ``jac`` with their nodes reduced
-        to names, keyed by ``(equation, variable)``, and the closure of their
-        nodes; a matrix block holds none."""
+        """The blocks of ``jac`` that are kernels, the vector and scalar ones
+        that are not numbers, with their nodes reduced to names, keyed by
+        ``(equation, variable)``, and the closure of their nodes; a matrix
+        block holds none, and a numeric block is baked into the module."""
         if jac is None:
             return {}, []
         keys, exprs = [], []
@@ -225,6 +250,8 @@ class SharedNodes:
                         raise NotImplementedError(
                             f"the matrix block d({eqn_name})/d({var.name}) holds an Intermediate, "
                             f"which the matrix printers cannot read")
+                    continue
+                if jb.IsDeriNumber:
                     continue
                 keys.append((eqn_name, var))
                 exprs.append(jb.SpDeriExpr)
@@ -244,18 +271,14 @@ class SharedNodes:
                     chosen.append(u)
         return [t for t in tables if t in chosen]
 
-    def __bool__(self) -> bool:
-        return bool(self.tables)
-
     @staticmethod
-    def has_nodes(expr) -> bool:
-        return bool(direct_children(expr))
-
-    @staticmethod
-    def kernel_names(reduced) -> List[str]:
-        """The arguments of a kernel of the reduced expression: the variables,
-        parameters and nodes it reads, in name order."""
-        return sorted(symbol_names([reduced]))
+    def kernel_names(reduced, temps=()) -> List[str]:
+        """The arguments of a kernel of the reduced expression: the
+        variables, parameters, nodes and shared temporaries that it and its
+        own temporaries ``temps`` read, in name order; the temporaries
+        themselves are its locals."""
+        own = {str(t.lhs) for t in temps}
+        return sorted(symbol_names([reduced] + [t.rhs for t in temps]) - own)
 
     def ref(self, name: str, tables: Sequence[NodeTable]):
         """What the dispatcher passes for ``name``: the slice of the buffer
@@ -268,11 +291,31 @@ class SharedNodes:
                                f"receive its buffer")
         return symbols(name, real=True)
 
-    @staticmethod
-    def prelude(tables: Sequence[NodeTable]) -> list:
-        """The statements that fill the buffers of a dispatcher, in the order
-        of the levels, since a level reads the ones below it."""
-        return [t.call() for t in tables]
+    def prelude(self, level: str) -> list:
+        """The statements at the head of the dispatcher of ``level``, ``'F'``,
+        ``'J'`` or ``'Hvp'``: the calls that fill its buffers, in the order
+        of the levels, since a level reads the ones below it; then the nodes
+        the shared temporaries read, unpacked from the buffers under their
+        names, so that the temporaries print as in the inline backend; then
+        the shared temporaries."""
+        tables = {'F': self.f_tables, 'J': self.j_tables, 'Hvp': self.hvp_tables}[level]
+        shared = {'F': self.shared_F, 'J': self.shared_J, 'Hvp': self.shared_Hvp}[level]
+        # the nodes the shared temporaries read: the plain symbols of their
+        # definitions that some table holds (the others are variables,
+        # parameters and earlier temporaries)
+        read = {s.name for st in shared for s in st.rhs.free_symbols
+                if type(s) is Symbol and any(s.name in t for t in self.tables)}
+        missing = sorted(name for name in read if not any(name in t for t in tables))
+        if missing:
+            raise RuntimeError(f"the shared temporaries of inner_{level} read the node(s) {missing}, "
+                               f"whose buffer the dispatcher does not receive")
+        stmts = [t.call() for t in tables]
+        for t in tables:
+            for name in t.slices:
+                if name in read:
+                    stmts.append(Assignment(Symbol(name, real=True), t.ref(name)))
+        stmts.extend(shared)
+        return stmts
 
     @staticmethod
     def allocations(tables: Sequence[NodeTable]) -> list:

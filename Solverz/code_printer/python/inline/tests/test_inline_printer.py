@@ -332,10 +332,11 @@ expected_F_fdae = """def F_(t, y_, p_, y_0, out=None):
     q = y_[3:6]
     p_tag_0 = y_0[0:3]
     q_tag_0 = y_0[3:6]
+    _sz_shared_0 = p_tag_0[0] - p[2]
     _F_[0:2] = -p_tag_0[0:2] + p[1:3]
     _F_[2:4] = p_tag_0[1:3] - p[0:2]
-    _F_[4:5] = p_tag_0[0] - p[2]
-    _F_[5:6] = -p_tag_0[0] + p[2]
+    _F_[4:5] = _sz_shared_0
+    _F_[5:6] = -_sz_shared_0
     return _F_
 """.strip()
 

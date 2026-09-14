@@ -3,6 +3,7 @@ from __future__ import annotations
 from sympy.utilities.lambdify import _import, _module_present, _get_namespace
 
 from Solverz.variable.variables import Vars
+from Solverz.code_printer.python.cse import shared_cse_statements
 from Solverz.code_printer.python.utilities import *
 from Solverz.num_api.module_parser import modules
 
@@ -73,24 +74,38 @@ def print_J(eqs_type: str,
 def print_J_blocks(jac: Jac, sparse: bool, cse=True):
     """The statements of every block. The intermediate definitions the
     blocks need are printed once, ahead of the first block, since the
-    inline ``J_`` is one function; a matrix block never holds one."""
+    inline ``J_`` is one function; a matrix block never holds one. Then,
+    for the sparse printing, whose blocks are the kernels of the module,
+    the subtrees two or more blocks repeat, computed once."""
     blocks = [jb for jbs_row in jac.blocks_sorted.values() for jb in jbs_row.values()]
     exprs = [None if jb.DeriType == 'matrix' else (jb.SpDeriExpr if sparse else jb.DenDeriExpr)
              for jb in blocks]
     stmts, reduced = intermediate_statements(exprs, reserved=symbol_names(exprs))
     eqn_declaration = print_definitions(stmts, cse)
-    for jb, expr in zip(blocks, reduced):
-        eqn_declaration.extend(print_J_block(jb, sparse, cse, expr=expr))
+    temps = [None] * len(blocks)
+    if cse and sparse:
+        # the blocks that are kernels of the module: a numeric block is
+        # baked into it, so it shares nothing
+        kernels = [None if jb.IsDeriNumber else e for jb, e in zip(blocks, reduced)]
+        shared, found, red = shared_cse_statements(kernels)
+        eqn_declaration.extend(shared)
+        reduced = [e if k is None else r for e, k, r in zip(reduced, kernels, red)]
+        temps = [None if k is None else t for k, t in zip(kernels, found)]
+    for jb, expr, t in zip(blocks, reduced, temps):
+        eqn_declaration.extend(print_J_block(jb, sparse, cse, expr=expr, temps=t))
     return eqn_declaration
 
 
-def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None) -> List:
+def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None, temps=None) -> List:
     """The statements of one block. With ``cse`` a vector or scalar block
     computes each subexpression it repeats once, into temporaries named
     from ``_sz_cse_0`` again for every block, so that the block prints the
     text of its module kernel and the two builds agree to the bit; matrix
     blocks are printed whole. ``expr`` is the derivative with its
-    intermediates reduced to their names; ``None`` prints the attribute."""
+    intermediates reduced to their names; ``None`` prints the attribute.
+    ``temps`` are the temporaries of the block when its subtrees were
+    already found together with the other blocks'; ``None`` finds them
+    here."""
     sp_expr = jb.SpDeriExpr if expr is None else expr
     den_expr = jb.DenDeriExpr if expr is None else expr
     if sparse:
@@ -129,8 +144,11 @@ def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None) -> List:
                                         SolList(*jb.Value0.tocoo().data)))
                 return stmts
             case 'vector' | 'scalar':
-                temps, rhs = (cse_statements(sp_expr) if cse
-                              else ([], sp_expr))
+                if temps is None:
+                    temps, rhs = (cse_statements(sp_expr) if cse
+                                  else ([], sp_expr))
+                else:
+                    rhs = sp_expr
                 return temps + [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
                                 extend(iVar('col', internal_use=True),
                                        SolList(*jb.SpVarAddr.tolist())),

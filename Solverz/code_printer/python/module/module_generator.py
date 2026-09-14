@@ -71,10 +71,11 @@ def generate_modules(eqs: SymEquations,
 
     With ``shared_intermediates`` the module computes each ``Intermediate``
     once per call, in the node functions ``inner_H``, ``inner_DH`` and
-    ``inner_D2H`` that fill buffers the kernels read slices of, see
-    ``Solverz/code_printer/python/module/nodes.py``; without it every
-    kernel prints the definitions it reads. A model without intermediates
-    prints the same text either way.
+    ``inner_D2H`` that fill buffers the kernels read slices of, and each
+    subtree that two or more kernels of a dispatcher repeat once per call
+    in the dispatcher, see ``Solverz/code_printer/python/module/nodes.py``;
+    without it every kernel prints the definitions it reads and computes
+    every subtree it reads, the form before Solverz 0.11.
 
     Returns a dict with ``code_dict``, ``eqn_type``, ``p``, ``eqn_parameter``
     and ``constant_data_slices``, the ``(start, stop)`` ranges of the
@@ -87,11 +88,9 @@ def generate_modules(eqs: SymEquations,
     p = parse_p(eqs.PARAM)
     if make_hvp:
         eqs.hvp = Hvp(eqs.jac)
-    sharing = None
-    if shared_intermediates and eqs.intermediates:
-        sharing = SharedNodes(eqs, y, eqs.hvp if make_hvp else None)
-        if not sharing:
-            sharing = None
+    # the node tables and the subtrees the kernels share, see ``nodes.py``
+    sharing = (SharedNodes(eqs, y, eqs.hvp if make_hvp else None, cse=cse)
+               if shared_intermediates else None)
 
     # The Mat_Mul precompute architecture unconditionally forces sparse
     # matrix parameters OUT of the ``inner_F`` / ``inner_J`` argument

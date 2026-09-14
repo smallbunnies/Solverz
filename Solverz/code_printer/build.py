@@ -78,9 +78,12 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
     shared_intermediates : bool
         Module backend only. Whether each ``Intermediate`` is computed once
         per call, in a node function whose buffer the kernels read slices
-        of, the default, or printed in every kernel that reads it. The text
-        of every statement is the same either way, so the values agree with
-        the inline backend to the bit in both forms.
+        of, and each subtree two or more kernels of a dispatcher repeat
+        once per call in the dispatcher, the default; or every kernel
+        prints the definitions it reads and computes every subtree it
+        reads, the form before Solverz 0.11. The inline backend prints the
+        default form, so the default agrees with it to the bit and the
+        other form to rounding.
     """
     cse = resolve_cse(cse)
     if resolve_backend(backend) == 'inline':

@@ -24,7 +24,7 @@ from Solverz.sym_algebra.functions import *
 from Solverz.utilities.address import Address
 from Solverz.utilities.type_checker import is_number
 from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
-from Solverz.code_printer.python.cse import cse_statements
+from Solverz.code_printer.python.cse import cse_statements, shared_cse_statements
 from Solverz.sym_algebra.intermediate import intermediate_statements, symbol_names
 
 
@@ -352,6 +352,7 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
     eqn_declaration = []
     count = 0
     reduced = {}
+    locals_ = {}
     if not module_printer:
         # the inline F_ is one function: the definitions every equation
         # needs are printed once, ahead of the first residual assignment
@@ -360,6 +361,16 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
         stmts, exprs = intermediate_statements([EQNs[name].RHS for name in plain], reserved=reserved)
         reduced = dict(zip(plain, exprs))
         eqn_declaration.extend(print_definitions(stmts, cse))
+        # then the subtrees two or more equations repeat, computed once;
+        # the equations of the module's kernels, so a Mat_Mul equation,
+        # whose kernel holds placeholders, takes no part: a subtree it
+        # shares with a plain equation is computed twice, on both backends
+        if cse:
+            keys = [name for name in plain if not EQNs[name].mixed_matrix_vector]
+            shared, locs, red = shared_cse_statements([reduced[name] for name in keys])
+            eqn_declaration.extend(shared)
+            reduced.update(zip(keys, red))
+            locals_ = dict(zip(keys, locs))
     for eqn_name in EQNs.keys():
         eqn_address = EqnAddr[eqn_name]
         eqn = EQNs[eqn_name]
@@ -409,7 +420,10 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
                 # orders the terms of a sum by name, and a sum accumulated
                 # in another order is another number
                 rhs = reduced[eqn_name]
-                temps, rhs = cse_statements(rhs) if cse else ([], rhs)
+                if eqn_name in locals_:
+                    temps = locals_[eqn_name]
+                else:
+                    temps, rhs = cse_statements(rhs) if cse else ([], rhs)
                 eqn_declaration.extend(temps)
                 eqn_declaration.append(Assignment(_F_[eqn_address], rhs))
     return eqn_declaration
