@@ -42,7 +42,8 @@ _IMPORTED = {}
 
 
 def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
-                   backend=None, name=None, directory=None, jit=True, cse=None):
+                   backend=None, name=None, directory=None, jit=True, cse=None,
+                   shared_intermediates=True):
     """The numerical form of ``eqs`` at the initial values ``y``.
 
     Parameters
@@ -74,13 +75,20 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         into a temporary ``_sz_cse_<n>``. ``None`` takes ``SOLVERZ_CSE``,
         on by default. The printed text shrinks by the repetition, and the
         values agree with the plain printing to rounding, not to the bit.
+    shared_intermediates : bool
+        Module backend only. Whether each ``Intermediate`` is computed once
+        per call, in a node function whose buffer the kernels read slices
+        of, the default, or printed in every kernel that reads it. The text
+        of every statement is the same either way, so the values agree with
+        the inline backend to the bit in both forms.
     """
     cse = resolve_cse(cse)
     if resolve_backend(backend) == 'inline':
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
                                       make_hvp=make_hvp, cse=cse)
     return _build_module(eqs, y, name=name, directory=directory, jit=jit,
-                         make_hvp=make_hvp, output_code=output_code, cse=cse)
+                         make_hvp=make_hvp, output_code=output_code, cse=cse,
+                         shared_intermediates=shared_intermediates)
 
 
 def cache_root(directory=None):
@@ -185,8 +193,10 @@ def _import(dirname, location):
     return module
 
 
-def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True):
-    gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp, cse=cse)
+def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
+                  shared_intermediates=True):
+    gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp, cse=cse,
+                           shared_intermediates=shared_intermediates)
     code_dict, eqn_type, p, eqn_param = gen['code_dict'], gen['eqn_type'], gen['p'], gen['eqn_parameter']
     base = module_name(name if name is not None else getattr(eqs, 'name', None))
     _, module_code, _ = module_sources(base, code_dict, eqn_type, eqn_param, modules, jit)
@@ -210,9 +220,15 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True)
         num.HVP = module.Hvp_
     num.module = module
     if output_code:
-        # the whole of F and of J, the wrapper with the kernels it calls
-        code = {'F': '\n\n'.join([code_dict['F'], code_dict['inner_F']] + list(code_dict['sub_inner_F'])),
-                'J': '\n\n'.join([code_dict['J'], code_dict['inner_J']] + list(code_dict['sub_inner_J'])
+        # the whole of F and of J: the wrapper, the dispatcher, the node
+        # functions the dispatcher calls, and the kernels
+        nodes = code_dict.get('node_functions', {})
+        code = {'F': '\n\n'.join([code_dict['F'], code_dict['inner_F']]
+                                 + [nodes[k] for k in code_dict.get('f_node_functions', [])]
+                                 + list(code_dict['sub_inner_F'])),
+                'J': '\n\n'.join([code_dict['J'], code_dict['inner_J']]
+                                 + [nodes[k] for k in code_dict.get('j_node_functions', [])]
+                                 + list(code_dict['sub_inner_J'])
                                  + list(code_dict.get('mut_mat_block_funcs', []))),
                 'module': module_code}
         return num, code

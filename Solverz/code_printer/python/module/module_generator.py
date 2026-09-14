@@ -13,6 +13,7 @@ from Solverz.utilities.io import save
 from Solverz.code_printer.python.utilities import parse_p, parse_trigger_func
 from Solverz.code_printer.python.module.module_printer import print_F, print_inner_F, print_sub_inner_F, \
     print_J, print_inner_J, print_Hvp, print_inner_Hvp
+from Solverz.code_printer.python.module.nodes import SharedNodes
 from Solverz.equation.equations import Equations as SymEquations
 from Solverz.num_api.module_parser import modules
 from Solverz.variable.variables import Vars, combine_Vars
@@ -61,11 +62,19 @@ def generate_modules(eqs: SymEquations,
                      y,
                      numba=False,
                      make_hvp=False,
-                     cse=True):
+                     cse=True,
+                     shared_intermediates=True):
     """Print the code of a module without writing it.
 
     With ``cse`` each kernel computes every subexpression it repeats once,
     see ``Solverz/code_printer/python/cse.py``.
+
+    With ``shared_intermediates`` the module computes each ``Intermediate``
+    once per call, in the node functions ``inner_H``, ``inner_DH`` and
+    ``inner_D2H`` that fill buffers the kernels read slices of, see
+    ``Solverz/code_printer/python/module/nodes.py``; without it every
+    kernel prints the definitions it reads. A model without intermediates
+    prints the same text either way.
 
     Returns a dict with ``code_dict``, ``eqn_type``, ``p``, ``eqn_parameter``
     and ``constant_data_slices``, the ``(start, stop)`` ranges of the
@@ -76,6 +85,13 @@ def generate_modules(eqs: SymEquations,
     print(f"Printing python codes of {eqs.name}...")
     eqs.FormJac(y)
     p = parse_p(eqs.PARAM)
+    if make_hvp:
+        eqs.hvp = Hvp(eqs.jac)
+    sharing = None
+    if shared_intermediates and eqs.intermediates:
+        sharing = SharedNodes(eqs, y, eqs.hvp if make_hvp else None)
+        if not sharing:
+            sharing = None
 
     # The Mat_Mul precompute architecture unconditionally forces sparse
     # matrix parameters OUT of the ``inner_F`` / ``inner_J`` argument
@@ -87,7 +103,7 @@ def generate_modules(eqs: SymEquations,
 
     code_dict = dict()
     # Extract Mat_Mul precompute info first; used by F, inner_F, and sub_inner_F.
-    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse)
+    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse, sharing=sharing)
     code_dict["sub_inner_F"] = sub_inner_F_codes
     # Precompute architecture: sub_inner_F no longer receives sparse matrices,
     # so all sub-functions can now be @njit (empty no_njit set).
@@ -100,12 +116,14 @@ def generate_modules(eqs: SymEquations,
     from Solverz.equation.eqn import LoopEqn as _LoopEqnCls
     walker_args = sorted({w for _eqn in eqs.EQNs.values() if isinstance(_eqn, _LoopEqnCls)
                           for w in _eqn.walker_arg_names()})
+    f_tables = sharing.f_tables if sharing is not None else []
     code_dict['F'] = print_F(eqs.__class__.__name__,
                              eqs.var_address,
                              eqs.PARAM,
                              eqs.nstep,
                              precompute_info=precompute_info_F,
-                             walker_args=walker_args)
+                             walker_args=walker_args,
+                             buffers=f_tables)
     # ``F_`` sizes its per-call residual from this; see ``print_F``.
     code_dict['eqn_size'] = int(eqs.a.total_size)
     code_dict["inner_F"] = print_inner_F(eqs.EQNs,
@@ -114,7 +132,16 @@ def generate_modules(eqs: SymEquations,
                                          eqs.PARAM,
                                          eqs.nstep,
                                          precompute_info=precompute_info_F,
-                                         walker_args=walker_args)
+                                         walker_args=walker_args,
+                                         sharing=sharing)
+    # The node functions, one per level, and the lengths of their buffers,
+    # module-level constants like ``_F_size_``; and which of them each
+    # dispatcher calls, for the printed code that ``made_numerical`` returns.
+    tables = sharing.tables if sharing is not None else []
+    code_dict['node_functions'] = {t.func: t.code(cse) for t in tables}
+    code_dict['buffer_sizes'] = [(t.size_name, int(t.size)) for t in tables]
+    code_dict['f_node_functions'] = [t.func for t in f_tables]
+    code_dict['j_node_functions'] = [t.func for t in (sharing.j_tables if sharing is not None else [])]
 
     source_map = {n: getattr(e, 'source', None) for n, e in eqs.EQNs.items()}
 
@@ -139,7 +166,8 @@ def generate_modules(eqs: SymEquations,
                       eqs.jac,
                       eqs.nstep,
                       source_map=source_map,
-                      cse=cse)
+                      cse=cse,
+                      sharing=sharing)
     code_dict["J"] = print_J(eqs.__class__.__name__,
                              eqs.eqn_size,
                              eqs.var_address,
@@ -147,7 +175,8 @@ def generate_modules(eqs: SymEquations,
                              eqs.jac.shape,
                              eqs.nstep,
                              mutable_matrix_blocks=J.get('mutable_matrix_blocks'),
-                             inner_J_extra_args=J.get('inner_J_extra_args', []))
+                             inner_J_extra_args=J.get('inner_J_extra_args', []),
+                             buffers=J.get('inner_J_buffers', []))
     code_dict["inner_J"] = J['code_inner_J']
     code_dict['constant_data_slices'] = J.get('constant_data_slices', [])
     code_dict["sub_inner_J"] = J['code_sub_inner_J']
@@ -195,17 +224,18 @@ def generate_modules(eqs: SymEquations,
     code_dict["mut_mat_mapping_keys"] = sorted(mut_mat_mappings.keys())
 
     if make_hvp:
-        eqs.hvp = Hvp(eqs.jac)
-        code_dict["Hvp"] = print_Hvp(eqs.__class__.__name__,
-                                     eqs.eqn_size,
-                                     eqs.var_address,
-                                     eqs.PARAM,
-                                     eqs.nstep)
         inner_Hvp = print_inner_Hvp(eqs.var_address,
                                     eqs.PARAM,
                                     eqs.hvp,
                                     eqs.nstep,
-                                    cse=cse)
+                                    cse=cse,
+                                    sharing=sharing)
+        code_dict["Hvp"] = print_Hvp(eqs.__class__.__name__,
+                                     eqs.eqn_size,
+                                     eqs.var_address,
+                                     eqs.PARAM,
+                                     eqs.nstep,
+                                     buffers=inner_Hvp['hvp_buffers'])
         code_dict["inner_Hvp"] = inner_Hvp['code_inner_Hvp']
         code_dict["sub_inner_Hvp"] = inner_Hvp['code_sub_inner_Hvp']
 
@@ -263,11 +293,13 @@ def render_modules(eqs: SymEquations,
                    directory=None,
                    numba=False,
                    make_hvp=False,
-                   cse=True):
+                   cse=True,
+                   shared_intermediates=True):
     """
     factory method of numerical equations
     """
-    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp, cse=cse)
+    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp, cse=cse,
+                           shared_intermediates=shared_intermediates)
     print(f"Rendering python modules!")
     render_as_modules(name,
                       gen['code_dict'],
@@ -448,6 +480,9 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
     # the CSC pattern of J_ is analysed once at import; J_ only gathers the values (issue #160)
     code += '_sz_coo2csc = SolCF.CooToCsc(row, col, setting["jac_shape"])\n'
     code += f'_F_size_ = {int(code_dict["eqn_size"])}\n'
+    # the lengths of the node buffers, see ``nodes.py``
+    for size_name, size in code_dict.get('buffer_sizes', []):
+        code += f'{size_name} = {int(size)}\n'
     # Load mutable matrix block mapping arrays from setting at module-level
     # so the J_ wrapper can reference them directly (and numba sees typed
     # numpy arrays).
@@ -473,12 +508,27 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
     no_njit_inner_F = code_dict.get('no_njit_inner_F', False)
     no_njit_inner_J = code_dict.get('no_njit_inner_J', False)
 
+    node_functions = code_dict.get('node_functions', {})
+    # A node function is called by every dispatcher of its level and above,
+    # so it is compiled only when all of them are: the residual's by
+    # ``inner_F``, ``inner_J`` and ``inner_Hvp``, the Jacobian's by the last
+    # two. ``inner_Hvp`` is always compiled when ``numba`` is.
+    njit_nodes = (numba and not has_mat_mul_F and not no_njit_inner_F
+                  and not has_mat_mul_J and not no_njit_inner_J)
+
     code += code_dict['F']
     code += '\n\r\n'
     if numba and not has_mat_mul_F and not no_njit_inner_F:
         code += '@njit(cache=True)\n'
     code += code_dict['inner_F']
     code += '\n\r\n'
+    # The node function of the residual comes right after its dispatcher,
+    # ahead of the kernels that read its buffer.
+    if 'inner_H' in node_functions:
+        if njit_nodes:
+            code += '@njit(cache=True)\n'
+        code += node_functions['inner_H']
+        code += '\n\r\n'
     for i, sub_func in enumerate(code_dict['sub_inner_F']):
         if numba and i not in no_njit_F:
             code += '@njit(cache=True)\n'
@@ -499,6 +549,11 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
         code += '@njit(cache=True)\n'
     code += code_dict['inner_J']
     code += '\n\r\n'
+    if 'inner_DH' in node_functions:
+        if njit_nodes:
+            code += '@njit(cache=True)\n'
+        code += node_functions['inner_DH']
+        code += '\n\r\n'
     for i, sub_func in enumerate(code_dict['sub_inner_J']):
         if numba and i not in no_njit_J:
             code += '@njit(cache=True)\n'
@@ -512,6 +567,11 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
             code += '@njit(cache=True)\n'
         code += code_dict['inner_Hvp']
         code += '\n\r\n'
+        if 'inner_D2H' in node_functions:
+            if njit_nodes:
+                code += '@njit(cache=True)\n'
+            code += node_functions['inner_D2H']
+            code += '\n\r\n'
         for sub_func in code_dict['sub_inner_Hvp']:
             if numba:
                 code += '@njit(cache=True)\n'

@@ -15,7 +15,8 @@ class module_printer:
                  make_hvp=False,
                  directory=None,
                  jit=True,
-                 cse=None):
+                 cse=None,
+                 shared_intermediates=True):
         self.name = name
         self.lang = lang
         self.mdl = mdl
@@ -29,6 +30,9 @@ class module_printer:
         #: whether each kernel computes its repeated subexpressions once;
         #: ``None`` takes ``SOLVERZ_CSE``, on by default
         self.cse = resolve_cse(cse)
+        #: whether each Intermediate is computed once per call in a node
+        #: function, or printed in every kernel that reads it
+        self.shared_intermediates = shared_intermediates
 
     def render(self):
         if self.lang == 'python':
@@ -38,6 +42,7 @@ class module_printer:
                                directory=self.directory,
                                numba=self.jit,
                                make_hvp=self.make_hvp,
-                               cse=self.cse)
+                               cse=self.cse,
+                               shared_intermediates=self.shared_intermediates)
         else:
             raise NotImplemented(f"{self.lang} module renderer not implemented!")

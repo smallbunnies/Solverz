@@ -550,11 +550,17 @@ class Equations:
         """
         Obtain the args of equations
         """
+        return self.obtain_args(eqn.SYMBOLS, y, t)
+
+    def obtain_args(self, SYMBOLS: Dict[str, Symbol], y: Vars, t=0) -> List[np.ndarray]:
+        """The values of the symbols, keyed by name as ``Eqn.SYMBOLS`` keys
+        them, at ``y`` and ``t``: a parameter from ``PARAM`` at ``t``, a
+        variable from ``y``."""
 
         self.trigger_param_updater(y)
 
         args = []
-        for symbol in eqn.SYMBOLS.values():
+        for symbol in SYMBOLS.values():
             value_obtained = False
             if symbol.name in self.PARAM:
                 temp = self.PARAM[symbol.name].get_v_t(t)

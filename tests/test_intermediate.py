@@ -5,7 +5,10 @@ The node is a ``Symbol`` subclass, an atom, with its definition as metadata;
 definition and returns a named node ``<name>_d_<var>``, or the plain
 derivative when it holds neither a variable nor an intermediate, and the
 printers emit the definitions a kernel needs once, in dependency order,
-ahead of the expression that reads them.
+ahead of the expression that reads them. The module backend computes each
+definition once per call, in a node function whose buffer the kernels read
+slices of, so that a definition several kernels read is printed, compiled
+and evaluated once.
 """
 import copy
 import os
@@ -23,8 +26,9 @@ from sympy import Symbol, pycode
 from Solverz import (Intermediate, Var, Param, Eqn, Ode, Model, LoopEqn, Idx, Mat_Mul, Saturation, sin,
                      AliasVar, made_numerical, module_printer)
 from Solverz.equation.equations import AE, DAE, FDAE
-from Solverz.code_printer.python.module.module_generator import generate_modules
-from Solverz.sym_algebra.intermediate import (all_intermediates, direct_children,
+from Solverz.code_printer.python.module.module_generator import generate_modules, module_sources
+from Solverz.num_api.module_parser import modules as _num_modules
+from Solverz.sym_algebra.intermediate import (all_intermediates, definitions_of, direct_children,
                                               intermediate_statements, sanitize_var, symbol_names)
 from Solverz.sym_algebra.symbols import Solverz_internal_name
 
@@ -162,6 +166,9 @@ def test_statements_come_once_each_in_dependency_order():
     stmts, reduced = intermediate_statements(exprs, reserved=['x1', 'x2', 'k', 'a'])
     assert [str(s.lhs) for s in stmts] == ['h1', 'h2', 'h1_d_x1', 'h2_d_x1']
     assert pycode(stmts[0]) == 'h1 = a*x1 + x2*np.sin(x1)'
+    # the definitions of a given sequence only, the closure not taken
+    own = definitions_of([h2, h2.diff(x1.symbol)])
+    assert [str(s.lhs) for s in own] == ['h2', 'h2_d_x1'] and own[0] == stmts[1] and own[1] == stmts[3]
     assert all(not direct_children(s.rhs) for s in stmts) and all(not direct_children(r) for r in reduced)
     assert reduced[0] == -k.symbol * Symbol('h2', real=True) + 0.3
     assert intermediate_statements([x1 * 2, 3.0]) == ([], [x1.symbol * 2, 3.0]), 'no intermediate, nothing changes'
@@ -328,10 +335,12 @@ def test_matrix_and_loop_equations_refuse_an_intermediate():
 # What the printers and the numerical form do with an ``Intermediate``.
 #
 # The equation, the system and the model are tested above. This part tests the
-# two printers. Each kernel prints the definitions it needs once, in dependency
-# order, ahead of the expression that reads them, and prints no other; and the
-# values agree with the same model written with the definitions substituted
-# inline, which is the reference every gate compares against.
+# two printers. The inline printer prints the definitions a function needs
+# once, in dependency order, ahead of the expression that reads them, and
+# prints no other; the module printer computes them once per call in node
+# functions and hands the kernels the slices they read, see the last section;
+# and the values agree with the same model written with the definitions
+# substituted inline, which is the reference every gate compares against.
 #
 # The gate is 1e-14 of the largest entry rather than the bit, as in
 # ``tests/test_cse.py``: the named model divides and multiplies in another
@@ -449,9 +458,25 @@ def points(y0, seed=0):
 
 
 def defines(code, name):
-    """The line numbers of ``code`` that assign the definition of ``name``."""
+    """The line numbers of ``code`` that assign the definition of ``name``;
+    a line that reads the value back from a node buffer is not one."""
     return [i for i, line in enumerate(code.splitlines())
-            if re.match(rf'\s*{re.escape(name)} = ', line)]
+            if re.match(rf'\s*{re.escape(name)} = (?!_(?:H|DH|D2H)_\[)', line)]
+
+
+def module_text(eqs, y0, **kw):
+    """The ``num_func.py`` of the module backend, printed without writing
+    or compiling it."""
+    gen = generate_modules(eqs, y0, numba=False, **kw)
+    return module_sources('m', gen['code_dict'], gen['eqn_type'], gen['eqn_parameter'],
+                          _num_modules, False)[1]
+
+
+def function(code, name):
+    """The text of the function ``name`` in ``code``, which defines it once."""
+    parts = code.split(f'def {name}(')
+    assert len(parts) == 2, f'{name} is defined {len(parts) - 1} times'
+    return 'def ' + name + '(' + re.split(r'\n\r?\n', parts[1])[0]
 
 
 def first(code, pattern):
@@ -517,13 +542,15 @@ def test_the_inline_kernels_define_what_they_read_once_and_ahead_of_it():
     assert '-k*h2_d_x1' in code['J']
 
 
-def test_the_module_kernels_carry_their_own_definitions(tmp_path):
-    """A module kernel is a function of its own, so it defines what it reads
-    ahead of its ``return``, and no kernel defines what it does not read."""
+def test_the_module_kernels_carry_their_own_definitions_when_sharing_is_off(tmp_path):
+    """The form before the node functions, kept behind
+    ``shared_intermediates=False``: a module kernel is a function of its
+    own, so it defines what it reads ahead of its ``return``, and no kernel
+    defines what it does not read. No node function and no buffer exist."""
     eqs, y0 = three_unit_dae(True)
     names = [n.name for n in eqs.intermediates]
     _, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True,
-                             jit=False, output_code=True)
+                             jit=False, output_code=True, shared_intermediates=False)
     for prefix, text in (('inner_F', code['F']), ('inner_J', code['J']),
                          ('inner_Hvp', code['module'])):
         for part in text.split(f'def {prefix}')[1:]:
@@ -536,6 +563,9 @@ def test_the_module_kernels_carry_their_own_definitions(tmp_path):
         'dependency order: a definition comes after the ones it reads'
     hvp = code['module'].split('def inner_Hvp0')[1].split('return')[0]
     assert defines(hvp, 'h1') and defines(hvp, 'h2_d_x1_d_x1')
+    assert 'inner_H(' not in code['module'] and '_H_' not in code['module']
+    assert code['module'].count('h1 = a*x1 + x2*np.sin(x1)') == 12, \
+        'every kernel that reads h1 or a node that reads it copies the definition'
 
 
 def test_print_time_cse_still_applies_and_restarts_at_every_statement():
@@ -684,7 +714,7 @@ def test_a_numeric_derivative_is_baked_into_the_module(tmp_path):
         'k - 1 is evaluated, not baked'
 
 
-def test_an_alias_variable_inside_a_definition():
+def test_an_alias_variable_inside_a_definition(tmp_path):
     """An FDAE reads the previous step through ``x_tag_0``, which is a
     parameter of the kernel like any other, so a definition may read it."""
     eqs_n, y0_n = fdae_model(True)
@@ -697,6 +727,12 @@ def test_an_alias_variable_inside_a_definition():
     for label, y in zip(('y0', 'perturbed'), points(y0_n)):
         agree(_F(num_p, eqs_p, y), _F(num_n, eqs_n, y), f'fdae F at {label}')
         agree(_J(num_p, eqs_p, y), _J(num_n, eqs_n, y), f'fdae J at {label}')
+    # on the module backend the node function reads the alias like a variable
+    mod, code = made_numerical(eqs_n, y0_n, directory=str(tmp_path), jit=False, output_code=True)
+    assert 'inner_H(_H_, x, x_tag_0)' in code['F'] and 'inner_DH(_DH_, x, x_tag_0)' in code['J']
+    for y in points(y0_n):
+        np.testing.assert_array_equal(_F(num_n, eqs_n, y), _F(mod, eqs_n, y))
+        np.testing.assert_array_equal(_J(num_n, eqs_n, y), _J(mod, eqs_n, y))
 
 
 def test_a_definition_of_two_slices_of_one_variable():
@@ -734,11 +770,12 @@ def test_named_rendering_is_byte_stable_across_hash_seeds():
     recompile at every import."""
     script = textwrap.dedent('''
         import hashlib
-        from tests.test_intermediate import three_unit_dae
+        from tests.test_intermediate import three_unit_dae, module_text
         from Solverz import made_numerical
         eqs, y0 = three_unit_dae(True)
         _, code = made_numerical(eqs, y0, backend='inline', output_code=True)
-        print('SHA', hashlib.sha256((code['F'] + code['J']).encode()).hexdigest())
+        text = code['F'] + code['J'] + module_text(eqs, y0, make_hvp=True)
+        print('SHA', hashlib.sha256(text.encode()).hexdigest())
     ''')
     digests = []
     for seed in ('1', '2'):
@@ -857,7 +894,8 @@ def test_a_loop_equation_beside_an_intermediate_equation(tmp_path):
     m.g = Eqn('g', m.z - h)
     eqs, y0 = m.create_instance()
     num, code = made_numerical(eqs, y0, directory=str(tmp_path), jit=False, output_code=True)
-    assert 'for ' in code['F'] and len(defines(kernel(code['F'], 'inner_F', 'g'), 'h')) == 1
+    assert 'for ' in code['F'] and len(defines(code['F'], 'h')) == 1, 'defined once, in inner_H'
+    assert not defines(kernel(code['F'], 'inner_F', 'g'), 'h') and 'inner_F1(_H_[0:2], z)' in code['F']
     y = np.array([1.0, 2.0, 0.0, 0.0])
     np.testing.assert_allclose(np.asarray(num.F(y, num.p)), np.r_[2 * y[:2] ** 2 - y[:2], -np.sin(y[:2]) - 1])
 
@@ -867,7 +905,170 @@ def test_cse_off_on_the_module_backend(tmp_path):
     fast = made_numerical(eqs, y0, directory=str(tmp_path / 'on'), jit=False, output_code=True)
     plain, code = made_numerical(eqs, y0, directory=str(tmp_path / 'off'), jit=False, cse=False, output_code=True)
     assert '_sz_cse_' not in code['F'] and '_sz_cse_' not in code['J']
-    assert len(defines(kernel(code['J'], 'inner_J', 'd(f1)/d(x1)'), 'h2_d_x1')) == 1
+    assert len(defines(code['J'], 'h2_d_x1')) == 1, 'defined once, in inner_DH'
+    assert not defines(kernel(code['J'], 'inner_J', 'd(f1)/d(x1)'), 'h2_d_x1')
     for y in points(y0):
         agree(_F(fast[0], eqs, y), _F(plain, eqs, y), 'module F, cse on against off')
         agree(_J(fast[0], eqs, y), _J(plain, eqs, y), 'module J, cse on against off')
+
+
+# ----------------------------------------------------------------------
+# the node functions of the module backend
+# ----------------------------------------------------------------------
+# The module backend computes each intermediate once per call. ``inner_H``
+# fills ``_H_`` with the nodes the residual reads, ``inner_DH`` fills ``_DH_``
+# with the ones the Jacobian adds and ``inner_D2H`` fills ``_D2H_`` with the
+# ones the Hessian-vector product adds; each buffer has the static addresses
+# of ``_F_`` and ``_data_``, and its length is a module-level constant. A
+# kernel that reads a node receives the slice and keeps its own expression;
+# a kernel that reads none is printed as it was. The statements are the ones
+# the inline backend prints, so the two backends still agree to the bit.
+
+
+def test_the_module_computes_each_definition_once_in_a_node_function(tmp_path):
+    eqs, y0 = three_unit_dae(True)
+    names = [n.name for n in eqs.intermediates]
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
+    module = code['module']
+    for name in names + ['h1_d_x1_d_x1', 'h2_d_x2_d_x2']:
+        assert len(defines(module, name)) == 1, f'{name} is defined once in the module'
+    assert module.count('h1 = a*x1 + x2*np.sin(x1)') == 1
+    # the levels: the residual's nodes, then what the Jacobian adds, then
+    # what the Hessian-vector product adds, each read from the level below
+    H, DH, D2H = function(module, 'inner_H'), function(module, 'inner_DH'), function(module, 'inner_D2H')
+    assert H.startswith('def inner_H(_H_, a, x1, x2):'), 'the variables and parameters the definitions read'
+    assert defines(H, 'h1')[0] < first(H, r'_H_\[0:3\] = h1') < defines(H, 'h2')[0] < first(H, r'_H_\[3:6\] = h2')
+    assert DH.startswith('def inner_DH(_DH_, _H_, a, x1, x2):')
+    assert first(DH, r'h1 = _H_\[0:3\]') < defines(DH, 'h1_d_x1')[0] < defines(DH, 'h2_d_x1')[0]
+    assert {n for n in names if defines(DH, n)} == {'h1_d_x1', 'h1_d_x2', 'h2_d_x1', 'h2_d_x2'}
+    assert D2H.startswith('def inner_D2H(_D2H_, _H_, _DH_, x1, x2):')
+    assert first(D2H, r'h1_d_x2 = _DH_\[3:6\]') < defines(D2H, 'h2_d_x1_d_x1')[0]
+    assert '_H_size_ = 6' in module and '_DH_size_ = 12' in module and '_D2H_size_ = 21' in module
+    # the dispatchers fill the buffers ahead of the kernels
+    F, J, Hvp = function(module, 'inner_F'), function(module, 'inner_J'), function(module, 'inner_Hvp')
+    assert first(F, r'inner_H\(_H_, a, x1, x2\)') < first(F, r'_F_\[')
+    assert first(J, r'inner_H\(_H_, a, x1, x2\)') < first(J, r'inner_DH\(_DH_, _H_, a, x1, x2\)') < first(J, r'_data_\[')
+    assert first(Hvp, r'inner_DH\(') < first(Hvp, r'inner_D2H\(_D2H_, _H_, _DH_, x1, x2\)') < first(Hvp, r'_data_hvp\[')
+    # a kernel receives the slices of the nodes it reads and defines nothing
+    assert '_F_[0:3] = inner_F0(_H_[3:6], k, u)' in F and 'def inner_F0(h2, k, u):' in module
+    assert '_data_[9:12] = inner_J3(_H_[0:3], _DH_[3:6], x2)' in J and 'def inner_J3(h1, h1_d_x2, x2):' in module
+    for prefix in ('inner_F', 'inner_J', 'inner_Hvp'):
+        for part in re.split(rf'def {prefix}\d+\(', module)[1:]:
+            body = re.split(r'\n\r?\n', part)[0]
+            assert not any(defines(body, n) for n in names), f'a {prefix} kernel defines a node'
+    # the wrappers allocate the buffers per call
+    assert '_H_ = np.zeros((_H_size_, ))' in function(module, 'F_')
+    assert '_DH_ = np.zeros((_DH_size_, ))' in function(module, 'J_')
+    inline = made_numerical(eqs, y0, backend='inline', make_hvp=True)
+    v = np.random.default_rng(1).standard_normal(y0.array.size)
+    for y in points(y0):
+        np.testing.assert_array_equal(_F(inline, eqs, y), _F(num, eqs, y))
+        np.testing.assert_array_equal(_J(inline, eqs, y), _J(num, eqs, y))
+        np.testing.assert_array_equal(inline.HVP(0.0, y, inline.p, v).toarray(), num.HVP(0.0, y, num.p, v).toarray())
+
+
+def test_a_kernel_that_reads_no_node_is_printed_as_before(tmp_path):
+    """The constant-slice model: the residual reads two nodes and the
+    Jacobian none, so ``inner_J`` receives no buffer and ``J_`` allocates
+    none; and in the cancel model the equation without a node keeps the
+    argument list of its symbols."""
+    eqs, y0 = const_slice_model()
+    _, code = made_numerical(eqs, y0, directory=str(tmp_path / 'c'), jit=False, output_code=True)
+    # ``0*z + 3`` is the number 3, one entry, and reads no variable
+    assert 'inner_H(_H_, k, x)' in code['F'] and '_H_size_ = 3' in code['module']
+    assert '_H_' not in code['J'] and 'inner_DH' not in code['module'] and '_DH_' not in code['module']
+    eqs, y0 = cancel_model(True)
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 'm'), jit=False, output_code=True)
+    assert 'def inner_F0(md, v):' in code['F'] and '_F_[0:2] = inner_F0(_H_[0:2], v)' in code['F']
+    assert 'def inner_F1(v, w):' in code['F'] and '_F_[2:4] = inner_F1(v, w)' in code['F']
+    ref = made_numerical(eqs, y0, backend='inline')
+    y = np.asarray(y0.array, dtype=float)
+    np.testing.assert_array_equal(_F(ref, eqs, y), _F(num, eqs, y))
+    np.testing.assert_array_equal(_J(ref, eqs, y), _J(num, eqs, y))
+
+
+def test_the_length_of_a_node_is_that_of_its_value(tmp_path):
+    """A definition of scalar parameters fills one entry of ``_H_``, and the
+    kernel broadcasts the slice as it broadcast the array of one entry; a
+    definition of two slices of one variable has a derivative of one entry
+    and one of two. Compiled, since Numba broadcasts the slices too."""
+    m = Model()
+    m.x = Var('x', [1.0, 2.0, 3.0])
+    m.y = Var('y', [0.5, 1.5, 2.5])
+    m.k = Param('k', 2.0)
+    m.c = Param('c', 0.5)
+    s = Intermediate('s', m.k * m.c + 1)
+    m.e = Eqn('e', m.x * s - 1)
+    m.f = Eqn('f', m.y - s * m.x ** 2)
+    eqs, y0 = m.create_instance()
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 's'), output_code=True)
+    assert '_H_size_ = 1' in code['module'] and '_F_[0:3] = inner_F0(_H_[0:1], x)' in code['F']
+    assert 'inner_DH' not in code['module'], 'd(s)/dx is zero and d(f)/dx reads s, a node of the residual'
+    ref = made_numerical(eqs, y0, backend='inline')
+    for y in points(y0):
+        np.testing.assert_array_equal(_F(ref, eqs, y), _F(num, eqs, y))
+        np.testing.assert_array_equal(_J(ref, eqs, y), _J(num, eqs, y))
+    eqs_n, y0_n = sliced_model(True)
+    num_n, code = made_numerical(eqs_n, y0_n, directory=str(tmp_path / 'n'), output_code=True)
+    assert '_H_size_ = 2' in code['module'] and '_DH_size_ = 3' in code['module'], \
+        'h has two entries, h_d_x_s0_2 = x[2] one and h_d_x_i2 = x[0:2] two'
+    ref = made_numerical(eqs_n, y0_n, backend='inline')
+    for y in points(y0_n):
+        np.testing.assert_array_equal(_F(ref, eqs_n, y), _F(num_n, eqs_n, y))
+        np.testing.assert_array_equal(_J(ref, eqs_n, y), _J(num_n, eqs_n, y))
+
+
+def test_a_chain_of_32_prints_each_definition_once_in_the_module():
+    """The text of the module grows with the depth of a chain and not with
+    the number of kernels that read it; the Jacobian kernel is one line."""
+    e, x = chain(32, True)
+    m = Model()
+    m.x = x
+    m.e = Eqn('e', e.RHS)
+    eqs, y0 = m.create_instance()
+    text = module_text(eqs, y0)
+    for i in range(1, 33):
+        assert len(defines(text, f'h{i}')) == 1 and len(defines(text, f'h{i}_d_x')) == 1
+    assert 'return h32_d_x' in function(text, 'inner_J0') and '_DH_size_ = 32' in text
+    assert len(text) < 40_000, len(text)
+
+
+def test_the_buffer_and_node_function_names_are_reserved():
+    """A variable named ``inner_H`` would enter ``inner_F`` as an argument
+    and shadow the node function it calls."""
+    for name in ('_H_', '_DH_', '_D2H_', '_H_size_', 'inner_H', 'inner_DH', 'inner_D2H'):
+        with pytest.raises(ValueError):
+            Var(name, 1)
+        with pytest.raises(ValueError):
+            Param(name, 1.0)
+
+
+def test_the_hvp_dispatcher_receives_the_buffers_its_node_functions_read(tmp_path):
+    """The Hessian-vector product of this model reads a Jacobian node whose
+    definition reads a residual node, and no residual node itself; the
+    dispatcher must still receive ``_H_``, since ``inner_DH`` reads it. The
+    build raised ``NameError: _H_`` before the tables a dispatcher needs
+    were closed under the ones they read."""
+    from Solverz.code_printer.python.module.nodes import SharedNodes
+    m = Model()
+    m.z = Var('z', [0.3, 0.7])
+    m.w = Var('w', [1.5, 2.5])
+    h = Intermediate('h', sin(m.z))
+    g = Intermediate('g', h * m.w)
+    m.f = Eqn('f', g - 1)
+    m.f2 = Eqn('f2', m.w - 2)
+    eqs, y0 = m.create_instance()
+    num, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
+    module = code['module']
+    assert 'inner_DH(_DH_, _H_, w, z)' in function(module, 'inner_Hvp')
+    assert '_H_ = np.zeros((_H_size_, ))' in function(module, 'Hvp_')
+    inline = made_numerical(eqs, y0, backend='inline', make_hvp=True)
+    v = np.random.default_rng(2).standard_normal(y0.array.size)
+    for y in points(y0):
+        np.testing.assert_array_equal(inline.HVP(y, inline.p, v).toarray(), num.HVP(y, num.p, v).toarray())
+    # a node read by a dispatcher without its buffer is an error at print time
+    eqs.FormJac(y0)
+    sharing = SharedNodes(eqs, y0)
+    with pytest.raises(RuntimeError, match='does not receive its buffer'):
+        sharing.ref('h', [])
+    assert str(sharing.ref('w', [])) == 'w'

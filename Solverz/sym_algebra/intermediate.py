@@ -297,16 +297,22 @@ def intermediate_statements(exprs: Sequence, reserved: Iterable[str] = ()) -> Tu
     clash = sorted(set(by_name) & set(reserved))
     if clash:
         raise ValueError(f"Intermediate name(s) {clash} collide with a variable or parameter of the kernel")
-    alias = {node: Symbol(node.name, real=True) for node in order}
-    stmts = [Assignment(alias[node], _reduce(node.expr, alias)) for node in order]
-    return stmts, [_reduce(e, alias) for e in exprs]
+    return definitions_of(order), [_reduce(e) for e in exprs]
 
 
-def _reduce(expr, alias):
+def definitions_of(nodes: Sequence[Intermediate]) -> List[Assignment]:
+    """One ``Assignment`` per node, in the given order, each definition
+    with its direct children reduced to plain symbols of their names. The
+    closure is not taken: a node the definitions read and the sequence does
+    not hold stays a name, which the caller binds."""
+    return [Assignment(Symbol(node.name, real=True), _reduce(node.expr)) for node in nodes]
+
+
+def _reduce(expr):
     children = direct_children(expr)
     if not children:
         return expr
-    return expr.xreplace({c: alias[c] for c in children})
+    return expr.xreplace({c: Symbol(c.name, real=True) for c in children})
 
 
 def symbol_names(exprs: Iterable) -> set:
