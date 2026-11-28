@@ -38,8 +38,13 @@ from scipy.sparse import issparse
 from Solverz.code_printer.assembly import write_assembly
 from Solverz.code_printer.backend import resolve_backend, resolve_cse
 from Solverz.code_printer.python.inline.inline_printer import made_numerical as _made_numerical_inline
-from Solverz.code_printer.python.module.module_generator import (generate_modules, module_sources,
-                                                                create_python_module)
+from Solverz.code_printer.python.module.module_generator import (
+    create_python_module,
+    generate_modules,
+    print_dependency_code,
+    print_init_code,
+    print_module_code,
+)
 from Solverz.num_api.module_parser import modules
 from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
 
@@ -209,7 +214,7 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
                            shared_intermediates=shared_intermediates)
     code_dict, eqn_type, p, eqn_param = gen['code_dict'], gen['eqn_type'], gen['p'], gen['eqn_parameter']
     base = module_name(name if name is not None else getattr(eqs, 'name', None))
-    _, module_code, _ = module_sources(base, code_dict, eqn_type, eqn_param, modules, jit)
+    module_code = print_module_code(code_dict, numba=jit)
     key = fingerprint(module_code, eqn_param, gen['constant_data_slices'])
     dirname = f'{base}_{key[:8]}'
     root = cache_root(directory)
@@ -220,7 +225,10 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
         write_assembly(root, code_dict['assembly_key'], code_dict['assembly'])
     if not _is_hit(location, key):
         print(f"Rendering python modules!")
-        sources = module_sources(dirname, code_dict, eqn_type, eqn_param, modules, jit)
+        init_code = print_init_code(eqn_type, dirname, eqn_param,
+                                    manifest=code_dict.get('manifest'))
+        dependency_code = print_dependency_code(modules)
+        sources = (init_code, module_code, dependency_code)
         _write(root, dirname, key, sources, {'p': p, 'eqn_param': eqn_param, 'vars': y})
         print('Complete!')
     module = _import(dirname, location)
@@ -237,11 +245,20 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
         # the whole of F and of J: the wrapper, the dispatcher, the node
         # functions the dispatcher calls, and the kernels
         nodes = code_dict.get('node_functions', {})
+        node_chunks = code_dict.get('node_chunk_functions', {})
+
+        def _node_parts(names):
+            parts = []
+            for k in names:
+                parts.append(nodes[k])
+                parts.extend(node_chunks.get(k, []))
+            return parts
+
         code = {'F': '\n\n'.join([code_dict['F'], code_dict['inner_F']]
-                                 + [nodes[k] for k in code_dict.get('f_node_functions', [])]
+                                 + _node_parts(code_dict.get('f_node_functions', []))
                                  + list(code_dict['sub_inner_F'])),
                 'J': '\n\n'.join([code_dict['J'], code_dict['inner_J']]
-                                 + [nodes[k] for k in code_dict.get('j_node_functions', [])]
+                                 + _node_parts(code_dict.get('j_node_functions', []))
                                  + list(code_dict['sub_inner_J'])
                                  + list(code_dict.get('mut_mat_block_funcs', []))),
                 'module': module_code}

@@ -34,13 +34,14 @@ is that of its value at the initial point, evaluated here the way
 """
 from __future__ import annotations
 
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 from sympy import Basic, Expr, Symbol, lambdify as splambdify, pycode, symbols
 from sympy.codegen.ast import Assignment, FunctionDefinition, FunctionPrototype, Return, real
 
 from Solverz.code_printer.python.cse import shared_cse_statements
+from Solverz.code_printer.python.module.chunker import get_chunk_limits, split_by_budget
 from Solverz.code_printer.python.utilities import FunctionCall, print_definitions, with_docstring
 from Solverz.equation.eqn import LoopEqn
 from Solverz.equation.kernel_eqn import KernelEqn
@@ -109,7 +110,7 @@ class NodeTable:
     the variables and parameters its definitions read."""
 
     def __init__(self, level: int, nodes: Sequence[Intermediate], sizes: Dict[str, int],
-                 upstream: Sequence['NodeTable'] = ()):
+                 upstream: Sequence['NodeTable'] = (), allow_chunking: bool = False):
         self.buffer, self.size_name, self.func, self.doc = LEVELS[level]
         self.nodes = list(nodes)
         self.slices: Dict[str, slice] = {}
@@ -130,6 +131,18 @@ class NodeTable:
         missing = read - {name for u in self.upstream for name in u.slices}
         if missing:
             raise RuntimeError(f"{self.func} reads {sorted(missing)}, which no node function computes")
+        self.is_chunked = False
+        if allow_chunking and len(self.stmts) > 1:
+            lim_items, lim_chars = get_chunk_limits()
+            if len(self.stmts) > lim_items:
+                self.is_chunked = True
+            else:
+                est = 0
+                for st in self.stmts:
+                    est += len(str(st.rhs)) + len(str(st.lhs)) + 20
+                    if est > lim_chars:
+                        self.is_chunked = True
+                        break
 
     def __contains__(self, name) -> bool:
         return name in self.slices
@@ -172,6 +185,74 @@ class NodeTable:
         return with_docstring(pycode(fd, fully_qualified_modules=False), self.doc)
 
 
+    def code_and_chunks(self, cse=True) -> Tuple[str, List[str]]:
+        """Return ``(dispatcher_code, chunk_codes)``. When ``self.is_chunked``
+        is False, returns ``(self.code(cse), [])``. When True, splits the node
+        definitions into budget-bounded ``@njit`` chunks called sequentially by
+        a plain-Python dispatcher with the same signature as ``self.func``."""
+        if not self.is_chunked:
+            return self.code(cse), []
+
+        lim_items, lim_chars = get_chunk_limits()
+        chunks = split_by_budget(
+            self.stmts, lim_items, lim_chars,
+            len_fn=lambda st: len(str(st.rhs)) + len(str(st.lhs)) + 20,
+        )
+        disp_body = []
+        chunk_codes: List[str] = []
+        for ci, stmts_chunk in enumerate(chunks):
+            ch_name = f'_sz_{self.func}_chunk_{ci}'
+            assigned_here = {str(st.lhs) for st in stmts_chunk}
+            ch_rhs = [st.rhs for st in stmts_chunk]
+            ch_args = list(_kernel_symbols(ch_rhs))
+            ch_aliases = {s.name for s in _aliases(ch_rhs)} - assigned_here
+            ch_upstreams = [u for u in self.upstream if any(nm in u for nm in ch_aliases)]
+            ch_self_reads = [nm for nm in self.slices if nm in ch_aliases]
+
+            ch_proto_args = ([self.symbol]
+                             + [u.symbol for u in ch_upstreams]
+                             + [symbols(n, real=True) for n in ch_args])
+            ch_body = []
+            for u in ch_upstreams:
+                for nm in u.slices:
+                    if nm in ch_aliases:
+                        ch_body.append(Assignment(Symbol(nm, real=True), u.ref(nm)))
+            for nm in ch_self_reads:
+                ch_body.append(Assignment(Symbol(nm, real=True), self.ref(nm)))
+            for st in stmts_chunk:
+                ch_body.extend(print_definitions([st], cse))
+                ch_body.append(Assignment(self.ref(str(st.lhs)), st.lhs))
+            ch_body.append(Return(self.symbol))
+            ch_fp = FunctionPrototype(real, ch_name, ch_proto_args)
+            ch_fd = FunctionDefinition.from_FunctionPrototype(ch_fp, ch_body)
+            chunk_codes.append(with_docstring(
+                pycode(ch_fd, fully_qualified_modules=False),
+                f'{self.doc} (chunk {ci})',
+            ))
+            disp_body.append(FunctionCall(ch_name, ch_proto_args))
+
+        disp_body.append(Return(self.symbol))
+        disp_fp = FunctionPrototype(real, self.func,
+                                    [self.symbol] + [u.symbol for u in self.upstream]
+                                    + [symbols(n, real=True) for n in self.args])
+        disp_fd = FunctionDefinition.from_FunctionPrototype(disp_fp, disp_body)
+        return with_docstring(pycode(disp_fd, fully_qualified_modules=False), self.doc), chunk_codes
+
+
+def _exceeds_chunk_budget(reduced: Dict) -> bool:
+    if len(reduced) <= 1:
+        return False
+    lim_items, lim_chars = get_chunk_limits()
+    if len(reduced) > lim_items:
+        return True
+    est = 0
+    for expr in reduced.values():
+        est += len(str(expr)) + 30
+        if est > lim_chars:
+            return True
+    return False
+
+
 class SharedNodes:
     """The node tables of a module, the kernel expressions with their nodes
     reduced to names, and the temporaries the kernels of each dispatcher
@@ -193,7 +274,7 @@ class SharedNodes:
     subset would remove it, at the cost of a second copy of the text.
     """
 
-    def __init__(self, eqs, y, hvp=None, cse=True):
+    def __init__(self, eqs, y, hvp=None, cse=True, allow_chunking: bool = False):
         self.cse = cse
         EQNs = eqs.EQNs
         # a kernel row holds no expression, see ``kernel_eqn.py``
@@ -214,17 +295,29 @@ class SharedNodes:
         D2H_nodes = [n for n in Hvp_nodes if n.name not in in_H and n.name not in in_DH]
 
         sizes = node_sizes(eqs, y, H_nodes + DH_nodes + D2H_nodes)
-        self.H = NodeTable(0, H_nodes, sizes)
-        self.DH = NodeTable(1, DH_nodes, sizes, upstream=[self.H])
-        self.D2H = NodeTable(2, D2H_nodes, sizes, upstream=[self.H, self.DH])
+        self.H = NodeTable(0, H_nodes, sizes, allow_chunking=allow_chunking)
+        self.DH = NodeTable(1, DH_nodes, sizes, upstream=[self.H], allow_chunking=allow_chunking)
+        self.D2H = NodeTable(2, D2H_nodes, sizes, upstream=[self.H, self.DH], allow_chunking=allow_chunking)
         self.tables = [t for t in (self.H, self.DH, self.D2H) if t]
 
         self.f_tables = [self.H] if self.H else []
         self.j_tables = self._used((self.H, self.DH), J_nodes)
         self.hvp_tables = self._used((self.H, self.DH, self.D2H), Hvp_nodes)
 
-        self.shared_F, self.locals_F, self.reduced_F = self._share(self.reduced_F)
-        self.shared_J, self.locals_J, self.reduced_J = self._share(self.reduced_J)
+        # Skip global O(N^2) shared_cse_statements when chunking will perform
+        # O(N) chunk-scoped CSE inside each emitted chunk.
+        skip_f = allow_chunking and (_exceeds_chunk_budget(self.reduced_F)
+                                     or any(t.is_chunked for t in self.f_tables))
+        skip_j = allow_chunking and (_exceeds_chunk_budget(self.reduced_J)
+                                     or any(t.is_chunked for t in self.j_tables))
+        self.shared_F, self.locals_F, self.reduced_F = (
+            ([], {k: [] for k in self.reduced_F}, dict(self.reduced_F))
+            if skip_f else self._share(self.reduced_F)
+        )
+        self.shared_J, self.locals_J, self.reduced_J = (
+            ([], {k: [] for k in self.reduced_J}, dict(self.reduced_J))
+            if skip_j else self._share(self.reduced_J)
+        )
         self.shared_Hvp, self.locals_Hvp, self.reduced_Hvp = self._share(self.reduced_Hvp)
 
     def _share(self, reduced: Dict):

@@ -14,8 +14,20 @@ from Solverz.utilities.io import save
 from Solverz.code_printer.python.utilities import parse_p, parse_trigger_func, print_var, print_param
 from Solverz.code_printer.assembly import (assemble, row_tables, write_assembly,
                                            F_ASSEMBLY, J_ASSEMBLY)
-from Solverz.code_printer.python.module.module_printer import print_F, print_inner_F, print_sub_inner_F, \
-    print_J, print_inner_J, print_Hvp, print_inner_Hvp
+from Solverz.code_printer.python.module.module_printer import (
+    collect_fast_spm_info,
+    extract_precompute_info_only,
+    get_chunk_limits,
+    print_F,
+    print_Hvp,
+    print_J,
+    print_J_data,
+    print_chunked_F,
+    print_inner_F,
+    print_inner_Hvp,
+    print_inner_J,
+    print_sub_inner_F,
+)
 from Solverz.code_printer.python.module.nodes import SharedNodes
 from Solverz.equation.equations import Equations as SymEquations
 from Solverz.num_api.module_parser import modules
@@ -99,39 +111,66 @@ def generate_modules(eqs: SymEquations,
     if make_hvp:
         eqs.hvp = Hvp(eqs.jac)
     # the node tables and the subtrees the kernels share, see ``nodes.py``
-    sharing = (SharedNodes(eqs, y, eqs.hvp if make_hvp else None, cse=cse)
+    sharing = (SharedNodes(eqs, y, eqs.hvp if make_hvp else None, cse=cse, allow_chunking=True)
                if shared_intermediates else None)
 
-    # The Mat_Mul precompute architecture unconditionally forces sparse
-    # matrix parameters OUT of the ``inner_F`` / ``inner_J`` argument
-    # lists (they are loaded in the F_ / J_ wrappers and only the
-    # precomputed dense vectors cross the boundary). See the docstring
-    # of ``_has_sparse_in_param_list`` below for the edge cases that
-    # still land sparse params in the inner list via ``TimeSeriesParam``
-    # or ``triggerable=True`` — those are what drive the @njit gating.
-
     code_dict = dict()
-    # Extract Mat_Mul precompute info first; used by F, inner_F, and sub_inner_F.
-    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse, sharing=sharing)
-    code_dict["sub_inner_F"] = sub_inner_F_codes
-    # Precompute architecture: sub_inner_F no longer receives sparse matrices,
-    # so all sub-functions can now be @njit (empty no_njit set).
-    code_dict["no_njit_sub_inner_F"] = set()
-    # CSR arrays of the LoopEqn walkers that Numba would not freeze: F_
-    # hands them to inner_F and inner_F to the inner_F<N> that walks them,
-    # because a compiled function that reads such an array as a global
-    # cannot be cached (#162). The rest stay module-level globals, which
-    # Numba compiles to constants and still caches (#170).
     from Solverz.equation.eqn import LoopEqn as _LoopEqnCls
     walker_args = sorted({w for _eqn in eqs.EQNs.values() if isinstance(_eqn, _LoopEqnCls)
                           for w in _eqn.walker_arg_names()})
     f_tables = sharing.f_tables if sharing is not None else []
-    # the kernel rows and blocks are assembled by the shared functions of
-    # ``assembly.py``, which the wrappers call with the address tables and
-    # the kernel arguments from their own scope: every argument a kernel
-    # declares must be a variable or a parameter the wrappers pass on,
-    # which excludes a sparse matrix, loaded by ``F_`` for a ``Mat_Mul``
-    # fallback only and dropped otherwise
+
+    # Decide whether residual F should use budget-bounded @njit chunks
+    lim_items, lim_chars = get_chunk_limits()
+    sym_f_eqns = [
+        (n, e) for n, e in eqs.EQNs.items()
+        if not isinstance(e, (KernelEqn, _LoopEqnCls))
+    ]
+    f_chunked = False
+    if len(sym_f_eqns) > 1:
+        if len(sym_f_eqns) > lim_items:
+            f_chunked = True
+        else:
+            est_f = 0
+            for _n, _e in sym_f_eqns:
+                _expr = (sharing.reduced_F[_n]
+                         if (sharing is not None and _n in sharing.reduced_F)
+                         else _e.RHS)
+                est_f += len(str(_expr)) + 30
+                if est_f > lim_chars:
+                    f_chunked = True
+                    break
+    if any(getattr(t, 'is_chunked', False) for t in f_tables):
+        f_chunked = True
+
+    eqn_to_chunk = {}
+    if f_chunked:
+        precompute_info_F = extract_precompute_info_only(eqs.EQNs)
+        spm_dict, spm_extra_args = collect_fast_spm_info(precompute_info_F, eqs.PARAM)
+        inner_F_code, sub_inner_F_codes, eqn_to_chunk = print_chunked_F(
+            eqs.EQNs, eqs.a, eqs.var_address, eqs.PARAM, eqs.nstep,
+            precompute_info=precompute_info_F,
+            walker_args=walker_args,
+            sharing=sharing,
+            cse=cse,
+            spm_extra_args=spm_extra_args,
+        )
+    else:
+        sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse, sharing=sharing)
+        spm_dict, spm_extra_args = collect_fast_spm_info(precompute_info_F, eqs.PARAM)
+        inner_F_code = print_inner_F(
+            eqs.EQNs, eqs.a, eqs.var_address, eqs.PARAM, eqs.nstep,
+            precompute_info=precompute_info_F,
+            walker_args=walker_args,
+            sharing=sharing,
+            spm_extra_args=spm_extra_args,
+        )
+
+    code_dict["sub_inner_F"] = sub_inner_F_codes
+    code_dict["no_njit_sub_inner_F"] = set()
+    code_dict["f_chunked"] = f_chunked
+    code_dict["spm_names"] = sorted(spm_dict.keys())
+
     _, _, f_kernel_args, _ = row_tables(eqs.EQNs, eqs.a)
     wrapper_scope = ({v.name for v in print_var(eqs.var_address, eqs.nstep)[1]}
                      | {p.name for p in print_param(eqs.PARAM)[1]})
@@ -143,22 +182,26 @@ def generate_modules(eqs: SymEquations,
                              precompute_info=precompute_info_F,
                              walker_args=walker_args,
                              buffers=f_tables,
-                             kernel_args=f_kernel_args)
+                             kernel_args=f_kernel_args,
+                             spm_extra_args=spm_extra_args,
+                             chunked=f_chunked)
     # ``F_`` sizes its per-call residual from this; see ``print_F``.
     code_dict['eqn_size'] = int(eqs.a.total_size)
-    code_dict["inner_F"] = print_inner_F(eqs.EQNs,
-                                         eqs.a,
-                                         eqs.var_address,
-                                         eqs.PARAM,
-                                         eqs.nstep,
-                                         precompute_info=precompute_info_F,
-                                         walker_args=walker_args,
-                                         sharing=sharing)
-    # The node functions, one per level, and the lengths of their buffers,
-    # module-level constants like ``_F_size_``; and which of them each
-    # dispatcher calls, for the printed code that ``made_numerical`` returns.
+    code_dict["inner_F"] = inner_F_code
+
     tables = sharing.tables if sharing is not None else []
-    code_dict['node_functions'] = {t.func: t.code(cse) for t in tables}
+    node_functions = {}
+    node_chunk_functions = {}
+    chunked_node_funcs = set()
+    for t in tables:
+        disp_code, ch_codes = t.code_and_chunks(cse)
+        node_functions[t.func] = disp_code
+        if ch_codes:
+            node_chunk_functions[t.func] = ch_codes
+            chunked_node_funcs.add(t.func)
+    code_dict['node_functions'] = node_functions
+    code_dict['node_chunk_functions'] = node_chunk_functions
+    code_dict['chunked_node_funcs'] = chunked_node_funcs
     code_dict['buffer_sizes'] = [(t.size_name, int(t.size)) for t in tables]
     code_dict['f_node_functions'] = [t.func for t in f_tables]
     code_dict['j_node_functions'] = [t.func for t in (sharing.j_tables if sharing is not None else [])]
@@ -173,9 +216,14 @@ def generate_modules(eqs: SymEquations,
         _addr = eqs.a[_eqn_name]
         _start = getattr(_addr, 'start', None)
         _stop = getattr(_addr, 'stop', None)
+        if isinstance(_eqn, KernelEqn):
+            _fn = _eqn.kernel_name
+        elif f_chunked and _eqn_name in eqn_to_chunk:
+            _fn = eqn_to_chunk[_eqn_name]
+        else:
+            _fn = f'inner_F{_idx}'
         manifest.append({
-            # a kernel row is evaluated by its kernel, see ``kernel_eqn.py``
-            'func': _eqn.kernel_name if isinstance(_eqn, KernelEqn) else f'inner_F{_idx}',
+            'func': _fn,
             'eqn': _eqn_name,
             'rows': (_start, _stop),
             'source': getattr(_eqn, 'source', None),
@@ -198,7 +246,10 @@ def generate_modules(eqs: SymEquations,
                       eqs.nstep,
                       source_map=source_map,
                       cse=cse,
-                      sharing=sharing)
+                      sharing=sharing,
+                      allow_chunking=True)
+    j_chunked = bool(J.get('chunked', False))
+    code_dict['j_chunked'] = j_chunked
     kernel_blocks = [mb for mb in J.get('mutable_matrix_blocks', []) if mb.get('mode') == 'kernel']
     for mb in kernel_blocks:
         missing = [nm for nm in mb['kernel_symbols'] if nm.split('[', 1)[0] not in wrapper_scope]
@@ -206,6 +257,7 @@ def generate_modules(eqs: SymEquations,
             raise RuntimeError(f"J_ does not receive {missing}, which the kernel "
                                f"{mb['kernel_name']!r} reads")
     assembly = assemble(eqs.EQNs, eqs.a, kernel_blocks)
+    j_kernel_args = assembly.j_args if assembly is not None else ()
     code_dict["J"] = print_J(eqs.__class__.__name__,
                              eqs.eqn_size,
                              eqs.var_address,
@@ -215,7 +267,19 @@ def generate_modules(eqs: SymEquations,
                              mutable_matrix_blocks=J.get('mutable_matrix_blocks'),
                              inner_J_extra_args=J.get('inner_J_extra_args', []),
                              buffers=J.get('inner_J_buffers', []),
-                             kernel_args=assembly.j_args if assembly is not None else ())
+                             kernel_args=j_kernel_args,
+                             chunked=j_chunked)
+    code_dict["J_data"] = print_J_data(eqs.__class__.__name__,
+                                       eqs.eqn_size,
+                                       eqs.var_address,
+                                       eqs.PARAM,
+                                       eqs.jac.shape,
+                                       eqs.nstep,
+                                       mutable_matrix_blocks=J.get('mutable_matrix_blocks'),
+                                       inner_J_extra_args=J.get('inner_J_extra_args', []),
+                                       buffers=J.get('inner_J_buffers', []),
+                                       kernel_args=j_kernel_args,
+                                       chunked=j_chunked)
     code_dict["inner_J"] = J['code_inner_J']
     # in a module with kernel rows a dispatcher left with nothing to do,
     # every row or block a kernel one, stays a plain function, so that the
@@ -320,10 +384,11 @@ def generate_modules(eqs: SymEquations,
     row, col, data = eqs.jac.parse_row_col_data()
     eqn_parameter.update({'row': row, 'col': col, 'data': data,
                           'jac_shape': tuple(int(s) for s in eqs.jac.shape)})
-    # Store mutable matrix block mapping arrays (loaded from setting at
-    # runtime, passed to the block @njit functions).
+    # Store mutable matrix block mapping arrays and unified CSR Mat_Mul arrays
     if mut_mat_mappings:
         eqn_parameter.update(mut_mat_mappings)
+    if spm_dict:
+        eqn_parameter['spm'] = spm_dict
     if make_hvp:
         row_hvp, col_hvp, data_hvp = eqs.hvp.jac1.parse_row_col_data()
     else:
@@ -412,6 +477,33 @@ def is_valid_python_module_name(module_name):
     return bool(pattern.match(module_name))
 
 
+_INIT_TS_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00')
+
+
+def _normalize_init_timestamp(text: str) -> str:
+    return _INIT_TS_RE.sub('<TS>', text)
+
+
+def _write_if_changed(path: str, text: str, *, normalize=None) -> bool:
+    """Write ``text`` to ``path`` only when content differs, preserving file
+    mtime so Numba's on-disk cache remains valid across re-renders."""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as existing_f:
+                existing = existing_f.read()
+            if normalize is not None:
+                same = normalize(existing) == normalize(text)
+            else:
+                same = existing == text
+            if same:
+                return False
+        except OSError:
+            pass
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
+        file.write(text)
+    return True
+
+
 def create_python_module(module_name,
                          initiate_code,
                          module_code,
@@ -424,23 +516,16 @@ def create_python_module(module_name,
     os.makedirs(location, exist_ok=True)
 
     # Generated files are Python source, which the interpreter decodes as
-    # UTF-8 by default (PEP 3120). Write them as UTF-8 explicitly so any
-    # non-ASCII content (e.g. provenance docstrings) round-trips on
-    # interpreters whose locale default is not UTF-8, such as Windows
-    # (cp1252), where ``open(..., "w")`` would otherwise corrupt them.
+    # UTF-8 by default (PEP 3120). Write them as UTF-8 explicitly with Unix
+    # newlines, and skip rewriting when unchanged to preserve Numba cache.
     init_path = os.path.join(location, "__init__.py")
-    with open(init_path, "w", encoding="utf-8") as file:
-        file.write(initiate_code)
+    _write_if_changed(init_path, initiate_code, normalize=_normalize_init_timestamp)
 
-    # Create the file with the dependency code
-    module_path = os.path.join(location, "dependency.py")
-    with open(module_path, "w", encoding="utf-8") as file:
-        file.write(dependency_code)
+    dep_path = os.path.join(location, "dependency.py")
+    _write_if_changed(dep_path, dependency_code)
 
-    # Create the file with the module code
-    module_path = os.path.join(location, "num_func.py")
-    with open(module_path, "w", encoding="utf-8") as file:
-        file.write(module_code)
+    num_func_path = os.path.join(location, "num_func.py")
+    _write_if_changed(num_func_path, module_code)
 
     save(auxiliary, os.path.join(location, "param_and_setting.pkl"))
 
@@ -542,6 +627,8 @@ def print_init_code(eqn_type: str, module_name, eqn_param, manifest=None):
 
 def print_module_code(code_dict: Dict[str, str], numba=False):
     code = 'from .dependency import *\n'
+    if not numba:
+        code += 'import Solverz.num_api.np_custom_function as SolCF\n'
     # the shared assembly of the kernel rows and blocks, see
     # ``assembly.py``: loaded from the file its key names, beside the
     # module directories, and its two functions bound under their names,
@@ -561,59 +648,68 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
     # the lengths of the node buffers, see ``nodes.py``
     for size_name, size in code_dict.get('buffer_sizes', []):
         code += f'{size_name} = {int(size)}\n'
+    # Unified CSR sparse matrices for fast-path Mat_Mul
+    for mname in code_dict.get('spm_names', []):
+        code += (f'_sz_spm_{mname}_indptr, _sz_spm_{mname}_indices, '
+                 f'_sz_spm_{mname}_data = setting["spm"]["{mname}"]\n')
     # Load mutable matrix block mapping arrays from setting at module-level
     # so the J_ wrapper can reference them directly (and numba sees typed
     # numpy arrays).
     for mapping_key in code_dict.get('mut_mat_mapping_keys', []):
         code += f'{mapping_key} = setting["{mapping_key}"]\n'
-    code += '\r\n'
+    code += '\n'
     for tfunc in code_dict['tfunc_dict'].values():
         if numba:
             code += '@njit(cache=True)\n'
         code += tfunc
-        code += '\n\r\n'
+        code += '\n\n'
 
-    # --- Selective @njit logic ---
-    # Equations using Mat_Mul receive scipy.sparse matrices that Numba cannot
-    # handle.  We track which sub_inner functions need Mat_Mul (no_njit sets)
-    # and skip @njit for those.  When ANY sub_inner_F uses Mat_Mul, the
-    # dispatcher inner_F also cannot be @njit (it passes the sparse matrix).
-    # Non-Mat_Mul sub_inner functions remain @njit for performance.
     no_njit_F = code_dict.get('no_njit_sub_inner_F', set())
     no_njit_J = code_dict.get('no_njit_sub_inner_J', set())
     has_mat_mul_F = len(no_njit_F) > 0
     has_mat_mul_J = len(no_njit_J) > 0
     no_njit_inner_F = code_dict.get('no_njit_inner_F', False)
     no_njit_inner_J = code_dict.get('no_njit_inner_J', False)
+    f_chunked = bool(code_dict.get('f_chunked', False))
+    j_chunked = bool(code_dict.get('j_chunked', False))
 
     node_functions = code_dict.get('node_functions', {})
-    # A node function is called by every dispatcher of its level and above,
-    # so it is compiled only when all of them are: the residual's by
-    # ``inner_F``, ``inner_J`` and ``inner_Hvp``, the Jacobian's by the last
-    # two. ``inner_Hvp`` is always compiled when ``numba`` is.
+    node_chunk_functions = code_dict.get('node_chunk_functions', {})
+    chunked_node_funcs = code_dict.get('chunked_node_funcs', set())
     njit_nodes = (numba and not has_mat_mul_F and not no_njit_inner_F
                   and not has_mat_mul_J and not no_njit_inner_J)
 
+    def _emit_node_func(nf_name: str) -> str:
+        out = ''
+        if nf_name not in node_functions:
+            return out
+        if nf_name in chunked_node_funcs:
+            out += node_functions[nf_name] + '\n\n'
+            for ch_src in node_chunk_functions.get(nf_name, []):
+                if njit_nodes:
+                    out += '@njit(cache=True)\n'
+                out += ch_src + '\n\n'
+        else:
+            if njit_nodes:
+                out += '@njit(cache=True)\n'
+            out += node_functions[nf_name] + '\n\n'
+        return out
+
     code += code_dict['F']
-    code += '\n\r\n'
-    # a dispatcher with nothing to do, every row or block a kernel one, is
-    # a plain function: the module then compiles nothing of its own
-    if numba and not has_mat_mul_F and not no_njit_inner_F and not code_dict.get('empty_inner_F'):
+    code += '\n\n'
+    # Chunked dispatchers stay plain Python so Numba compiles each chunk
+    # independently without monolithic LLVM inlining.
+    if (numba and not f_chunked and not has_mat_mul_F
+            and not no_njit_inner_F and not code_dict.get('empty_inner_F')):
         code += '@njit(cache=True)\n'
     code += code_dict['inner_F']
-    code += '\n\r\n'
-    # The node function of the residual comes right after its dispatcher,
-    # ahead of the kernels that read its buffer.
-    if 'inner_H' in node_functions:
-        if njit_nodes:
-            code += '@njit(cache=True)\n'
-        code += node_functions['inner_H']
-        code += '\n\r\n'
+    code += '\n\n'
+    code += _emit_node_func('inner_H')
     for i, sub_func in enumerate(code_dict['sub_inner_F']):
         if numba and i not in no_njit_F:
             code += '@njit(cache=True)\n'
         code += sub_func
-        code += '\n\r\n'
+        code += '\n\n'
 
     # Mutable matrix block @njit functions must be defined BEFORE J_ wrapper
     # (which calls them). They're pure scatter-add loops, always @njit-able.
@@ -621,44 +717,44 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
         if numba:
             code += '@njit(cache=True)\n'
         code += block_func
-        code += '\n\r\n'
+        code += '\n\n'
 
     code += code_dict['J']
-    code += '\n\r\n'
-    if numba and not has_mat_mul_J and not no_njit_inner_J and not code_dict.get('empty_inner_J'):
+    code += '\n\n'
+    if 'J_data' in code_dict:
+        code += code_dict['J_data']
+        code += '\n\n'
+    if (numba and not j_chunked and not has_mat_mul_J
+            and not no_njit_inner_J and not code_dict.get('empty_inner_J')):
         code += '@njit(cache=True)\n'
     code += code_dict['inner_J']
-    code += '\n\r\n'
-    if 'inner_DH' in node_functions:
-        if njit_nodes:
-            code += '@njit(cache=True)\n'
-        code += node_functions['inner_DH']
-        code += '\n\r\n'
+    code += '\n\n'
+    code += _emit_node_func('inner_DH')
     for i, sub_func in enumerate(code_dict['sub_inner_J']):
         if numba and i not in no_njit_J:
             code += '@njit(cache=True)\n'
         code += sub_func
-        code += '\n\r\n'
+        code += '\n\n'
 
     try:
         code += code_dict['Hvp']
-        code += '\n\r\n'
-        if numba:
+        code += '\n\n'
+        if numba and not chunked_node_funcs:
             code += '@njit(cache=True)\n'
         code += code_dict['inner_Hvp']
-        code += '\n\r\n'
-        if 'inner_D2H' in node_functions:
-            if njit_nodes:
-                code += '@njit(cache=True)\n'
-            code += node_functions['inner_D2H']
-            code += '\n\r\n'
+        code += '\n\n'
+        code += _emit_node_func('inner_D2H')
         for sub_func in code_dict['sub_inner_Hvp']:
             if numba:
                 code += '@njit(cache=True)\n'
             code += sub_func
-            code += '\n\r\n'
+            code += '\n\n'
     except KeyError:
         pass
+
+    if 'J_data' in code_dict:
+        code += 'J_._solverz_j_data = J_data_\n'
+        code += 'J_._solverz_jac_pattern = (row, col, setting["jac_shape"])\n'
 
     return code
 
