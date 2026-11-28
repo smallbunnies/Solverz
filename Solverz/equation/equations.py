@@ -21,7 +21,13 @@ from Solverz.variable.variables import Vars
 from Solverz.utilities.address import Address, combine_Address
 from Solverz.utilities.type_checker import is_integer
 from Solverz.num_api.Array import Array
-from Solverz.equation.jac import Jac, JacBlock, is_constant_matrix_deri
+from Solverz.equation.jac import (
+    Jac,
+    JacBlock,
+    KernelBlockSpec,
+    LoopBlockSpec,
+    is_constant_matrix_deri,
+)
 from Solverz.utilities.miscellaneous import rearrange_list
 
 
@@ -67,9 +73,9 @@ class Equations:
         self.SYMBOLS.update(base_symbols)
         self.a.add(eqn.name)
         if isinstance(eqn, Eqn) and not isinstance(eqn, Ode):
-            self.g_list = self.g_list + [eqn.name]
+            self.g_list.append(eqn.name)
         elif isinstance(eqn, Ode):
-            self.f_list = self.f_list + [eqn.name]
+            self.f_list.append(eqn.name)
 
         for symbol_ in base_symbols.values():
             if isinstance(symbol_, Para):
@@ -165,6 +171,60 @@ class Equations:
            eval_loop_kernels: bool = True,
            eval_mutable_diag: bool = True) -> List[Tuple[str, str, EqnDiff, np.ndarray]]:
         pass
+
+    def _eval_var_symbol(self, var_sym, y: Vars, t=0) -> np.ndarray:
+        """Evaluate a variable symbol (``iVar`` or ``IdxVar``) directly from ``y``
+        without creating a throwaway ``Eqn`` or calling ``sympy.lambdify``."""
+        if isinstance(var_sym, iVar):
+            return Array(y[var_sym.name], dim=1)
+        if isinstance(var_sym, IdxVar):
+            base = y[var_sym.name0]
+            var_idx = var_sym.index
+            if is_integer(var_idx):
+                return Array(base[var_idx], dim=1)
+            if isinstance(var_idx, slice):
+                if not any(isinstance(a, (idx, Expr)) for a in (var_idx.start, var_idx.stop, var_idx.step)):
+                    return Array(base[var_idx], dim=1)
+            elif isinstance(var_idx, list):
+                if not any(isinstance(a, (idx, Expr)) for a in var_idx):
+                    return Array(base[var_idx], dim=1)
+            elif isinstance(var_idx, (idx, Para)):
+                idx_val = self.PARAM[var_idx.name].get_v_t(t)
+                return Array(base[idx_val], dim=1)
+            elif isinstance(var_idx, str):
+                idx_val = self.PARAM[var_idx].get_v_t(t)
+                return Array(base[idx_val], dim=1)
+        tmp = Eqn('_var_eval_' + var_sym.name, var_sym)
+        return Array(tmp.NUM_EQN(*self.obtain_eqn_args(tmp, y, t)), dim=1)
+
+    def _collect_diffs(
+        self,
+        y: Vars,
+        t,
+        eqn_list: List[str],
+        var_list: List[str],
+        eval_loop_kernels: bool = True,
+        eval_mutable_diag: bool = True,
+    ) -> List[Tuple[str, str, EqnDiff, np.ndarray]]:
+        """Collect and evaluate derivatives in ``O(B)`` time while preserving
+        exact ``eqn_list`` then ``var_list`` ordering."""
+        var_order = {name: i for i, name in enumerate(var_list)}
+        result: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
+        for eqn_name in eqn_list:
+            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
+            matched = [
+                (var_order[value.diff_var_name], key, value)
+                for key, value in eqn_diffs.items()
+                if value.diff_var_name in var_order
+            ]
+            if len(matched) > 1:
+                matched.sort(key=lambda item: item[0])
+            for _, key, value in matched:
+                temp = self._eval_diff(
+                    eqn_name, key, y, t, eval_loop_kernels, eval_mutable_diag
+                )
+                result.append((eqn_name, value.diff_var_name, value, temp))
+        return result
 
     def _eval_diff(self, eqn_name: str, key: str, y: Vars, t, eval_loop_kernels: bool,
                    eval_mutable_diag: bool = True):
@@ -291,9 +351,7 @@ class Equations:
             DiffVar = fy[2].diff_var
             DeriExpr = fy[2].RHS
 
-            DiffVarEqn = Eqn('DiffVarEqn' + DiffVar.name, DiffVar)
-            args = self.obtain_eqn_args(DiffVarEqn, y, 0)
-            DiffVarValue = Array(DiffVarEqn.NUM_EQN(*args), dim=1)
+            DiffVarValue = self._eval_var_symbol(DiffVar, y, 0)
 
             # A kernel block declares its pattern, see ``kernel_eqn.py``:
             # the block is built from it with placeholder ones, in the
@@ -320,7 +378,8 @@ class Equations:
                               VarAddr,
                               DeriExpr,
                               Value0,
-                              PARAM=self.PARAM)
+                              PARAM=self.PARAM,
+                              block_spec=KernelBlockSpec(kd))
                 # both printers write the values in the order of the
                 # block's stored pattern, which must be the declared one
                 if not (np.array_equal(jb.CooRow, kd._sparsity_row)
@@ -328,9 +387,6 @@ class Equations:
                     raise RuntimeError(
                         f"the Jacobian block d({EqnName})/d({VarName}) is stored in another "
                         f"order than the one its kernel block declared")
-                # the printers read the kernel, its slice and the
-                # permutation from the block itself
-                jb._kernel_block = kd
                 self.jac.add_block(EqnName, DiffVar, jb)
                 continue
 
@@ -365,13 +421,8 @@ class Equations:
                               VarAddr,
                               DeriExpr,
                               Value0,
-                              PARAM=self.PARAM)
-                # Side-channel reference so ``print_inner_J``
-                # (module printer) can fetch the pre-generated
-                # kernel source, its function name, and its
-                # sorted arg list without re-walking the RHS
-                # marker.
-                jb._loop_eqn_diff = fy[2]
+                              PARAM=self.PARAM,
+                              block_spec=LoopBlockSpec(fy[2]))
                 self.jac.add_block(EqnName, DiffVar, jb)
                 continue
 
@@ -434,7 +485,7 @@ class Equations:
                 rng = np.random.default_rng(seed=20260412)
                 perturbed_args = []
                 for symbol, arg in zip(sparse_eqn.SYMBOLS.values(), sparse_args):
-                    if symbol.name in y.var_list:
+                    if symbol.name in y.a:
                         perturbed_args.append(rng.random(arg.shape) + 1.0)
                     else:
                         perturbed_args.append(arg)
@@ -505,9 +556,7 @@ class Equations:
             DiffVar = fy[2].diff_var
             DeriExpr = fy[2].RHS
 
-            DiffVarEqn = Eqn('DiffVarEqn' + DiffVar.name, DiffVar)
-            args = self.obtain_eqn_args(DiffVarEqn, y, 0)
-            DiffVarValue = Array(DiffVarEqn.NUM_EQN(*args), dim=1)
+            DiffVarValue = self._eval_var_symbol(DiffVar, y, 0)
 
             # The value of deri can be either matrix, vector, or scalar(number). We cannot reshape it.
             if isinstance(fy[3], csc_array):
@@ -642,7 +691,8 @@ class Equations:
         them, at ``y`` and ``t``: a parameter from ``PARAM`` at ``t``, a
         variable from ``y``."""
 
-        self.trigger_param_updater(y)
+        if self.triggerable_quantity:
+            self.trigger_param_updater(y)
 
         args = []
         for declared in SYMBOLS.values():
@@ -654,10 +704,9 @@ class Equations:
                     raise TypeError(f'Parameter {symbol.name} uninitialized')
                 args.append(temp)
                 value_obtained = True
-            else:
-                if symbol.name in y.var_list:
-                    args.append(y[symbol.name])
-                    value_obtained = True
+            elif symbol.name in y.a:
+                args.append(y[symbol.name])
+                value_obtained = True
             if not value_obtained:
                 raise ValueError(f'Cannot find the values of variable {symbol.name}')
             if symbol is not declared:
@@ -753,17 +802,9 @@ class AE(Equations):
         if not var_list:
             var_list = list(y.var_list)
 
-        gy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:  # f is viewed as f[k]
-                        temp = self._eval_diff(eqn_name, key, y, 0, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        gy = [*gy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return gy
+        return self._collect_diffs(
+            y, 0, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def Fy(self,
            y,
@@ -833,32 +874,22 @@ class DAE(Equations):
 
         self.state_num = 0
         self.algebra_num = 0
-        for eqn_name in self.f_list + self.g_list:
-            if eqn_name in self.f_list:
-                feval = self.f(None, y, eqn=eqn_name)
-                lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
-                if isinstance(feval, Number):
-                    rhs_size = 1
-                else:
-                    rhs_size = feval.shape[0]
-                if isinstance(lhs_eval, Number):
-                    lhs_size = 1
-                else:
-                    lhs_size = lhs_eval.shape[0]
-                eqn_size = np.max([rhs_size, lhs_size])
-                self.state_num += eqn_size
-            elif eqn_name in self.g_list:
-                geval = self.g(None, y, eqn=eqn_name)
-                if np.max(np.abs(geval)) > 1e-5:
-                    warnings.warn(
-                        f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
-                if isinstance(geval, Number):
-                    eqn_size = 1
-                else:
-                    eqn_size = geval.shape[0]
-                self.algebra_num += eqn_size
-            else:
-                raise ValueError(f'Non-existent equation: {eqn_name}')
+        for eqn_name in self.f_list:
+            feval = self.f(None, y, eqn=eqn_name)
+            lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
+            rhs_size = 1 if isinstance(feval, Number) else feval.shape[0]
+            lhs_size = 1 if isinstance(lhs_eval, Number) else lhs_eval.shape[0]
+            eqn_size = max(rhs_size, lhs_size)
+            self.state_num += eqn_size
+            self.a.update(eqn_name, eqn_size)
+            self.esize[eqn_name] = eqn_size
+        for eqn_name in self.g_list:
+            geval = self.g(None, y, eqn=eqn_name)
+            if np.max(np.abs(geval)) > 1e-5:
+                warnings.warn(
+                    f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
+            eqn_size = 1 if isinstance(geval, Number) else geval.shape[0]
+            self.algebra_num += eqn_size
             self.a.update(eqn_name, eqn_size)
             self.esize[eqn_name] = eqn_size
 
@@ -898,18 +929,14 @@ class DAE(Equations):
             if eqn in self.f_list:
                 ode = self.EQNs[eqn]
                 if isinstance(ode, Ode):
-                    lhs_eqn = Eqn('lhs_' + eqn, ode.diff_var)
-                    args = self.obtain_eqn_args(lhs_eqn, y, t)
-                    temp.append(Array(lhs_eqn.NUM_EQN(*args), dim=1))
+                    temp.append(self._eval_var_symbol(ode.diff_var, y, t))
                 else:
                     raise TypeError(f"Equation {ode.name} in f_list is not Ode!")
         else:
             for eqn in self.f_list:
                 ode = self.EQNs[eqn]
                 if isinstance(ode, Ode):
-                    lhs_eqn = Eqn('lhs_' + eqn, ode.diff_var)
-                    args = self.obtain_eqn_args(lhs_eqn, y, t)
-                    temp.append(Array(lhs_eqn.NUM_EQN(*args), dim=1))
+                    temp.append(self._eval_var_symbol(ode.diff_var, y, t))
                 else:
                     raise TypeError(f"Equation {ode.name} in f_list is not Ode!")
 
@@ -954,22 +981,15 @@ class DAE(Equations):
         if not eqn_list:
             eqn_list = list(self.f_list)
         else:
-            eqn_list = list(set(eqn_list) & set(self.f_list))
+            f_set = set(self.f_list)
+            eqn_list = [e for e in eqn_list if e in f_set]
 
         if not var_list:
             var_list = list(y.var_list)
 
-        fy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:
-                        temp = self._eval_diff(eqn_name, key, y, t, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        fy = [*fy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return fy
+        return self._collect_diffs(
+            y, t, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def gy(self,
            t,
@@ -989,22 +1009,15 @@ class DAE(Equations):
         if not eqn_list:
             eqn_list = list(self.g_list)
         else:
-            eqn_list = list(set(eqn_list) & set(self.g_list))
+            g_set = set(self.g_list)
+            eqn_list = [e for e in eqn_list if e in g_set]
 
         if not var_list:
             var_list = list(y.var_list)
 
-        gy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:
-                        temp = self._eval_diff(eqn_name, key, y, t, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        gy = [*gy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return gy
+        return self._collect_diffs(
+            y, t, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def Fy(self,
            y,

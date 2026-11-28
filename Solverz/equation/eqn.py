@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Union, List, Dict, Callable
 import weakref
 
@@ -41,6 +42,36 @@ def numba_freezes(arr: np.ndarray) -> bool:
             and (arr.flags.c_contiguous or arr.flags.f_contiguous))
 
 
+class _ConstCallable:
+    """Picklable constant evaluator used by ``Eqn.lambdify`` fast path."""
+    __slots__ = ('_val',)
+
+    def __init__(self, val):
+        self._val = val
+
+    def __call__(self, *args):
+        return self._val
+
+
+class _IdentityCallable:
+    """Picklable single-symbol evaluator ``lambda x: x``."""
+    __slots__ = ()
+
+    def __call__(self, x):
+        return x
+
+
+class _ScaleCallable:
+    """Picklable ``lambda x: c * x`` evaluator."""
+    __slots__ = ('_coeff',)
+
+    def __init__(self, coeff):
+        self._coeff = coeff
+
+    def __call__(self, x):
+        return -x if self._coeff == -1 else self._coeff * x
+
+
 class Eqn:
     """
     The Equation object
@@ -71,13 +102,17 @@ class Eqn:
                 f"{[n.name for n in self.intermediates]}; an Intermediate cannot be used "
                 f"in a matrix-vector equation")
 
-        self.NUM_EQN: Callable = self.lambdify()
         self.derivatives: Dict[str, EqnDiff] = dict()
         # Optional provenance: None, or a dict
         # {'component': str, 'package': str, 'version': str} set by
         # stamp_source(). Read defensively elsewhere via
         # getattr(eqn, 'source', None) so old pickles keep working.
         self.source = None
+
+    @cached_property
+    def NUM_EQN(self) -> Callable:
+        """Lazily compiled numerical evaluator for ``self.RHS``."""
+        return self.lambdify()
 
     def obtain_symbols(self) -> Dict[str, Symbol]:
         temp_dict = dict()
@@ -117,7 +152,22 @@ class Eqn:
 
     def lambdify(self) -> Callable:
         if not self.intermediates:
-            return splambdify(self.SYMBOLS.values(), self.RHS, modules)
+            rhs = self.RHS
+            if isinstance(rhs, sp.Integer):
+                return _ConstCallable(int(rhs))
+            if isinstance(rhs, sp.Number):
+                return _ConstCallable(float(rhs))
+            if len(self.SYMBOLS) == 1:
+                only_sym = next(iter(self.SYMBOLS.values()))
+                if rhs == only_sym and isinstance(rhs, (iVar, Para, idx, iAliasVar)):
+                    return _IdentityCallable()
+                if (isinstance(rhs, sp.Mul) and len(rhs.args) == 2
+                        and isinstance(rhs.args[0], sp.Number)
+                        and rhs.args[1] == only_sym
+                        and isinstance(rhs.args[1], (iVar, Para, idx, iAliasVar))):
+                    coeff = int(rhs.args[0]) if isinstance(rhs.args[0], sp.Integer) else float(rhs.args[0])
+                    return _ScaleCallable(coeff)
+            return splambdify(self.SYMBOLS.values(), rhs, modules)
         # Each definition is printed once ahead of the return, through the
         # ``cse`` hook of ``sympy.lambdify``. Without it lambdify binds the
         # name of every Symbol atom of the expression to the atom itself,
