@@ -489,3 +489,61 @@ def test_chunked_hvp_parity_and_structure(tmp_path, jit):
         H_mod = mdl_mod.HVP(y_p, mdl_mod.p, v_p).toarray()
         np.testing.assert_allclose(H_mod, H_in, rtol=1e-12, atol=1e-13)
 
+
+@pytest.mark.parametrize('jit', [False, True])
+def test_chained_shared_prepass_schedules_shared_cse_after_definitions(tmp_path, monkeypatch, jit):
+    """Regression test for #58: when one pre-pass group defines a topological
+    chain ``_sz_xsh_0, _sz_xsh_1, _sz_xsh_2`` where ``_sz_xsh_1`` and
+    ``_sz_xsh_2`` share a compound subexpression referencing ``_sz_xsh_0``
+    (e.g. ``sin(_sz_xsh_0) + cos(_sz_xsh_0)``), intra-prepass ``shared_cse_statements``
+    must schedule ``_sz_shared_*`` AFTER ``_sz_xsh_0`` is assigned."""
+    monkeypatch.setenv('SOLVERZ_CHUNK_MAX_ITEMS', '2')
+
+    m = Model()
+    m.u = Var('u', [1.1, 0.9, 1.2, 0.8])
+    m.v = Var('v', [0.7, 1.3, 0.6, 1.4])
+    m.x = Var('x', [0.5, 0.6, 0.7, 0.8])
+
+    # Heavy base expression S0 (weight >= 8), plus two distinct heavy expressions
+    # S1 and S2 that both contain ``sin(S0) + cos(S0)`` (creating a chained
+    # _sz_xsh_0 -> _sz_shared_0 -> (_sz_xsh_1, _sz_xsh_2) dependency inside one
+    # _sz_F_shared_0 pre-pass function).
+    S0 = m.u[0]**2 + m.v[0]**2 + m.u[1]**2 + m.v[1]**2 + m.u[2]**2 + m.v[2]**2
+    shared_of_S0 = sin(S0) + cos(S0)
+    S1 = 1.0 / (shared_of_S0 + m.u[0] * m.v[1] + m.u[1] * m.v[2] + m.u[2] * m.v[0] + 5.0)
+    S2 = 1.0 / (shared_of_S0 + m.u[3] * m.v[0] + m.u[2] * m.v[3] + m.u[1] * m.v[1] + 6.0)
+
+    m.f0 = Eqn('f0', m.x[0] - 1.0 / S0)
+    m.f1 = Eqn('f1', m.x[1] - 2.0 / S0)
+    m.f2 = Eqn('f2', m.x[2] - S1)
+    m.f3 = Eqn('f3', m.x[3] - 2.0 * S1)
+    m.f4 = Eqn('f4', m.u[0] - S2)
+    m.f5 = Eqn('f5', m.u[1] - 2.0 * S2)
+    m.f6 = Eqn('f6', m.u[2] - 1.0)
+    m.f7 = Eqn('f7', m.u[3] - 1.0)
+    m.f8 = Eqn('f8', m.v - 1.0)
+
+    sae, y0 = m.create_instance()
+    mdl_in = made_numerical(sae, y0, backend='inline', sparse=True)
+    mdl_mod, code = made_numerical(
+        sae, y0, backend='module', directory=str(tmp_path), jit=jit, output_code=True
+    )
+    assert 'def _sz_F_shared_0(' in code['module']
+    assert '_sz_xsh_0' in code['module']
+    assert '_sz_xsh_1' in code['module']
+    assert '_sz_xsh_2' in code['module']
+
+    y_probe = y0.array + 0.05
+    np.testing.assert_allclose(mdl_mod.F(y_probe, mdl_mod.p), mdl_in.F(y_probe, mdl_in.p), rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(
+        mdl_mod.J(y_probe, mdl_mod.p).toarray(), mdl_in.J(y_probe, mdl_in.p).toarray(),
+        rtol=1e-12, atol=1e-13,
+    )
+
+
+def test_sz_xsh_prefix_explicitly_reserved():
+    from Solverz.sym_algebra.reserved import SOLVERZ_INTERNAL_PREFIXES, find_reserved_prefix
+    assert '_sz_xsh_' in SOLVERZ_INTERNAL_PREFIXES
+    assert find_reserved_prefix('_sz_xsh_0') == '_sz_xsh_'
+
+

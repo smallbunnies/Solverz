@@ -19,9 +19,10 @@ from sympy.printing.pycode import (
 )
 
 #: Blanket prefix reserved for all Solverz codegen helper identifiers
-#: (``_sz_mm_``, ``_sz_mb_``, ``_sz_cse_``, ``_sz_shared_``, ``_sz_out_``,
-#: ``_sz_kernel_``, ``_sz_loop_``, ``_sz_csr_``, ``_sz_h_``, ``_sz_pos_``,
-#: ``_sz_tmp_``, ``_sz_ai_tmp_``, ``_sz_coo2csc``, ``_sz_assembly``, etc.).
+#: (``_sz_mm_``, ``_sz_mb_``, ``_sz_cse_``, ``_sz_shared_``, ``_sz_xsh_``,
+#: ``_sz_out_``, ``_sz_kernel_``, ``_sz_loop_``, ``_sz_csr_``, ``_sz_h_``,
+#: ``_sz_pos_``, ``_sz_tmp_``, ``_sz_ai_tmp_``, ``_sz_coo2csc``,
+#: ``_sz_assembly``, etc.).
 RESERVED_PREFIX: str = '_sz_'
 
 #: Prefix reserved for intermediates extracted by ``Model.extract_intermediates``.
@@ -39,6 +40,7 @@ SOLVERZ_INTERNAL_PREFIXES: tuple[str, ...] = (
     '_sz_mb_',
     '_sz_cse_',
     '_sz_shared_',
+    '_sz_xsh_',
     '_sz_out_',
     '_sz_kernel_',
     '_sz_loop_',

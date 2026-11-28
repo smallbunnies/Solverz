@@ -555,13 +555,31 @@ def emit_shared_prepass_functions(
         call_arg_names = used_vecs + used_buffers + extra_param_names
         proto_syms = [symbols(nm, real=True) for nm in call_arg_names]
 
+        # Schedule each shared temporary right after the latest group item it
+        # transitively depends on so chained hoisted assignments (where grp[j]
+        # reads grp[i].lhs for i < j) never emit a use before its definition.
+        pos_in_grp = {nm: idx for idx, nm in enumerate(out_names)}
+        sh_slot: Dict[str, int] = {}
+        scheduled: Dict[int, List[Assignment]] = {idx: [] for idx in range(-1, len(grp))}
+        for sh in shared_temps:
+            deps = symbol_names([sh.rhs])
+            slot_idx = -1
+            for dep in deps:
+                if dep in pos_in_grp:
+                    slot_idx = max(slot_idx, pos_in_grp[dep])
+                if dep in sh_slot:
+                    slot_idx = max(slot_idx, sh_slot[dep])
+            sh_slot[str(sh.lhs)] = slot_idx
+            scheduled[slot_idx].append(sh)
+
         body: List = []
         body.extend(var_unpack_stmts)
         body.extend(node_unpack_stmts)
-        body.extend(shared_temps)
-        for st, locs, r in zip(grp, local_temps_list, red_rhs):
+        body.extend(scheduled[-1])
+        for idx, (st, locs, r) in enumerate(zip(grp, local_temps_list, red_rhs)):
             body.extend(locs)
             body.append(Assignment(st.lhs, r))
+            body.extend(scheduled[idx])
         out_syms = [st.lhs for st in grp]
         if len(out_syms) == 1:
             body.append(Return(out_syms[0]))
