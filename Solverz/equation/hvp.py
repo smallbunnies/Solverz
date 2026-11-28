@@ -78,6 +78,12 @@ class Hvp:
                         ),
                     )
 
+    def __setstate__(self, state):
+        """Drop legacy snapshotted ``blocks_sorted`` attribute if unpickling older objects."""
+        state = dict(state)
+        state.pop('blocks_sorted', None)
+        self.__dict__.update(state)
+
     @property
     def blocks_sorted(self) -> Dict[str, Dict[SolVar, JacBlock]]:
         return self.jac1.blocks_sorted

@@ -28,6 +28,32 @@ class Address:
         self._slice_cache: Dict[str, slice] = dict()
         self._dirty: bool = False
 
+    def __setstate__(self, state):
+        """Restore both current and pre-refactor pickled ``Address`` instances.
+
+        Older Solverz versions stored ``length_array`` directly in ``__dict__``
+        and did not carry ``_lengths``, ``_name_to_idx``, ``_slice_cache``, or
+        ``_dirty``. Reconstructing those fields here keeps all pre-rendered
+        ``param_and_setting.pkl`` modules and saved ``Vars``/``TimeVars``/solution
+        pickles on disk loadable and fully functional.
+        """
+        state = dict(state)
+        legacy_lengths = state.pop('length_array', None)
+        self.__dict__.update(state)
+        if 'object_list' not in self.__dict__:
+            self.object_list = []
+        if '_lengths' not in self.__dict__:
+            self._lengths = [int(v) for v in legacy_lengths] if legacy_lengths is not None else []
+        if '_name_to_idx' not in self.__dict__:
+            self._name_to_idx = {name: i for i, name in enumerate(self.object_list)}
+        if 'v_cache' not in self.__dict__:
+            self.v_cache = {}
+        if '_slice_cache' not in self.__dict__:
+            self._slice_cache = {}
+            self._dirty = True
+        elif '_dirty' not in self.__dict__:
+            self._dirty = False
+
     @property
     def length_array(self) -> np.ndarray:
         return np.asarray(self._lengths, dtype=int)

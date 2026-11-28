@@ -390,6 +390,25 @@ class JacBlock:
         elif isinstance(block_spec, LoopBlockSpec):
             self._loop_eqn_diff = block_spec.loop_eqn_diff
 
+    def __setstate__(self, state):
+        """Restore pre-refactor pickled ``JacBlock`` instances without ``block_spec``."""
+        self.__dict__.update(state)
+        if 'block_spec' not in self.__dict__:
+            if '_kernel_block' in self.__dict__:
+                self.block_spec = KernelBlockSpec(self._kernel_block)
+            elif '_loop_eqn_diff' in self.__dict__:
+                self.block_spec = LoopBlockSpec(self._loop_eqn_diff)
+            elif getattr(self, 'DeriType', None) == 'matrix':
+                self.block_spec = (
+                    MutableMatrixBlockSpec()
+                    if getattr(self, 'is_mutable_matrix', False)
+                    else ConstantBlockSpec()
+                )
+            elif self.IsDeriNumber:
+                self.block_spec = ConstantBlockSpec()
+            else:
+                self.block_spec = SymbolicBlockSpec()
+
     @property
     def block_kind(self) -> BlockKind:
         return self.block_spec.kind

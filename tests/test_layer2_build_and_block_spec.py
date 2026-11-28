@@ -168,3 +168,30 @@ def test_eval_var_symbol_handles_indexed_vars_in_dae_and_partial_jac():
     assert J.shape == (4, 4)
     np.testing.assert_allclose(J[0, 0], -1.0)
     np.testing.assert_allclose(J[0, 1], 1.0)
+
+
+def test_legacy_pickle_restore_for_jacblock_and_hvp():
+    m = Model()
+    m.x = Var('x', [1.0, 2.0])
+    m.f = Eqn('f', m.x ** 3 - 1.0)
+    eqs, y0 = m.create_instance()
+    eqs.FormJac(y0)
+    jb = eqs.jac.blocks['f'][m.x.symbol]
+
+    # Simulate legacy JacBlock pickle without block_spec
+    legacy_jb_state = dict(jb.__dict__)
+    legacy_jb_state.pop('block_spec')
+    jb_restored = type(jb).__new__(type(jb))
+    jb_restored.__setstate__(legacy_jb_state)
+    assert isinstance(jb_restored.block_spec, SymbolicBlockSpec)
+    assert jb_restored.block_kind is BlockKind.SYMBOLIC
+
+    # Simulate legacy Hvp pickle with snapshotted blocks_sorted
+    h = Hvp(eqs.jac)
+    legacy_hvp_state = dict(h.__dict__)
+    legacy_hvp_state['blocks_sorted'] = h.jac1.blocks_sorted
+    h_restored = Hvp.__new__(Hvp)
+    h_restored.__setstate__(legacy_hvp_state)
+    assert 'blocks_sorted' not in h_restored.__dict__
+    assert h_restored.blocks_sorted is h_restored.jac1.blocks_sorted
+

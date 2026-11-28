@@ -67,3 +67,61 @@ def test_address_slice_and_slices():
     snap['mutated'] = slice(0, 1)
     assert 'mutated' not in a
 
+
+def test_address_legacy_pickle_backward_compatibility():
+    import copy
+    import pickle
+    import numpy as np
+    from Solverz.variable.variables import Vars
+
+    # Emulate a pre-refactor Address whose __dict__ held only length_array,
+    # object_list, and v_cache (no _lengths, _name_to_idx, _slice_cache, _dirty).
+    legacy_state = {
+        'length_array': np.array([3, 2], dtype=int),
+        'object_list': ['Pi', 'qi'],
+        'v_cache': {
+            'Pi': np.array([0, 1, 2], dtype=int),
+            'qi': np.array([3, 4], dtype=int),
+        },
+    }
+    addr = Address.__new__(Address)
+    addr.__setstate__(legacy_state)
+
+    assert 'length_array' not in addr.__dict__
+    assert 'Pi' in addr and 'qi' in addr and 'missing' not in addr
+    assert len(addr) == 2
+    assert addr.total_size == 5
+    np.testing.assert_array_equal(addr.length_array, np.array([3, 2], dtype=int))
+    assert addr['Pi'] == slice(0, 3)
+    assert addr['qi'] == slice(3, 5)
+    assert addr.slice('Pi') == slice(0, 3)
+    assert addr.slices() == {'Pi': slice(0, 3), 'qi': slice(3, 5)}
+
+    # Also test full pickle round-trip via Vars holding a legacy-state Address
+    class _LegacyAddressProxy:
+        def __reduce__(self):
+            return (Address.__new__, (Address,), legacy_state)
+
+    payload = pickle.dumps(_LegacyAddressProxy())
+    restored = pickle.loads(payload)
+    y = Vars(restored, np.arange(5, dtype=float))
+    assert y.var_list == ['Pi', 'qi']
+    assert y.total_size == 5
+    np.testing.assert_array_equal(y['Pi'], np.array([0.0, 1.0, 2.0]))
+    np.testing.assert_array_equal(y['qi'], np.array([3.0, 4.0]))
+
+    # Mutations on a restored legacy Address work identically
+    restored.add('zi', 1)
+    assert restored.slice('zi') == slice(5, 6)
+    restored.update('Pi', 4)
+    assert restored.total_size == 7
+    assert restored.slice('qi') == slice(4, 6)
+    restored.reorder(['qi', 'Pi', 'zi'])
+    assert restored.slices() == {'qi': slice(0, 2), 'Pi': slice(2, 6), 'zi': slice(6, 7)}
+
+    # Round-tripping the migrated Address again stays clean
+    rt = pickle.loads(pickle.dumps(copy.deepcopy(restored)))
+    assert rt == restored
+    assert rt.slices() == restored.slices()
+
+
