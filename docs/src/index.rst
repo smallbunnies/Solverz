@@ -36,6 +36,8 @@ Find worked examples in the `Solverz Cookbook <https://cookbook.solverz.org/late
    :caption: Modeling tools
 
    advanced.md
+   intermediate.md
+   kernel_eqn.md
    matrix_calculus.md
    extend_matrix_calculus.md
    loopeqn.md

@@ -3,6 +3,7 @@ from __future__ import annotations
 from sympy.utilities.lambdify import _import, _module_present, _get_namespace
 
 from Solverz.variable.variables import Vars
+from Solverz.code_printer.python.cse import shared_cse_statements
 from Solverz.code_printer.python.utilities import *
 from Solverz.num_api.module_parser import modules
 
@@ -14,7 +15,8 @@ def print_F(eqs_type: str,
             EqnAddr: Address,
             var_addr: Address,
             PARAM: Dict[str, ParamBase],
-            nstep: int = 0):
+            nstep: int = 0,
+            cse=True):
     fp = print_F_J_prototype(eqs_type,
                              'F_',
                              nstep,
@@ -27,7 +29,8 @@ def print_F(eqs_type: str,
     body.extend(print_trigger(PARAM))
     body.extend(print_eqn_assignment(EQNs,
                                      EqnAddr,
-                                     False))
+                                     False,
+                                     cse=cse))
     temp = iVar('_F_', internal_use=True)
     body.extend([Return(temp)])
     fd = PyFunctionDefinition.from_FunctionPrototype(fp, body)
@@ -40,7 +43,8 @@ def print_J(eqs_type: str,
             var_addr: Address,
             PARAM: Dict[str, ParamBase],
             nstep: int = 0,
-            sparse=False):
+            sparse=False,
+            cse=True):
     fp = print_F_J_prototype(eqs_type,
                              'J_',
                              nstep)
@@ -55,35 +59,80 @@ def print_J(eqs_type: str,
     if not sparse:
         body.append(Assignment(temp, zeros(
             EqnAddr.total_size, var_addr.total_size)))
-        body.extend(print_J_blocks(jac, False))
+        body.extend(print_J_blocks(jac, False, cse))
         body.append(Return(temp))
     else:
         body.extend([Assignment(iVar('row', internal_use=True), SolList()),
                      Assignment(iVar('col', internal_use=True), SolList()),
                      Assignment(iVar('data', internal_use=True), SolList())])
-        body.extend(print_J_blocks(jac, True))
+        body.extend(print_J_blocks(jac, True, cse))
         body.append(Return(coo_2_csc(EqnAddr.total_size, var_addr.total_size)))
     Jd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(Jd, fully_qualified_modules=False)
 
 
-def print_J_blocks(jac: Jac, sparse: bool):
-    eqn_declaration = []
-    for eqn_name, jbs_row in jac.blocks_sorted.items():
-        for var, jb in jbs_row.items():
-            eqn_declaration.extend(print_J_block(jb,
-                                                 sparse))
+def print_J_blocks(jac: Jac, sparse: bool, cse=True):
+    """The statements of every block. The intermediate definitions the
+    blocks need are printed once, ahead of the first block, since the
+    inline ``J_`` is one function; a matrix block never holds one. Then,
+    for the sparse printing, whose blocks are the kernels of the module,
+    the subtrees two or more blocks repeat, computed once."""
+    blocks = [jb for jbs_row in jac.blocks_sorted.values() for jb in jbs_row.values()]
+    exprs = [None if jb.DeriType == 'matrix' else (jb.SpDeriExpr if sparse else jb.DenDeriExpr)
+             for jb in blocks]
+    stmts, reduced = intermediate_statements(exprs, reserved=symbol_names(exprs))
+    eqn_declaration = print_definitions(stmts, cse)
+    # the kernels of the kernel blocks, each called once ahead of the
+    # blocks that slice its output, see ``kernel_eqn.py``
+    kernel_calls = {}
+    for jb in blocks:
+        kd = getattr(jb, '_kernel_block', None)
+        if kd is not None and kd.kernel_name not in kernel_calls:
+            kernel_calls[kd.kernel_name] = list(kd.SYMBOLS)
+    eqn_declaration.extend(kernel_call_statement(name, names) for name, names in kernel_calls.items())
+    temps = [None] * len(blocks)
+    if cse and sparse:
+        # the blocks that are kernels of the module: a numeric block is
+        # baked into it, so it shares nothing
+        kernels = [None if jb.IsDeriNumber else e for jb, e in zip(blocks, reduced)]
+        shared, found, red = shared_cse_statements(kernels)
+        eqn_declaration.extend(shared)
+        reduced = [e if k is None else r for e, k, r in zip(reduced, kernels, red)]
+        temps = [None if k is None else t for k, t in zip(kernels, found)]
+    for jb, expr, t in zip(blocks, reduced, temps):
+        eqn_declaration.extend(print_J_block(jb, sparse, cse, expr=expr, temps=t))
     return eqn_declaration
 
 
-def print_J_block(jb: JacBlock, sparse: bool) -> List:
+def print_J_block(jb: JacBlock, sparse: bool, cse=True, expr=None, temps=None) -> List:
+    """The statements of one block. With ``cse`` a vector or scalar block
+    computes each subexpression it repeats once, into temporaries named
+    from ``_sz_cse_0`` again for every block, so that the block prints the
+    text of its module kernel and the two builds agree to the bit; matrix
+    blocks are printed whole. ``expr`` is the derivative with its
+    intermediates reduced to their names; ``None`` prints the attribute.
+    ``temps`` are the temporaries of the block when its subtrees were
+    already found together with the other blocks'; ``None`` finds them
+    here."""
+    sp_expr = jb.SpDeriExpr if expr is None else expr
+    den_expr = jb.DenDeriExpr if expr is None else expr
     if sparse:
         match jb.DeriType:
             case 'matrix':
                 stmts = [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
                          extend(iVar('col', internal_use=True),
                                 SolList(*jb.SpVarAddr.tolist()))]
-                if hasattr(jb, '_loop_eqn_diff'):
+                if hasattr(jb, '_kernel_block'):
+                    # A kernel block, see ``kernel_eqn.py``: its values are
+                    # the slice of the output of its kernel, called once
+                    # ahead of the blocks by ``print_J_blocks``, gathered
+                    # into the stored order when the positions were
+                    # declared in another; the permutation is a list
+                    # literal, like the addresses.
+                    kd = jb._kernel_block
+                    stmts.append(extend(iVar('data', internal_use=True),
+                                        kernel_gather(kd.kernel_name, kd.index, kd.perm)))
+                elif hasattr(jb, '_loop_eqn_diff'):
                     # LoopEqn-native J block (Phase J4). The
                     # ``LoopEqnDiff.NUM_EQN`` wraps the @njit
                     # sparse kernel and returns a 1-D ``(nnz,)``
@@ -96,7 +145,7 @@ def print_J_block(jb: JacBlock, sparse: bool) -> List:
                     # namespace set in ``made_numerical``) to a
                     # call into the wrapped kernel.
                     stmts.append(extend(iVar('data', internal_use=True),
-                                        jb.SpDeriExpr))
+                                        sp_expr))
                 elif jb.is_mutable_matrix:
                     # Mutable matrix derivative: evaluate expression at runtime,
                     # then extract values at pre-determined COO positions using
@@ -104,7 +153,7 @@ def print_J_block(jb: JacBlock, sparse: bool) -> List:
                     # dense/sparse matrix; we index into it with the COO positions
                     # from the initial Value0 to get the data in the correct order.
                     stmts.append(extend(iVar('data', internal_use=True),
-                                        MutableMatJacData(jb.SpDeriExpr,
+                                        MutableMatJacData(sp_expr,
                                                           jb.CooRow,
                                                           jb.CooCol)))
                 else:
@@ -113,13 +162,31 @@ def print_J_block(jb: JacBlock, sparse: bool) -> List:
                                         SolList(*jb.Value0.tocoo().data)))
                 return stmts
             case 'vector' | 'scalar':
-                return [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
-                        extend(iVar('col', internal_use=True),
-                               SolList(*jb.SpVarAddr.tolist())),
-                        extend(iVar('data', internal_use=True), jb.SpDeriExpr)]
+                if temps is None:
+                    temps, rhs = (cse_statements(sp_expr) if cse
+                                  else ([], sp_expr))
+                else:
+                    rhs = sp_expr
+                return temps + [extend(iVar('row', internal_use=True), SolList(*jb.SpEqnAddr.tolist())),
+                                extend(iVar('col', internal_use=True),
+                                       SolList(*jb.SpVarAddr.tolist())),
+                                extend(iVar('data', internal_use=True), rhs)]
     else:
-        return [AddAugmentedAssignment(iVar('J_', internal_use=True)[jb.DenEqnAddr, jb.DenVarAddr],
-                                       jb.DenDeriExpr)]
+        if hasattr(jb, '_kernel_block'):
+            raise NotImplementedError(
+                f"the kernel block d({jb.EqnName})/d({jb.DiffVar.name}) prints into a sparse "
+                f"Jacobian only; build with sparse=True")
+        expr, temps = den_expr, []
+        if cse and isinstance(expr, Diag):
+            # a vector block prints as ``Diag(expr)``; the elementwise
+            # expression inside is what repeats
+            temps, inner = cse_statements(expr.args[0])
+            if temps:
+                expr = Diag(inner)
+        elif cse:
+            temps, expr = cse_statements(expr)
+        return temps + [AddAugmentedAssignment(iVar('J_', internal_use=True)[jb.DenEqnAddr, jb.DenVarAddr],
+                                               expr)]
 
 
 def print_Hvp(eqs_type: str,
@@ -128,7 +195,8 @@ def print_Hvp(eqs_type: str,
               var_addr: Address,
               PARAM: Dict[str, ParamBase],
               nstep: int = 0,
-              sparse=True):
+              sparse=True,
+              cse=True):
     fp = print_Hvp_prototype(eqs_type,
                              nstep=nstep)
     # initialize temp
@@ -142,13 +210,13 @@ def print_Hvp(eqs_type: str,
     if not sparse:
         body.append(Assignment(temp, zeros(
             EqnAddr.total_size, var_addr.total_size)))
-        body.extend(print_J_blocks(hvp, False))
+        body.extend(print_J_blocks(hvp, False, cse))
         body.append(Return(temp))
     else:
         body.extend([Assignment(iVar('row', internal_use=True), SolList()),
                      Assignment(iVar('col', internal_use=True), SolList()),
                      Assignment(iVar('data', internal_use=True), SolList())])
-        body.extend(print_J_blocks(hvp, True))
+        body.extend(print_J_blocks(hvp, True, cse))
         body.append(Return(coo_2_csc(EqnAddr.total_size, var_addr.total_size)))
     Jd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(Jd, fully_qualified_modules=False)
@@ -158,7 +226,8 @@ def made_numerical(eqs: SymEquations,
                    y: Vars,
                    sparse=False,
                    output_code=False,
-                   make_hvp=False):
+                   make_hvp=False,
+                   cse=True):
     """
     factory method of numerical equations
     """
@@ -171,14 +240,16 @@ def made_numerical(eqs: SymEquations,
                      eqs.a,
                      eqs.var_address,
                      eqs.PARAM,
-                     eqs.nstep)
+                     eqs.nstep,
+                     cse=cse)
     code_J = print_J(eqs.__class__.__name__,
                      eqs.jac,
                      eqs.a,
                      eqs.var_address,
                      eqs.PARAM,
                      eqs.nstep,
-                     sparse)
+                     sparse,
+                     cse=cse)
     code = {'F': code_F, 'J': code_J}
     if make_hvp:
         eqs.hvp = Hvp(eqs.jac)
@@ -188,10 +259,14 @@ def made_numerical(eqs: SymEquations,
                              eqs.var_address,
                              eqs.PARAM,
                              eqs.nstep,
-                             sparse)
+                             sparse,
+                             cse=cse)
         code['HVP'] = code_HVP
     custom_func = dict()
     custom_func.update(parse_trigger_func(eqs.PARAM))
+    # the kernels of the kernel rows and blocks, called by name from the
+    # printed code, see ``kernel_eqn.py``
+    custom_func.update(eqs.kernels)
     F = Solverzlambdify(code_F, 'F_', modules=[custom_func]+modules)
     J = Solverzlambdify(code_J, 'J_', modules=[custom_func]+modules)
     if make_hvp:

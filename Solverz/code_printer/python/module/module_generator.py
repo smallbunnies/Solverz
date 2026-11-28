@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import ast
+import textwrap
 import inspect
 import os
 import re
 from typing import Dict
 
 from Solverz.equation.equations import AE as SymAE, FDAE as SymFDAE, DAE as SymDAE
+from Solverz.equation.kernel_eqn import KernelEqn, check_kernel_arguments
 from Solverz.equation.param import TimeSeriesParam
 from Solverz.utilities.io import save
-from Solverz.code_printer.python.utilities import parse_p, parse_trigger_func
+from Solverz.code_printer.python.utilities import parse_p, parse_trigger_func, print_var, print_param
+from Solverz.code_printer.assembly import (assemble, row_tables, write_assembly,
+                                           F_ASSEMBLY, J_ASSEMBLY)
 from Solverz.code_printer.python.module.module_printer import print_F, print_inner_F, print_sub_inner_F, \
     print_J, print_inner_J, print_Hvp, print_inner_Hvp
+from Solverz.code_printer.python.module.nodes import SharedNodes
 from Solverz.equation.equations import Equations as SymEquations
 from Solverz.num_api.module_parser import modules
 from Solverz.variable.variables import Vars, combine_Vars
@@ -55,18 +61,46 @@ def _has_sparse_in_param_list(PARAM) -> bool:
     return False
 
 
-def render_modules(eqs: SymEquations,
-                   y,
-                   name,
-                   directory=None,
-                   numba=False,
-                   make_hvp=False):
-    """
-    factory method of numerical equations
+def generate_modules(eqs: SymEquations,
+                     y,
+                     numba=False,
+                     make_hvp=False,
+                     cse=True,
+                     shared_intermediates=True):
+    """Print the code of a module without writing it.
+
+    With ``cse`` each kernel computes every subexpression it repeats once,
+    see ``Solverz/code_printer/python/cse.py``.
+
+    With ``shared_intermediates`` the module computes each ``Intermediate``
+    once per call, in the node functions ``inner_H``, ``inner_DH`` and
+    ``inner_D2H`` that fill buffers the kernels read slices of, and each
+    subtree that two or more kernels of a dispatcher repeat once per call
+    in the dispatcher, see ``Solverz/code_printer/python/module/nodes.py``;
+    without it every kernel prints the definitions it reads and computes
+    every subtree it reads, the form before Solverz 0.11.
+
+    The kernel rows and blocks of the model, see ``kernel_eqn.py``, are
+    written by a shared assembly, see ``assembly.py``: ``code_dict`` then
+    carries its text under ``'assembly'`` and its key under
+    ``'assembly_key'``, the wrappers call it with the address tables that
+    ``eqn_parameter`` carries, and a dispatcher left with nothing to do is
+    printed as a plain function.
+
+    Returns a dict with ``code_dict``, ``eqn_type``, ``p``, ``eqn_parameter``
+    and ``constant_data_slices``, the ``(start, stop)`` ranges of the
+    Jacobian data array that the generated ``J_`` never writes, whose
+    values are therefore part of the module rather than of the instance.
+    ``render_modules`` writes what this returns.
     """
     print(f"Printing python codes of {eqs.name}...")
     eqs.FormJac(y)
     p = parse_p(eqs.PARAM)
+    if make_hvp:
+        eqs.hvp = Hvp(eqs.jac)
+    # the node tables and the subtrees the kernels share, see ``nodes.py``
+    sharing = (SharedNodes(eqs, y, eqs.hvp if make_hvp else None, cse=cse)
+               if shared_intermediates else None)
 
     # The Mat_Mul precompute architecture unconditionally forces sparse
     # matrix parameters OUT of the ``inner_F`` / ``inner_J`` argument
@@ -78,7 +112,7 @@ def render_modules(eqs: SymEquations,
 
     code_dict = dict()
     # Extract Mat_Mul precompute info first; used by F, inner_F, and sub_inner_F.
-    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs)
+    sub_inner_F_codes, precompute_info_F = print_sub_inner_F(eqs.EQNs, cse=cse, sharing=sharing)
     code_dict["sub_inner_F"] = sub_inner_F_codes
     # Precompute architecture: sub_inner_F no longer receives sparse matrices,
     # so all sub-functions can now be @njit (empty no_njit set).
@@ -91,12 +125,25 @@ def render_modules(eqs: SymEquations,
     from Solverz.equation.eqn import LoopEqn as _LoopEqnCls
     walker_args = sorted({w for _eqn in eqs.EQNs.values() if isinstance(_eqn, _LoopEqnCls)
                           for w in _eqn.walker_arg_names()})
+    f_tables = sharing.f_tables if sharing is not None else []
+    # the kernel rows and blocks are assembled by the shared functions of
+    # ``assembly.py``, which the wrappers call with the address tables and
+    # the kernel arguments from their own scope: every argument a kernel
+    # declares must be a variable or a parameter the wrappers pass on,
+    # which excludes a sparse matrix, loaded by ``F_`` for a ``Mat_Mul``
+    # fallback only and dropped otherwise
+    _, _, f_kernel_args, _ = row_tables(eqs.EQNs, eqs.a)
+    wrapper_scope = ({v.name for v in print_var(eqs.var_address, eqs.nstep)[1]}
+                     | {p.name for p in print_param(eqs.PARAM)[1]})
+    check_kernel_arguments(eqs.EQNs, wrapper_scope, 'F_')
     code_dict['F'] = print_F(eqs.__class__.__name__,
                              eqs.var_address,
                              eqs.PARAM,
                              eqs.nstep,
                              precompute_info=precompute_info_F,
-                             walker_args=walker_args)
+                             walker_args=walker_args,
+                             buffers=f_tables,
+                             kernel_args=f_kernel_args)
     # ``F_`` sizes its per-call residual from this; see ``print_F``.
     code_dict['eqn_size'] = int(eqs.a.total_size)
     code_dict["inner_F"] = print_inner_F(eqs.EQNs,
@@ -105,7 +152,16 @@ def render_modules(eqs: SymEquations,
                                          eqs.PARAM,
                                          eqs.nstep,
                                          precompute_info=precompute_info_F,
-                                         walker_args=walker_args)
+                                         walker_args=walker_args,
+                                         sharing=sharing)
+    # The node functions, one per level, and the lengths of their buffers,
+    # module-level constants like ``_F_size_``; and which of them each
+    # dispatcher calls, for the printed code that ``made_numerical`` returns.
+    tables = sharing.tables if sharing is not None else []
+    code_dict['node_functions'] = {t.func: t.code(cse) for t in tables}
+    code_dict['buffer_sizes'] = [(t.size_name, int(t.size)) for t in tables]
+    code_dict['f_node_functions'] = [t.func for t in f_tables]
+    code_dict['j_node_functions'] = [t.func for t in (sharing.j_tables if sharing is not None else [])]
 
     source_map = {n: getattr(e, 'source', None) for n, e in eqs.EQNs.items()}
 
@@ -118,18 +174,38 @@ def render_modules(eqs: SymEquations,
         _start = getattr(_addr, 'start', None)
         _stop = getattr(_addr, 'stop', None)
         manifest.append({
-            'func': f'inner_F{_idx}',
+            # a kernel row is evaluated by its kernel, see ``kernel_eqn.py``
+            'func': _eqn.kernel_name if isinstance(_eqn, KernelEqn) else f'inner_F{_idx}',
             'eqn': _eqn_name,
             'rows': (_start, _stop),
             'source': getattr(_eqn, 'source', None),
         })
     code_dict['manifest'] = manifest
+    # the shared assembly calls its kernels from Numba, so each must be a
+    # Numba dispatcher; Numba's own error would name neither the kernel
+    # nor the remedy
+    if numba:
+        from numba.core.dispatcher import Dispatcher
+        plain = sorted(name for name, k in eqs.kernels.items() if not isinstance(k, Dispatcher))
+        if plain:
+            raise ValueError(f"the compiled module calls its kernels from @njit dispatchers, and "
+                             f"{plain} are not Numba dispatchers; compile them with "
+                             f"numba.njit(cache=True), or build with jit=False")
 
     J = print_inner_J(eqs.var_address,
                       eqs.PARAM,
                       eqs.jac,
                       eqs.nstep,
-                      source_map=source_map)
+                      source_map=source_map,
+                      cse=cse,
+                      sharing=sharing)
+    kernel_blocks = [mb for mb in J.get('mutable_matrix_blocks', []) if mb.get('mode') == 'kernel']
+    for mb in kernel_blocks:
+        missing = [nm for nm in mb['kernel_symbols'] if nm.split('[', 1)[0] not in wrapper_scope]
+        if missing:
+            raise RuntimeError(f"J_ does not receive {missing}, which the kernel "
+                               f"{mb['kernel_name']!r} reads")
+    assembly = assemble(eqs.EQNs, eqs.a, kernel_blocks)
     code_dict["J"] = print_J(eqs.__class__.__name__,
                              eqs.eqn_size,
                              eqs.var_address,
@@ -137,8 +213,17 @@ def render_modules(eqs: SymEquations,
                              eqs.jac.shape,
                              eqs.nstep,
                              mutable_matrix_blocks=J.get('mutable_matrix_blocks'),
-                             inner_J_extra_args=J.get('inner_J_extra_args', []))
+                             inner_J_extra_args=J.get('inner_J_extra_args', []),
+                             buffers=J.get('inner_J_buffers', []),
+                             kernel_args=assembly.j_args if assembly is not None else ())
     code_dict["inner_J"] = J['code_inner_J']
+    # in a module with kernel rows a dispatcher left with nothing to do,
+    # every row or block a kernel one, stays a plain function, so that the
+    # module compiles nothing of its own; a module without kernel rows
+    # prints as before, its empty dispatcher included
+    code_dict['empty_inner_F'] = assembly is not None and _only_returns(code_dict['inner_F'], '_F_')
+    code_dict['empty_inner_J'] = assembly is not None and _only_returns(code_dict['inner_J'], '_data_')
+    code_dict['constant_data_slices'] = J.get('constant_data_slices', [])
     code_dict["sub_inner_J"] = J['code_sub_inner_J']
     if J.get('no_njit_sub_inner_J'):
         code_dict["no_njit_sub_inner_J"] = J['no_njit_sub_inner_J']
@@ -162,6 +247,15 @@ def render_modules(eqs: SymEquations,
     # Mutable matrix block functions — dedicated @njit scatter-add loops.
     code_dict["mut_mat_block_funcs"] = J.get('mut_mat_block_funcs', [])
     mut_mat_mappings = J.get('mut_mat_mappings', {})
+    if assembly is not None:
+        # the shared text and its key, which names the file the module
+        # loads; the address tables ride to the module through
+        # ``eqn_parameter`` like the mapping arrays below, module-level
+        # arrays the wrappers pass to the shared functions
+        code_dict['assembly'] = assembly.text
+        code_dict['assembly_key'] = assembly.key
+        code_dict['assembly_kernels'] = assembly.kernel_names
+        mut_mat_mappings.update(assembly.tables)
 
     # LoopEqn CSR walker arrays — pre-computed ``.tocsr()`` views of
     # any sparse 2-D Param referenced as ``M[outer, dummy]`` inside a
@@ -184,28 +278,26 @@ def render_modules(eqs: SymEquations,
     code_dict["mut_mat_mapping_keys"] = sorted(mut_mat_mappings.keys())
 
     if make_hvp:
-        eqs.hvp = Hvp(eqs.jac)
+        inner_Hvp = print_inner_Hvp(eqs.var_address,
+                                    eqs.PARAM,
+                                    eqs.hvp,
+                                    eqs.nstep,
+                                    cse=cse,
+                                    sharing=sharing)
         code_dict["Hvp"] = print_Hvp(eqs.__class__.__name__,
                                      eqs.eqn_size,
                                      eqs.var_address,
                                      eqs.PARAM,
-                                     eqs.nstep)
-        inner_Hvp = print_inner_Hvp(eqs.var_address,
-                                    eqs.PARAM,
-                                    eqs.hvp,
-                                    eqs.nstep)
+                                     eqs.nstep,
+                                     buffers=inner_Hvp['hvp_buffers'])
         code_dict["inner_Hvp"] = inner_Hvp['code_inner_Hvp']
         code_dict["sub_inner_Hvp"] = inner_Hvp['code_sub_inner_Hvp']
 
     def print_trigger_func_code():
         code_tfuc = dict()
         trigger_func = parse_trigger_func(eqs.PARAM)
-        # rename trigger_func
         for func_name, func in trigger_func.items():
-            name0 = func.__name__
-            func_code = inspect.getsource(func).replace(name0, func_name)
-            func_code = func_code.replace('np.', '')
-            code_tfuc[func_name] = func_code
+            code_tfuc[func_name] = trigger_func_source(func, func_name)
         return code_tfuc
 
     code_dict["tfunc_dict"] = print_trigger_func_code()
@@ -242,17 +334,77 @@ def render_modules(eqs: SymEquations,
                           'col_hvp': col_hvp,
                           'data_hvp': data_hvp})
 
+    return {'code_dict': code_dict,
+            'eqn_type': eqn_type,
+            'p': p,
+            'eqn_parameter': eqn_parameter,
+            'constant_data_slices': list(code_dict.get('constant_data_slices', []))}
+
+
+def _only_returns(code: str, name: str) -> bool:
+    """Whether the printed dispatcher ``code`` does nothing but return
+    ``name``: its ``def`` line and ``return <name>`` and no other line."""
+    lines = [ln.strip() for ln in code.splitlines() if ln.strip()]
+    return len(lines) == 2 and lines[0].startswith('def ') and lines[1] == f'return {name}'
+
+
+def render_modules(eqs: SymEquations,
+                   y,
+                   name,
+                   directory=None,
+                   numba=False,
+                   make_hvp=False,
+                   cse=True,
+                   shared_intermediates=True):
+    """Render the module of ``eqs`` as the package ``<directory>/<name>``.
+    A model with kernel rows also gets the shared assembly of its kernels
+    written as ``<directory>/assembly/assembly_<key>.py``, see
+    ``assembly.py``; the package is moved together with that directory.
+    """
+    gen = generate_modules(eqs, y, numba=numba, make_hvp=make_hvp, cse=cse,
+                           shared_intermediates=shared_intermediates)
     print(f"Rendering python modules!")
     render_as_modules(name,
-                      code_dict,
-                      eqn_type,
-                      p,
-                      eqn_parameter,
+                      gen['code_dict'],
+                      gen['eqn_type'],
+                      gen['p'],
+                      gen['eqn_parameter'],
                       y,
                       modules,
                       numba,
                       directory)
     print('Complete!')
+
+
+def trigger_func_source(func, func_name):
+    """The definition of the trigger function ``func`` under the name
+    ``func_name``, as the module's source. A ``def`` is taken from its
+    file verbatim. A ``lambda`` has no definition of its own, so it is
+    rebuilt from the AST of the file that holds it."""
+    try:
+        src = inspect.getsource(func)
+    except (OSError, TypeError) as e:
+        raise ValueError(
+            f"The source of the trigger function {func_name!r} is not available, so it "
+            f"cannot be written into a module; define it in a file, or build with "
+            f"made_numerical(..., backend='inline')") from e
+    if func.__name__ != '<lambda>':
+        return textwrap.dedent(src).replace(func.__name__, func_name).replace('np.', '')
+    with open(inspect.getsourcefile(func), encoding='utf-8') as f:
+        tree = ast.parse(f.read())
+    lineno = func.__code__.co_firstlineno
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == lineno]
+    if len(nodes) > 1:
+        nodes = [n for n in nodes
+                 if eval(compile(ast.Expression(n), '<lambda>', 'eval')).__code__.co_code == func.__code__.co_code]
+    if len(nodes) != 1:
+        raise ValueError(
+            f"The trigger function {func_name!r} is a lambda that cannot be told apart from "
+            f"another on line {lineno}; give it a name with def, or build with "
+            f"made_numerical(..., backend='inline')")
+    node = nodes[0]
+    return (f'def {func_name}({ast.unparse(node.args)}):\n'
+            f'    return {ast.unparse(node.body)}\n').replace('np.', '')
 
 
 def is_valid_python_module_name(module_name):
@@ -337,15 +489,19 @@ def print_init_code(eqn_type: str, module_name, eqn_param, manifest=None):
         lines.append('')
 
     if manifest:
+        # the columns fit the longest name, since a kernel row is listed
+        # under its kernel, ``F_<class>__<variant>``, not ``inner_F<N>``
+        w_func = max(12, max(len(row['func']) for row in manifest) + 2)
+        w_eqn = max(24, max(len(row['eqn']) for row in manifest) + 2)
         lines.append('Equations:')
-        lines.append(f"  {'function':<12}{'equation':<24}{'rows':<14}source")
+        lines.append(f"  {'function':<{w_func}}{'equation':<{w_eqn}}{'rows':<14}source")
         for row in manifest:
             r0, r1 = row['rows']
             rng = f'[{r0}:{r1}]'
             s = row.get('source')
             src = (f"{s.get('package', '?')} {s.get('version', '?')} / "
                    f"{s.get('component', '?')}") if s else '(user-defined)'
-            lines.append(f"  {row['func']:<12}{row['eqn']:<24}{rng:<14}{src}")
+            lines.append(f"  {row['func']:<{w_func}}{row['eqn']:<{w_eqn}}{rng:<14}{src}")
         lines.append('')
 
     code = '"""\n' + '\n'.join(lines) + '\n"""\n'
@@ -386,11 +542,25 @@ def print_init_code(eqn_type: str, module_name, eqn_param, manifest=None):
 
 def print_module_code(code_dict: Dict[str, str], numba=False):
     code = 'from .dependency import *\n'
+    # the shared assembly of the kernel rows and blocks, see
+    # ``assembly.py``: loaded from the file its key names, beside the
+    # module directories, and its two functions bound under their names,
+    # interpreted when the module is
+    key = code_dict.get('assembly_key')
+    if key:
+        code += 'from Solverz.code_printer.assembly import load_assembly as _sz_load_assembly\n'
+        code += (f"_sz_assembly = _sz_load_assembly(current_module_dir, '{key}')"
+                 f"  # the kernels {', '.join(code_dict.get('assembly_kernels', []))}\n")
+        for fn in (F_ASSEMBLY, J_ASSEMBLY):
+            code += f'{fn} = _sz_assembly.{fn}' + ('' if numba else '.py_func') + '\n'
     code += """_data_ = setting["data"]\n"""
     code += """_data_hvp = setting["data_hvp"]\n"""
     # the CSC pattern of J_ is analysed once at import; J_ only gathers the values (issue #160)
     code += '_sz_coo2csc = SolCF.CooToCsc(row, col, setting["jac_shape"])\n'
     code += f'_F_size_ = {int(code_dict["eqn_size"])}\n'
+    # the lengths of the node buffers, see ``nodes.py``
+    for size_name, size in code_dict.get('buffer_sizes', []):
+        code += f'{size_name} = {int(size)}\n'
     # Load mutable matrix block mapping arrays from setting at module-level
     # so the J_ wrapper can reference them directly (and numba sees typed
     # numpy arrays).
@@ -416,12 +586,29 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
     no_njit_inner_F = code_dict.get('no_njit_inner_F', False)
     no_njit_inner_J = code_dict.get('no_njit_inner_J', False)
 
+    node_functions = code_dict.get('node_functions', {})
+    # A node function is called by every dispatcher of its level and above,
+    # so it is compiled only when all of them are: the residual's by
+    # ``inner_F``, ``inner_J`` and ``inner_Hvp``, the Jacobian's by the last
+    # two. ``inner_Hvp`` is always compiled when ``numba`` is.
+    njit_nodes = (numba and not has_mat_mul_F and not no_njit_inner_F
+                  and not has_mat_mul_J and not no_njit_inner_J)
+
     code += code_dict['F']
     code += '\n\r\n'
-    if numba and not has_mat_mul_F and not no_njit_inner_F:
+    # a dispatcher with nothing to do, every row or block a kernel one, is
+    # a plain function: the module then compiles nothing of its own
+    if numba and not has_mat_mul_F and not no_njit_inner_F and not code_dict.get('empty_inner_F'):
         code += '@njit(cache=True)\n'
     code += code_dict['inner_F']
     code += '\n\r\n'
+    # The node function of the residual comes right after its dispatcher,
+    # ahead of the kernels that read its buffer.
+    if 'inner_H' in node_functions:
+        if njit_nodes:
+            code += '@njit(cache=True)\n'
+        code += node_functions['inner_H']
+        code += '\n\r\n'
     for i, sub_func in enumerate(code_dict['sub_inner_F']):
         if numba and i not in no_njit_F:
             code += '@njit(cache=True)\n'
@@ -438,10 +625,15 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
 
     code += code_dict['J']
     code += '\n\r\n'
-    if numba and not has_mat_mul_J and not no_njit_inner_J:
+    if numba and not has_mat_mul_J and not no_njit_inner_J and not code_dict.get('empty_inner_J'):
         code += '@njit(cache=True)\n'
     code += code_dict['inner_J']
     code += '\n\r\n'
+    if 'inner_DH' in node_functions:
+        if njit_nodes:
+            code += '@njit(cache=True)\n'
+        code += node_functions['inner_DH']
+        code += '\n\r\n'
     for i, sub_func in enumerate(code_dict['sub_inner_J']):
         if numba and i not in no_njit_J:
             code += '@njit(cache=True)\n'
@@ -455,6 +647,11 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
             code += '@njit(cache=True)\n'
         code += code_dict['inner_Hvp']
         code += '\n\r\n'
+        if 'inner_D2H' in node_functions:
+            if njit_nodes:
+                code += '@njit(cache=True)\n'
+            code += node_functions['inner_D2H']
+            code += '\n\r\n'
         for sub_func in code_dict['sub_inner_Hvp']:
             if numba:
                 code += '@njit(cache=True)\n'
@@ -484,6 +681,16 @@ def print_dependency_code(modules):
     return code
 
 
+def module_sources(module_name, code_dict, eqn_type, eqn_param, modules=None, numba=False):
+    """The three source files of a module: ``__init__.py``, ``num_func.py``,
+    ``dependency.py``. Only the first carries a timestamp."""
+    init_code = print_init_code(eqn_type, module_name, eqn_param,
+                                manifest=code_dict.get('manifest'))
+    module_code = print_module_code(code_dict, numba=numba)
+    dependency_code = print_dependency_code(modules)
+    return init_code, module_code, dependency_code
+
+
 def render_as_modules(name,
                       code_dict: Dict[str, str],
                       eqn_type: str,
@@ -498,10 +705,8 @@ def render_as_modules(name,
     else:
         raise ValueError("Invalid python module name!")
 
-    init_code = print_init_code(eqn_type, module_name, eqn_param,
-                                manifest=code_dict.get('manifest'))
-    module_code = print_module_code(code_dict, numba=numba)
-    dependency_code = print_dependency_code(modules)
+    init_code, module_code, dependency_code = module_sources(
+        module_name, code_dict, eqn_type, eqn_param, modules, numba)
 
     create_python_module(module_name,
                          init_code,
@@ -509,3 +714,8 @@ def render_as_modules(name,
                          dependency_code,
                          {'p': p, 'eqn_param': eqn_param, 'vars': variables},
                          directory)
+    if code_dict.get('assembly'):
+        # the shared assembly of the kernel rows, beside the module, see
+        # ``assembly.py``
+        write_assembly(directory if directory is not None else os.getcwd(),
+                       code_dict['assembly_key'], code_dict['assembly'])

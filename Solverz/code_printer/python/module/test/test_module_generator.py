@@ -114,8 +114,11 @@ def test_AE_module_printer():
     assert inspect.getsource(inner_F0.func_code) == '@njit(cache=True)\ndef inner_F0(x):\n    """f1"""\n    return 2*x[0] + x[1]\n'
     assert inspect.getsource(
         inner_F1.func_code) == '@njit(cache=True)\ndef inner_F1(x):\n    """f2"""\n    return x[0]**2 + np.sin(x[1])\n'
+    # the two kernels share the ``ones(1)`` of their broadcast, computed once
     assert inspect.getsource(
-        inner_J) == '@njit(cache=True)\ndef inner_J(_data_, x):\n    _data_[2:3] = inner_J0(x)\n    _data_[3:4] = inner_J1(x)\n    return _data_\n'
+        inner_J) == ('@njit(cache=True)\ndef inner_J(_data_, x):\n    _sz_shared_0 = np.ones(1)\n'
+                     '    _data_[2:3] = inner_J0(_sz_shared_0, x)\n    _data_[3:4] = inner_J1(_sz_shared_0, x)\n'
+                     '    return _data_\n')
 
     # read dependency.py
     with open(os.path.join(test_folder_path, 'a_test_direc', 'test_eqn1', 'dependency.py'), 'r', encoding='utf-8') as file:
@@ -145,7 +148,9 @@ def test_AE_module_printer():
     assert inspect.getsource(inner_F0) == 'def inner_F0(x):\n    """f1"""\n    return 2*x[0] + x[1]\n'
     assert inspect.getsource(inner_F1) == 'def inner_F1(x):\n    """f2"""\n    return x[0]**2 + np.sin(x[1])\n'
     assert inspect.getsource(
-        inner_J) == 'def inner_J(_data_, x):\n    _data_[2:3] = inner_J0(x)\n    _data_[3:4] = inner_J1(x)\n    return _data_\n'
+        inner_J) == ('def inner_J(_data_, x):\n    _sz_shared_0 = np.ones(1)\n'
+                     '    _data_[2:3] = inner_J0(_sz_shared_0, x)\n    _data_[3:4] = inner_J1(_sz_shared_0, x)\n'
+                     '    return _data_\n')
 
     shutil.rmtree(test_folder_path)
 
@@ -247,27 +252,31 @@ expected_Hvp_ = """def Hvp_(y_, p_, v_):
     return sps.coo_array((data_hvp, (row_hvp, col_hvp)), (2, 2)).tocsc()
 """
 
+# the three kernels share the ``ones(1)`` of their broadcast and two of them
+# ``v_[1]*ones(1)``, each computed once ahead of them
 expected_inner_Hvp = """@njit(cache=True)
 def inner_Hvp(_data_hvp, v_, x, c):
-    _data_hvp[0:1] = inner_Hvp0(v_, x)
-    _data_hvp[1:2] = inner_Hvp1(v_, x)
-    _data_hvp[2:3] = inner_Hvp2(c, v_)
+    _sz_shared_0 = np.ones(1)
+    _sz_shared_1 = v_[1]*_sz_shared_0
+    _data_hvp[0:1] = inner_Hvp0(_sz_shared_0, v_, x)
+    _data_hvp[1:2] = inner_Hvp1(_sz_shared_1, x)
+    _data_hvp[2:3] = inner_Hvp2(_sz_shared_1, c)
     return _data_hvp
 """
 
 expected_inner_Hvp0 = """@njit(cache=True)
-def inner_Hvp0(v_, x):
-    return v_[0]*np.exp(x[0])*np.ones(1)
+def inner_Hvp0(_sz_shared_0, v_, x):
+    return v_[0]*_sz_shared_0*np.exp(x[0])
 """
 
 expected_inner_Hvp1 = """@njit(cache=True)
-def inner_Hvp1(v_, x):
-    return -v_[1]*sin(x[1])*np.ones(1)
+def inner_Hvp1(_sz_shared_1, x):
+    return -_sz_shared_1*sin(x[1])
 """
 
 expected_inner_Hvp2 = """@njit(cache=True)
-def inner_Hvp2(c, v_):
-    return v_[1]*c*np.ones(1)
+def inner_Hvp2(_sz_shared_1, c):
+    return c*_sz_shared_1
 """
 
 
@@ -348,12 +357,22 @@ expected_J = """def J_(t, y_, p_, y_0):
     return _sz_coo2csc(data)
 """
 
+# the four blocks of each characteristic share its sums and the absolute
+# value of one of them, computed once ahead of the kernels
 expected_inner_J = """@njit(cache=True)
 def inner_J(_data_, p, q, p_tag_0, q_tag_0, pb, qb):
-    _data_[2:83] = inner_J0(p, p_tag_0, q, q_tag_0)
-    _data_[83:164] = inner_J1(p, p_tag_0, q, q_tag_0)
-    _data_[164:245] = inner_J2(p, p_tag_0, q, q_tag_0)
-    _data_[245:326] = inner_J3(p, p_tag_0, q, q_tag_0)
+    _sz_shared_0 = q_tag_0[0:81] + q[1:82]
+    _sz_shared_1 = np.abs(_sz_shared_0)
+    _sz_shared_2 = p_tag_0[0:81] + p[1:82]
+    _sz_shared_3 = 9821577.90623761*q_tag_0[0:81] + 9821577.90623761*q[1:82]
+    _sz_shared_4 = q_tag_0[1:82] + q[0:81]
+    _sz_shared_5 = np.abs(_sz_shared_4)
+    _sz_shared_6 = p_tag_0[1:82] + p[0:81]
+    _sz_shared_7 = 9821577.90623761*q_tag_0[1:82] + 9821577.90623761*q[0:81]
+    _data_[2:83] = inner_J0(_sz_shared_1, _sz_shared_2, _sz_shared_3)
+    _data_[83:164] = inner_J1(_sz_shared_0, _sz_shared_1, _sz_shared_2, _sz_shared_3)
+    _data_[164:245] = inner_J2(_sz_shared_5, _sz_shared_6, _sz_shared_7)
+    _data_[245:326] = inner_J3(_sz_shared_4, _sz_shared_5, _sz_shared_6, _sz_shared_7)
     return _data_
 """
 

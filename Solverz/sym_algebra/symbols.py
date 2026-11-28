@@ -103,9 +103,17 @@ def IndexKey(index) -> Basic:
     raise TypeError(f"Unsupported idx type {type(index)}")
 
 
-Solverz_internal_name = ['y_', 'F_', 'F__' 'p_', 'J_', 'p__'
+Solverz_internal_name = ['y_', 'F_', 'F__', 'p_', 'J_', 'p__',
                          'row', 'col', 'data', '_F_', 'data_', 'Hvp_', 'v_', 'row_hvp', 'col_hvp', 'data_hvp',
-                         '_data_', '_data_hvp']
+                         '_data_', '_data_hvp',
+                         # the two functions of the shared assembly of the kernel rows, see
+                         # ``Solverz/code_printer/assembly.py``
+                         'inner_F_kernels', 'inner_J_kernels',
+                         # the node buffers of a module, their lengths and the
+                         # functions that fill them, which the dispatchers call, see
+                         # ``Solverz/code_printer/python/module/nodes.py``
+                         '_H_', '_DH_', '_D2H_', '_H_size_', '_DH_size_', '_D2H_size_',
+                         'inner_H', 'inner_DH', 'inner_D2H']
 
 # Reserved *prefixes* for code-generator internal helper identifiers.
 # Any user symbol whose name starts with one of these is rejected at
@@ -116,7 +124,21 @@ Solverz_internal_name = ['y_', 'F_', 'F__' 'p_', 'J_', 'p__'
 #                 (e.g. ``_sz_mm_0 = G @ e``).
 # - ``_sz_mb_`` : mutable-matrix Jacobian block helpers (diag inners,
 #                 row/col-scale scaling vectors, mapping arrays).
-Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_']
+# - ``_sz_cse_``: the temporaries of the subexpressions a printed kernel
+#                 computes once (``Solverz/code_printer/python/cse.py``).
+# - ``_sz_shared_``: the temporaries of the subexpressions the kernels of a
+#                 dispatcher share, computed once per call ahead of them.
+# - ``_ai_``:     the intermediates ``Model.extract_intermediates`` names,
+#                 see ``Solverz/sym_algebra/intermediate.py``.
+# - ``_sz_out_``: the local of a dispatcher that holds the output of a
+#                 kernel, ``_sz_out_<kernel>``, see ``Solverz/equation/kernel_eqn.py``.
+# - ``_sz_kernel_``: the module-level constants of the kernel blocks, the
+#                 permutations ``_sz_kernel_perm_<n>``.
+# - ``_sz_loop_``, ``_sz_csr_``, ``_mut_block_``: the LoopEqn functions and
+#                 their CSR and index arrays, and the mutable-matrix block
+#                 functions, which the generated module binds as well.
+Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_', '_sz_cse_', '_sz_shared_', '_ai_',
+                             '_sz_out_', '_sz_kernel_', '_sz_loop_', '_sz_csr_', '_mut_block_']
 
 
 def ValueKey(value) -> tuple:
@@ -151,8 +173,9 @@ class SolSymBasic(Symbol):
                         f"Symbol name {name!r} starts with Solverz-reserved "
                         f"internal prefix {prefix!r}. This prefix is used by "
                         f"the code generator for Mat_Mul / mutable-matrix "
-                        f"Jacobian helper names and cannot be used for user "
-                        f"variables or parameters.")
+                        f"Jacobian helper names and for the temporaries of a "
+                        f"kernel, and cannot be used for user variables or "
+                        f"parameters.")
         # Not through Symbol.__new__, whose cache is keyed on the name alone:
         # every construction of one name would get the same instance back,
         # and the assignments below would rewrite the dim and value of an

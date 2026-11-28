@@ -41,6 +41,13 @@ class Hvp:
                             case "vector":
                                 expr += jb.DeriExpr * v[den_var_addr]
                             case "matrix":
+                                if hasattr(jb, '_kernel_block'):
+                                    # a kernel block is opaque, see ``kernel_eqn.py``
+                                    raise NotImplementedError(
+                                        f"the Hessian-vector product (Hvp) is not available for "
+                                        f"the kernel block d({eqn_name})/d({var.name}), which "
+                                        f"is evaluated by the kernel "
+                                        f"{jb._kernel_block.kernel_name!r}")
                                 raise NotImplementedError(
                                     "Matrix derivative not implemented in Hvp!"
                                 )

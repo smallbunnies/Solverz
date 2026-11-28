@@ -1342,7 +1342,7 @@ def test_no_matmul_fallback_warnings_in_inline_mode():
     spf, y0 = m.create_instance()
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter('always')
-        made_numerical(spf, y0, sparse=True)
+        made_numerical(spf, y0, sparse=True, backend='inline')
 
     l1_l2 = [x for x in w
              if issubclass(x.category, UserWarning)

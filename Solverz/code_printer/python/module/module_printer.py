@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from Solverz.equation.kernel_eqn import argument_expression
+
+import os
+import sys
 import warnings
 from typing import Any, Set, Tuple
 
@@ -8,40 +12,21 @@ import sympy as sp
 from sympy import Add, Function, IndexedBase, Mul, Number, S
 from Solverz.sym_algebra.functions import transpose
 from Solverz.code_printer.python.utilities import *
+from Solverz.code_printer.python.cse import cse_statements
+from Solverz.code_printer.python.module.nodes import SharedNodes
 from Solverz.code_printer.python.module.mutable_mat_analyzer import (
     analyze_mutable_mat_expr,
     generate_block_function_code,
     MutableMatBlockMapping,
 )
 from Solverz.equation.eqn import numba_freezes
+from Solverz.code_printer.assembly import F_ASSEMBLY, J_ASSEMBLY
 from Solverz.equation.source import format_source
 
 
-def _with_docstring(func_src: str, doc: str) -> str:
-    """Insert ``doc`` as a one-line docstring immediately after the
-    ``def …:`` line of a rendered function-source string.
-
-    ``func_src`` is the text of a single function whose first ``def``
-    line ends with ``:``. ``doc`` is sanitised to one physical line
-    (collapsed whitespace, no triple quotes). Returns ``func_src``
-    unchanged when ``doc`` is empty. Works uniformly for the AST-rendered
-    (pycode) F/J functions and the string-rendered LoopEqn / loop-jac
-    kernels because all of them start with a ``def`` line.
-    """
-    if not doc:
-        return func_src
-    # Collapse to one line, neutralise embedded triple-quotes, and drop a
-    # trailing '"' or '\\' that would otherwise escape/extend the closing
-    # triple-quote and produce uncompilable source.
-    doc = ' '.join(doc.split()).replace('"""', "'''").rstrip('"\\')
-    lines = func_src.split('\n')
-    for i, ln in enumerate(lines):
-        stripped = ln.lstrip()
-        if stripped.startswith('def ') and ln.rstrip().endswith(':'):
-            indent = ' ' * (len(ln) - len(stripped) + 4)
-            lines.insert(i + 1, f'{indent}"""{doc}"""')
-            break
-    return '\n'.join(lines)
+#: the docstring helper lives in ``utilities.py``, where the node
+#: functions read it too; the old name stays for its callers
+_with_docstring = with_docstring
 
 
 class MutableMatJacDataModule(Function):
@@ -103,20 +88,25 @@ def print_Hvp(eqs_type: str,
               eqn_size: int,
               var_addr: Address,
               PARAM: Dict[str, ParamBase],
-              nstep: int = 0):
+              nstep: int = 0,
+              buffers=()):
+    """Print the ``Hvp_`` wrapper. ``buffers`` are the node tables the
+    wrapper allocates for ``inner_Hvp``, see ``nodes.py``."""
     if eqn_size != var_addr.total_size:
         raise ValueError(f"Hvp matrix, with size ({eqn_size}*{var_addr.total_size}), not square")
     fp = print_Hvp_prototype(eqs_type,
                              'Hvp_',
                              nstep=nstep)
     body = []
+    body.extend(SharedNodes.allocations(buffers))
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
     body.extend(var_assignments)
     param_assignments, param_list = print_param(PARAM)
     body.extend(param_assignments)
     body.extend(print_trigger(PARAM))
-    args = [symbols('_data_hvp', real=True), symbols('v_', real=True)] + var_list + param_list
+    args = ([symbols('_data_hvp', real=True), symbols('v_', real=True)]
+            + SharedNodes.buffer_symbols(buffers) + var_list + param_list)
     body.extend([Assignment(iVar('data_hvp', internal_use=True), FunctionCall('inner_Hvp', args))])
     body.extend([Return(coo_2_csc_hvp(eqn_size, var_addr.total_size))])
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
@@ -126,16 +116,27 @@ def print_Hvp(eqs_type: str,
 def print_inner_Hvp(var_addr: Address,
                     PARAM: Dict[str, ParamBase],
                     hvp: Hvp,
-                    nstep: int = 0):
+                    nstep: int = 0,
+                    cse=True,
+                    sharing: SharedNodes | None = None):
+    """Print the @njit ``inner_Hvp`` dispatcher and its kernels.
+
+    With ``sharing`` the nodes the kernels read are computed once per call
+    by the node functions, see ``nodes.py``; a kernel that reads a node
+    receives it as a slice of a buffer and keeps only its own expression.
+    Without it every kernel prints the definitions it reads.
+    """
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
     param_assignments, param_list = print_param(PARAM)
     args = []
     for var in var_list + param_list:
         args.append(symbols(var.name, real=True))
+    tables = sharing.hvp_tables if sharing is not None else []
     fp = FunctionPrototype(real, 'inner_Hvp',
-                           [symbols('_data_hvp', real=True), symbols('v_', real=True)] + args)
-    body = []
+                           [symbols('_data_hvp', real=True), symbols('v_', real=True)]
+                           + SharedNodes.buffer_symbols(tables) + args)
+    body = sharing.prelude('Hvp') if sharing is not None else []
 
     code_sub_inner_Hvp_blocks = []
     count = 0
@@ -143,19 +144,34 @@ def print_inner_Hvp(var_addr: Address,
     for eqn_name, jbs_row in hvp.blocks_sorted.items():
         for var, jb in jbs_row.items():
             rhs = jb.SpDeriExpr
-            SymbolsInDeri_ = list(Eqn(f'temp' + eqn_name + var.name, rhs).SYMBOLS.values())
-            # add real assumption
-            SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
             addr_by_ele = slice(addr_by_ele_0, addr_by_ele_0 + jb.SpEleSize)
             if not jb.IsDeriNumber:
+                if sharing is not None and (eqn_name, var) in sharing.reduced_Hvp:
+                    # the kernel reads its nodes from the buffers and the
+                    # shared temporaries from the dispatcher, and keeps its
+                    # own expression with its own temporaries; a block the
+                    # tables skipped, a matrix one, prints as before
+                    reduced = sharing.reduced_Hvp[(eqn_name, var)]
+                    stmts, temps = [], sharing.locals_Hvp[(eqn_name, var)]
+                    names = SharedNodes.kernel_names(reduced, temps)
+                    SymbolsInDeri = [symbols(nm, real=True) for nm in names]
+                    call_args = [sharing.ref(nm, tables) for nm in names]
+                else:
+                    SymbolsInDeri_ = list(Eqn(f'temp' + eqn_name + var.name, rhs).SYMBOLS.values())
+                    # add real assumption
+                    SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
+                    call_args = SymbolsInDeri
+                    stmts, (rhs_reduced,) = intermediate_statements(
+                        [rhs], reserved=[s.name for s in SymbolsInDeri])
+                    temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
                 # _data_[0:1] = inner_Hvp0(v_, t1, x)
                 body.append(Assignment(iVar('_data_hvp', internal_use=True)[addr_by_ele],
-                                       FunctionCall(f'inner_Hvp{int(count)}', SymbolsInDeri)))
+                                       FunctionCall(f'inner_Hvp{int(count)}', call_args)))
 
                 # def inner_Hvp0(v_, t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_Hvp{int(count)}', SymbolsInDeri)
-                body1 = [Return(rhs)]
+                body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 code_sub_inner_Hvp_blocks.append(pycode(fd1, fully_qualified_modules=False))
                 count += 1
@@ -164,7 +180,8 @@ def print_inner_Hvp(var_addr: Address,
     body.extend([Return(temp)])
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return {'code_inner_Hvp': pycode(fd, fully_qualified_modules=False),
-            'code_sub_inner_Hvp': code_sub_inner_Hvp_blocks}
+            'code_sub_inner_Hvp': code_sub_inner_Hvp_blocks,
+            'hvp_buffers': tables}
 
 
 def print_J(eqs_type: str,
@@ -174,13 +191,22 @@ def print_J(eqs_type: str,
             shape: List[int],
             nstep: int = 0,
             mutable_matrix_blocks=None,
-            inner_J_extra_args=()):
-    if eqn_size != var_addr.total_size:
-        raise ValueError(f"Jac matrix, with size ({eqn_size}*{var_addr.total_size}), not square")
+            inner_J_extra_args=(),
+            buffers=(),
+            kernel_args=()):
+    # The Jacobian need not be square: ``J_`` gathers its values into the
+    # CSC pattern of ``setting["jac_shape"]``, whatever that shape is, so an
+    # under- or over-determined system prints like a square one.
+    # ``buffers`` are the node tables the wrapper allocates for ``inner_J``,
+    # see ``nodes.py``; ``kernel_args`` the arguments of the shared assembly
+    # of the kernel blocks after ``_data_``, its address tables and the
+    # arguments of its kernels, by name in the wrapper's scope, see
+    # ``assembly.py``.
     fp = print_F_J_prototype(eqs_type,
                              'J_',
                              nstep)
     body = []
+    body.extend(SharedNodes.allocations(buffers))
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
     body.extend(var_assignments)
@@ -190,8 +216,16 @@ def print_J(eqs_type: str,
                                                 include_sparse_in_list=False)
     body.extend(param_assignments)
     body.extend(print_trigger(PARAM))
+    if kernel_args:
+        # the kernel blocks are written by the shared assembly, called from
+        # here with its address tables, ahead of the module's own
+        # dispatcher; a Python call, so that the module compiles nothing
+        # of the kernels, see ``assembly.py``
+        body.append(FunctionCall(J_ASSEMBLY, [symbols('_data_', real=True)]
+                                 + [argument_expression(nm) for nm in kernel_args]))
     body.extend([Assignment(iVar('data', internal_use=True),
-                            FunctionCall('inner_J', [symbols('_data_', real=True)] + var_list + param_list
+                            FunctionCall('inner_J', [symbols('_data_', real=True)]
+                                         + SharedNodes.buffer_symbols(buffers) + var_list + param_list
                                          + [symbols(nm, real=True) for nm in inner_J_extra_args]))])
     # Mutable matrix Jacobian blocks. Two modes:
     #
@@ -272,6 +306,10 @@ def print_J(eqs_type: str,
                 # do in the ``J_`` wrapper — the returned ``data``
                 # from ``inner_J`` already holds the block values.
                 pass
+            elif mb.get('mode') == 'kernel':
+                # a kernel block is written by the shared assembly called
+                # above, see ``assembly.py``
+                pass
             else:
                 # Fallback: scipy sparse fancy indexing
                 body.append(Assignment(
@@ -300,7 +338,17 @@ def print_inner_J(var_addr: Address,
                   PARAM: Dict[str, ParamBase],
                   jac: Jac,
                   nstep: int = 0,
-                  source_map=None):
+                  source_map=None,
+                  cse=True,
+                  sharing: SharedNodes | None = None):
+    """Print the @njit ``inner_J`` dispatcher and its kernels.
+
+    With ``sharing`` the nodes the kernels read are computed once per call
+    by the node functions ``inner_H`` and ``inner_DH``, see ``nodes.py``; a
+    kernel that reads a node receives it as a slice of a buffer and keeps
+    only its own expression. Without it every kernel prints the
+    definitions it reads.
+    """
     source_map = source_map or {}
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
@@ -310,6 +358,7 @@ def print_inner_J(var_addr: Address,
     args = []
     for var in var_list + param_list:
         args.append(symbols(var.name, real=True))
+    tables = sharing.j_tables if sharing is not None else []
     body = []
 
     code_sub_inner_J_blocks = []
@@ -320,17 +369,40 @@ def print_inner_J(var_addr: Address,
     count = 0
     addr_by_ele_0 = 0
     eqn_size_by_name = {}
+    # (start, stop) of every block inner_J never writes: their values stay
+    # the ones of ``setting["data"]``, so they are part of the module
+    constant_slices = []
     for eqn_name, jbs_row in jac.blocks_sorted.items():
         for var, jb in jbs_row.items():
             rhs = jb.SpDeriExpr
-            SymbolsInDeri_ = list(Eqn(f'temp' + eqn_name + var.name, rhs).SYMBOLS.values())
-            # add real assumption
-            SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
             addr_by_ele = slice(addr_by_ele_0, addr_by_ele_0 + jb.SpEleSize)
 
             jac_constant = jb.IsDeriNumber
 
             if jb.DeriType == 'matrix':
+                # A kernel block, see ``kernel_eqn.py``: its values are a
+                # slice of the output of its kernel, written by the shared
+                # assembly the wrapper calls, see ``assembly.py``, so
+                # nothing of it is printed here. The descriptor carries
+                # its address, its slice, its size and the permutation
+                # from the declared order into the stored one, from which
+                # ``generate_modules`` builds the address tables.
+                if hasattr(jb, '_kernel_block'):
+                    kd = jb._kernel_block
+                    mutable_matrix_blocks.append({
+                        'addr_slice': addr_by_ele,
+                        'mode': 'kernel',
+                        'block_idx': len(mutable_matrix_blocks),
+                        'kernel': kd.kernel,
+                        'kernel_name': kd.kernel_name,
+                        'kernel_symbols': list(kd.SYMBOLS),
+                        'index': kd.index,
+                        'nnz': int(jb.SpEleSize),
+                        'perm': kd.perm,
+                    })
+                    addr_by_ele_0 += jb.SpEleSize
+                    continue
+
                 # LoopEqn-native J block path (Phase J3.3). The
                 # JacBlock carries a reference to its source
                 # LoopEqnDiff via ``_loop_eqn_diff``, which owns a
@@ -484,20 +556,44 @@ def print_inner_J(var_addr: Address,
                         jac_constant = False
 
             if not jac_constant:
+                if sharing is not None and (eqn_name, var) in sharing.reduced_J:
+                    # the kernel reads its nodes from the buffers and the
+                    # shared temporaries from the dispatcher, and keeps its
+                    # own expression with its own temporaries; a block the
+                    # tables skipped, a matrix one with a triggerable
+                    # parameter, prints as before
+                    reduced = sharing.reduced_J[(eqn_name, var)]
+                    stmts, temps = [], sharing.locals_J[(eqn_name, var)]
+                    names = SharedNodes.kernel_names(reduced, temps)
+                    SymbolsInDeri = [symbols(nm, real=True) for nm in names]
+                    call_args = [sharing.ref(nm, tables) for nm in names]
+                else:
+                    SymbolsInDeri_ = list(Eqn(f'temp' + eqn_name + var.name, rhs).SYMBOLS.values())
+                    # add real assumption
+                    SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
+                    call_args = SymbolsInDeri
+                    # the arguments come from the whole ``rhs``; the
+                    # definitions, the reduced form and its temporaries read
+                    # the same symbols
+                    stmts, (rhs_reduced,) = intermediate_statements(
+                        [rhs], reserved=[s.name for s in SymbolsInDeri])
+                    temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
                 # _data_[0:1] = inner_J0(t1, x)
                 body.append(Assignment(iVar('_data_', internal_use=True)[addr_by_ele],
-                                       FunctionCall(f'inner_J{int(count)}', SymbolsInDeri)))
+                                       FunctionCall(f'inner_J{int(count)}', call_args)))
 
                 # def inner_J0(t1, x):
                 #     return -t1 * pi * cos(pi * x) + 1
                 fp1 = FunctionPrototype(real, f'inner_J{int(count)}', SymbolsInDeri)
-                body1 = [Return(rhs)]
+                body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
                 fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
                 _doc = (f"d({eqn_name})/d({var.name})"
                         f"{format_source(source_map.get(eqn_name))}")
                 code_sub_inner_J_blocks.append(
                     _with_docstring(pycode(fd1, fully_qualified_modules=False), _doc))
                 count += 1
+            else:
+                constant_slices.append((int(addr_by_ele.start), int(addr_by_ele.stop)))
             addr_by_ele_0 += jb.SpEleSize
 
     # Move ``loop_eqn`` block kernel calls INSIDE ``inner_J`` so the
@@ -541,18 +637,23 @@ def print_inner_J(var_addr: Address,
         ))
 
     fp = FunctionPrototype(real, 'inner_J',
-                           [symbols('_data_', real=True)] + args
+                           [symbols('_data_', real=True)] + SharedNodes.buffer_symbols(tables) + args
                            + [symbols(nm, real=True) for nm in extra_names])
+    # the node functions fill the buffers and the shared temporaries are
+    # computed ahead of every kernel
+    body[0:0] = sharing.prelude('J') if sharing is not None else []
     temp = iVar('_data_', internal_use=True)
     body.extend([Return(temp)])
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return {'code_inner_J': pycode(fd, fully_qualified_modules=False),
             'inner_J_extra_args': extra_names,
+            'inner_J_buffers': tables,
             'code_sub_inner_J': code_sub_inner_J_blocks,
             'no_njit_sub_inner_J': no_njit_indices,
             'mutable_matrix_blocks': mutable_matrix_blocks,
             'mut_mat_block_funcs': mut_mat_block_funcs,
-            'mut_mat_mappings': mut_mat_mappings}
+            'mut_mat_mappings': mut_mat_mappings,
+            'constant_data_slices': constant_slices}
 
 
 def _classify_matmul_placeholders(precompute_info, PARAM, emit_warnings=False):
@@ -918,16 +1019,24 @@ def _format_fallback_warning(header, body):
     return header + "\n" + "\n".join(lines)
 
 
-# stacklevel from ``warnings.warn`` to user code, traced through the
-# production call chain ``render_modules → print_F →
-# _classify_matmul_placeholders → _emit_l1_fallback_warnings → warn``
-# (5 frames) and ``render_modules → print_inner_J →
-# _emit_l2_fallback_warnings → warn`` (4 frames). When the emitters are
-# called directly from a test, the stacklevel overshoots into pytest
-# internals — that's fine because tests assert on message content, not
-# on warning location.
-_L1_STACKLEVEL = 5
-_L2_STACKLEVEL = 4
+# The fallback warnings blame the first frame outside ``Solverz/code_printer``,
+# whichever entry point led here: ``made_numerical``, ``module_printer``,
+# ``render_modules`` or ``generate_modules`` all add their own frames, so the
+# level is found by walking the stack rather than counted.
+_CODE_PRINTER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _user_stacklevel():
+    """The ``stacklevel`` for a ``warnings.warn`` in the caller of this
+    function that points at the first frame outside the code printer."""
+    level = 1
+    frame = sys._getframe(1)
+    while frame is not None:
+        if not os.path.abspath(frame.f_code.co_filename).startswith(_CODE_PRINTER_DIR):
+            return level
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
@@ -966,7 +1075,7 @@ def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
                     [(f"Fix the upstream fallback ({upstream!r}) first",
                       "demoted placeholders recover automatically")],
                 ),
-                UserWarning, stacklevel=_L1_STACKLEVEL
+                UserWarning, stacklevel=_user_stacklevel()
             )
             continue
         reason, expression_str, suggestion = _classify_l1_fallback_reason(
@@ -981,7 +1090,7 @@ def _emit_l1_fallback_warnings(all_triples, fast_candidates, PARAM,
                     ("Suggested rewrite", suggestion),
                 ],
             ),
-            UserWarning, stacklevel=_L1_STACKLEVEL
+            UserWarning, stacklevel=_user_stacklevel()
         )
 
 
@@ -1103,7 +1212,7 @@ def _emit_l2_fallback_warnings(eqn_name, var_name, fallback_pieces):
                     ("Suggested rewrite", suggestion),
                 ],
             ),
-            UserWarning, stacklevel=_L2_STACKLEVEL
+            UserWarning, stacklevel=_user_stacklevel()
         )
 
 
@@ -1112,8 +1221,15 @@ def print_F(eqs_type: str,
             PARAM: Dict[str, ParamBase],
             nstep: int = 0,
             precompute_info=None,
-            walker_args=()):
+            walker_args=(),
+            buffers=(),
+            kernel_args=()):
     """Print the F_ wrapper.
+
+    ``buffers`` are the node tables the wrapper allocates for ``inner_F``,
+    see ``nodes.py``; ``kernel_args`` the arguments of the shared assembly
+    of the kernel rows after ``_F_``, its address tables and the arguments
+    of its kernels, by name in the wrapper's scope, see ``assembly.py``.
 
     ``Mat_Mul(A, x)`` precomputes are split into two paths:
 
@@ -1143,6 +1259,7 @@ def print_F(eqs_type: str,
     # ``F_`` used to return one module-level buffer from every call, which
     # made the ``dF/dt`` difference of ``Rodas`` exactly zero (issue #187).
     body.append(residual_buffer(Symbol('_F_size_')))
+    body.extend(SharedNodes.allocations(buffers))
     var_assignments, var_list = print_var(var_addr,
                                           nstep)
     body.extend(var_assignments)
@@ -1212,9 +1329,17 @@ def print_F(eqs_type: str,
                                        Mat_Mul(matrix_arg, operand_arg)))
                 inner_extra_args.append(symbols(placeholder.name, real=True))
 
+    if kernel_args:
+        # the kernel rows are written by the shared assembly, called from
+        # here with its address tables, ahead of the module's own
+        # dispatcher; a Python call, so that the module compiles nothing
+        # of the kernels, see ``assembly.py``
+        body.append(FunctionCall(F_ASSEMBLY, [symbols('_F_', real=True)]
+                                 + [argument_expression(nm) for nm in kernel_args]))
     body.extend(
         [Return(FunctionCall('inner_F',
-                             [symbols('_F_', real=True)] + var_list + param_list + inner_extra_args
+                             [symbols('_F_', real=True)] + SharedNodes.buffer_symbols(buffers)
+                             + var_list + param_list + inner_extra_args
                              + [symbols(w, real=True) for w in walker_args]))])
     fd = PyFunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(fd, fully_qualified_modules=False)
@@ -1226,8 +1351,14 @@ def print_inner_F(EQNs: Dict[str, Eqn],
                   PARAM: Dict[str, ParamBase],
                   nstep: int = 0,
                   precompute_info=None,
-                  walker_args=()):
+                  walker_args=(),
+                  sharing: SharedNodes | None = None):
     """Print the @njit ``inner_F`` dispatcher.
+
+    With ``sharing`` the dispatcher receives the node buffers after
+    ``_F_``, fills them through the node function ``inner_H`` ahead of the
+    kernels, and passes each kernel the slices of the nodes it reads, see
+    ``nodes.py``.
 
     For fast-path ``Mat_Mul(A, op)`` placeholders (where ``A`` is a
     plain sparse ``dim=2`` ``Para``), this function emits an explicit
@@ -1281,9 +1412,13 @@ def print_inner_F(EQNs: Dict[str, Eqn],
 
     # CSR arrays of the LoopEqn walkers that Numba would not freeze,
     # handed down from F_ (issues #162 and #170)
-    fp = FunctionPrototype(real, 'inner_F', [symbols('_F_', real=True)] + args
+    tables = sharing.f_tables if sharing is not None else []
+    fp = FunctionPrototype(real, 'inner_F',
+                           [symbols('_F_', real=True)] + SharedNodes.buffer_symbols(tables) + args
                            + [symbols(w, real=True) for w in walker_args])
-    body = []
+    # the node function fills the buffer and the shared temporaries are
+    # computed ahead of every kernel
+    body = sharing.prelude('F') if sharing is not None else []
 
     # Emit the fast-path matvec prelude before any equation assignments.
     # Each fast placeholder becomes:
@@ -1311,22 +1446,28 @@ def print_inner_F(EQNs: Dict[str, Eqn],
          for name, spec in eqn.hoisted_vectors().items()},
         [a.name for a in args], 'inner_F'))
 
+    # a kernel row prints nothing here: the shared assembly the wrapper
+    # calls writes it, see ``assembly.py``
     body.extend(print_eqn_assignment_with_precompute(EQNs,
                                                      EqnAddr,
-                                                     precompute_info))
+                                                     precompute_info,
+                                                     sharing=sharing))
     temp = iVar('_F_', internal_use=True)
     body.extend([Return(temp)])
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(fd, fully_qualified_modules=False)
 
 
-def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info):
+def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info, sharing=None):
     """Generate _F_[slice] = inner_F{i}(args...) assignments.
 
     When precompute_info is provided, the args for each sub-function come
     from the info dict (which has sparse matrices removed and placeholders
     appended for Mat_Mul equations). For non-Mat_Mul equations, args fall
-    back to eqn.SYMBOLS.values() — exactly the original behavior.
+    back to eqn.SYMBOLS.values() — exactly the original behavior — unless
+    ``sharing`` is given: the kernel then receives the arguments of
+    ``eqn_info['args']``, the nodes among them as slices of the buffers and
+    the shared temporaries as locals of the dispatcher, see ``nodes.py``.
 
     ``LoopEqn`` with sparse walkers is a second special case: its
     sparse 2-D Params are NOT in ``inner_F``'s local scope (they're
@@ -1340,10 +1481,18 @@ def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info):
     eqn_declaration = []
     _F_ = iVar('_F_', internal_use=True)
     if precompute_info is None:
+        if sharing is not None:
+            raise ValueError("the kernels printed with sharing take the arguments of precompute_info, "
+                             "which is missing")
         return print_eqn_assignment(EQNs, EqnAddr, True)
     for count, (eqn_name, eqn_info) in enumerate(zip(EQNs.keys(), precompute_info)):
         eqn_address = EqnAddr[eqn_name]
         eqn = EQNs[eqn_name]
+        if isinstance(eqn, KernelEqn):
+            # a kernel row, see ``kernel_eqn.py``, is written by the shared
+            # assembly the wrapper calls, see ``assembly.py``: no
+            # ``inner_F<N>`` and no statement is printed for it
+            continue
         if eqn.mixed_matrix_vector:
             sub_args = [symbols(a.name, real=True) for a in eqn_info['args']]
         elif isinstance(eqn, LoopEqn):
@@ -1353,6 +1502,8 @@ def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info):
             sub_args = ([eqn.SYMBOLS[nm] for nm in eqn.njit_arg_names()]
                         + [symbols(w, real=True) for w in eqn.walker_arg_names()]
                         + [symbols(h, real=True) for h in eqn.hoisted_vectors()])
+        elif sharing is not None:
+            sub_args = [sharing.ref(a.name, sharing.f_tables) for a in eqn_info['args']]
         else:
             # Preserve original behavior for non-matrix equations
             sub_args = list(eqn.SYMBOLS.values())
@@ -1361,8 +1512,18 @@ def print_eqn_assignment_with_precompute(EQNs, EqnAddr, precompute_info):
     return eqn_declaration
 
 
-def print_sub_inner_F(EQNs: Dict[str, Eqn]):
+def print_sub_inner_F(EQNs: Dict[str, Eqn], cse=True, sharing: SharedNodes | None = None):
     """Generate inner_F0, inner_F1, ... sub-functions, one per equation.
+
+    With ``cse`` each sub-function computes every subexpression it repeats
+    once, into temporaries ahead of its ``return``.
+
+    With ``sharing`` a sub-function that reads an intermediate receives it
+    as an argument, computed once per call by the node function
+    ``inner_H``, a subtree it shares with another sub-function as an
+    argument computed once per call by the dispatcher, and keeps only its
+    own expression with its own temporaries; without it the sub-function
+    prints the definitions it reads ahead of its ``return``.
 
     For equations containing Mat_Mul, extract the matrix-vector products and
     replace them with placeholder variables (_sz_mm_0, _sz_mm_1, ...). The
@@ -1393,6 +1554,21 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn]):
     global_mm_counter = [0]
     count = 0
     for eqn_name, eqn in EQNs.items():
+        # A kernel row, see ``kernel_eqn.py``, prints no sub-function: the
+        # dispatcher calls its kernel, imported by the module, and takes
+        # the row's slice of the output. The count advances so that the
+        # dispatcher's ``inner_F<N>`` names still follow the equation order.
+        if isinstance(eqn, KernelEqn):
+            precompute_info.append({
+                'eqn_name': eqn_name,
+                'new_rhs': eqn.RHS,
+                'matmuls': [],
+                'args': [symbols(nm, real=True) for nm in eqn.SYMBOLS],
+                'matrix_symbols_removed': set(),
+            })
+            count += 1
+            continue
+
         # LoopEqn path: pycode cannot translate ``Sum`` over ``Idx``,
         # so we emit a hand-built source string with explicit nested
         # ``for`` loops (Numba-friendly) instead of going through the
@@ -1421,9 +1597,18 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn]):
 
         # Fast path: non-Mat_Mul equation — original behavior, no changes.
         if not eqn.mixed_matrix_vector:
-            args = [symbols(v, real=True) for v in eqn.SYMBOLS.keys()]
+            if sharing is not None:
+                # the kernel of the reduced expression: its variables,
+                # parameters, nodes and shared temporaries, in name order
+                reduced = sharing.reduced_F[eqn_name]
+                stmts, temps = [], sharing.locals_F[eqn_name]
+                args = [symbols(v, real=True) for v in SharedNodes.kernel_names(reduced, temps)]
+            else:
+                args = [symbols(v, real=True) for v in eqn.SYMBOLS.keys()]
+                stmts, (rhs,) = intermediate_statements([eqn.RHS], reserved=eqn.SYMBOLS.keys())
+                temps, reduced = cse_statements(rhs) if cse else ([], rhs)
             fp = FunctionPrototype(real, f'inner_F{count}', args)
-            body = [Return(eqn.RHS)]
+            body = [*print_definitions(stmts, cse), *temps, Return(reduced)]
             fd = FunctionDefinition.from_FunctionPrototype(fp, body)
             _doc = f"{eqn_name}{format_source(getattr(eqn, 'source', None))}"
             code_blocks.append(_with_docstring(
@@ -1490,7 +1675,10 @@ def print_sub_inner_F(EQNs: Dict[str, Eqn]):
                 ordered_args.append(symbols(ph.name, real=True))
 
         fp = FunctionPrototype(real, f'inner_F{count}', ordered_args)
-        body = [Return(new_rhs)]
+        # ``precompute_info`` keeps ``new_rhs`` whole: the placeholder
+        # classification reads its free symbols
+        temps, reduced = cse_statements(new_rhs) if cse else ([], new_rhs)
+        body = [*temps, Return(reduced)]
         fd = FunctionDefinition.from_FunctionPrototype(fp, body)
         _doc = f"{eqn_name}{format_source(getattr(eqn, 'source', None))}"
         code_blocks.append(_with_docstring(

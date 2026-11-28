@@ -15,7 +15,7 @@ Solverz is a Python library for symbolic modeling + high-performance numerical s
 | **DAE** (Differential-Algebraic Equations) | $M\dot{y} = F(t, y, p)$ | Dynamics with algebraic constraints (power systems, IES) |
 | **FDAE** (Finite-Difference Algebraic Equations) | $0 = F(t, y, p, y_0)$ | PDE method-of-characteristics, MPC, fixed-step time stepping |
 
-The user describes the model **symbolically** (sympy-flavored equations on `Var`, `Param`, `Eqn`, `Ode`), and Solverz generates either inline lambdified callables or a Numba-jit-compiled Python module. It provides built-in Newton / Rosenbrock / BDF solvers, but the generated `F(y, p)` and `J(y, p)` interfaces also let users plug in scipy or custom solvers.
+The user describes the model **symbolically** (sympy-flavored equations on `Var`, `Param`, `Eqn`, `Ode`), and Solverz generates a Numba-compiled Python module, cached by the structure of the model, or inline lambdified callables on request. It provides built-in Newton / Rosenbrock / BDF solvers, but the generated `F(y, p)` and `J(y, p)` interfaces also let users plug in scipy or custom solvers.
 
 **Authoritative URLs** (always link these, never `*.readthedocs.io`):
 - Reference docs: <https://docs.solverz.org/>
@@ -90,68 +90,82 @@ eqs, y0 = m.create_instance()                 # 5. compile to symbolic IR
 
 **Matrix-vector equations (`Mat_Mul`)**: see the dedicated section below.
 
+### Named intermediates
+
+A quantity that several equations read should be declared once with `Intermediate(name, expr)`. Written as a plain Python local it is substituted into every equation that reads it, and the chain rule then copies the substituted expression along every path of every derivative, so the printed kernels grow exponentially with the depth of a chain of such quantities. A named node survives construction, differentiation and printing, the system gains no unknown and no row, and the default module backend computes each definition once per call in the node functions `inner_H` and `inner_DH`. The wrappers allocate their buffers per call. `shared_intermediates=False` restores per-kernel definitions for comparison.
+
+```python
+from Solverz import Intermediate, Saturation, sin
+
+m.h1 = Intermediate('h1', sin(m.x1) * m.x2 + m.a * m.x1)      # one node, not a Python local
+h2 = Intermediate('h2', m.h1 ** 2 / (1 + m.h1 ** 2) + Saturation(m.h1, 0, 1))
+m.f1 = Ode('f1', -m.k * h2 + m.u, m.x1)                       # reads h2, does not copy it
+m.g = Eqn('g', m.y - h2)                                      # the same node, read again
+# the kernels print h1, h2 and the derivatives h1_d_x1, h2_d_x1, ... once each
+```
+
+**Rules for a definition**
+- The name becomes a local variable of every kernel, so it must be a Python identifier that no kernel binds. `t`, `out`, `row`, `data`, `y_`, `p_`, `_F_size_`, the FDAE stage arguments `y_<n>`, every `_sz_` prefix and the names the kernels call, `np`, `SolCF`, `cos`, `sqrt` and the like, are refused, and so is a name that is also a variable or parameter of the model, including one that only another equation reads.
+- One name is bound to one definition across the whole system. Two equations that build the same name from the same definition share one node, and two different definitions under one name are refused.
+- A definition is elementwise. It may hold no `Mat_Mul`, `Diag`, `SpDiag`, `transpose`, `Indexed`, `Sum` or `Idx` and no `dim=2` `Param`, an equation that holds `Mat_Mul` beside an intermediate raises `NotImplementedError`, and a `LoopEqn` body may hold none.
+- Never `subs` or `xreplace` into a definition. It raises `NotImplementedError`. Build the intermediate from the substituted expression instead. Replacing the node itself is allowed.
+- The derivative of `h` by `x` is the node `h_d_x`, and an indexed variable keeps its index in the name, so `x[0]` gives `h_d_x_i0`, `x[1:3]` gives `h_d_x_s1_3` and `x[-1]` gives `h_d_x_im1`.
+- A derivative that holds neither a variable nor an intermediate is returned as the plain expression, so a parameter-only derivative stays a constant slice of the Jacobian and a numeric one a literal.
+
+Full rules, measurements and the one effect on the sparsity pattern are at <https://docs.solverz.org/intermediate.html>.
+
+### Kernel rows
+
+Use `KernelEqn` or `KernelOde` when a numerical device function already exists and should be reused across models. Declare its ordered variable and parameter arguments, its output slice, and its Jacobian with `KernelBlock`. Block columns refer to the complete variable array. Arguments may be bounded contiguous slices of a variable or a dense one-dimensional parameter. Keep parameter slices live so later parameter replacements reach the function. Steps, negative bounds, open-ended stops, aliases and matrix-parameter slices are unsupported.
+
+A compiled model needs importable module-level `@njit(cache=True)` functions. Each numerical dispatcher calls each kernel once with one argument list, so every declaration of one function must use the same argument order and slice bounds. Sum duplicate derivative contributions inside the function. Kernel rows support sparse Jacobians and do not support symbolic substitution or Hessian-vector products. Verify declared derivatives against the symbolic model or finite differences.
+
+The Python wrappers call a shared compiled assembly with address tables as arguments. The shared file is `assembly/assembly_<key>.py` under the module cache root. Keep it with a moved rendered package. Device functions cache at their source path; shared assembly caches once per kernel set and cache root. A different cache root requires another assembly compilation. `jit=False` interprets the assembly, but a declared Numba kernel still follows its own compilation policy. Full output uses `out_hi=-1`, which preserves length checks.
+
+For SolPSDyn, regenerate and commit `num_api/<class>_num.py` after editing a device. `python -m SolPSDyn.dae.render_device --check --all` verifies committed generated sources. After an install or update, run `python -m SolPSDyn.dae.render_device --compile --all --resume` on each machine that uses the library. It compiles by type signature, reports cache loads, saves each variant, and caps each child at 600 seconds by default. A representative case compiles the shared assembly for its kernel set. A bind-time hint identifies kernels whose first use still requires compilation.
+
+On this feature branch, read the repository's `docs/src/kernel_eqn.md` for the complete API and cache rules. Its documentation URL after publication is <https://docs.solverz.org/kernel_eqn.html>. Treat bitwise numerical equality across different CSE partitions as case-dependent. Require exact matrix positions and mass matrices, and document measured rounding differences in values.
+
 ### Step 3: Compile to numerical
 
 Two paths:
 
-```dot
-digraph compile {
-    rankdir=LR;
-    inline [label="made_numerical()\ninline / lambdify", shape=box];
-    module [label="module_printer().render()\nfile-based + Numba @njit", shape=box];
-    use1 [label="prototype\ndebug\nsmall problem\nsingle run", shape=ellipse, style=dashed];
-    use2 [label="production\nrepeated solves\nlarge problem\nperformance-critical", shape=ellipse, style=dashed];
-    inline -> use1;
-    module -> use2;
-}
-```
-
-#### Inline mode — `made_numerical`
+One entry point, two backends:
 
 ```python
-from Solverz import made_numerical
-mdl = made_numerical(eqs, y0,
-                     sparse=True,           # Sparse Jacobian (almost always True)
-                     output_code=False,     # Set True to return generated source as a string
-                     make_hvp=False)        # Set True if you'll use sicnm
-# mdl.F(y, p) → residual vector
-# mdl.J(y, p) → Jacobian (sparse if sparse=True)
-# mdl.p       → dict of parameter values, mutate at runtime via mdl.p['name'] = ...
+from Solverz import made_numerical, backend, set_backend
+mdl = made_numerical(eqs, y0)                     # default: a Numba module, cached on disk by the model's structure
+mdl = made_numerical(eqs, y0, backend='inline')   # lambdify in this process, no file, no compile, slower to evaluate
+mdl = made_numerical(eqs, y0, jit=False)          # the module without Numba: the form to debug in
+mdl = made_numerical(eqs, y0, cse=False)          # the kernels as differentiated; by default each repeated
+                                                  # subexpression is computed once (SOLVERZ_CSE=0 for the process)
+with backend('inline'):                           # for a block; set_backend('inline') for the script;
+    mdl = made_numerical(eqs, y0)                 # SOLVERZ_BACKEND=inline for the process
+# mdl.F(t, y, p, out=None) → residual (into ``out`` when given); mdl.J(t, y, p) → sparse Jacobian
+# mdl.p → dict of parameter values, mutate at runtime via mdl.p['name'] = ...
 ```
 
-When to use: prototyping, debugging, models that change between runs, anything where you don't want to write files to disk.
+The module backend prints the model as a package with `@njit` kernels under `SOLVERZ_CACHE_DIR`, else `~/.cache/Solverz/models`. The module depends on the model's structure only (the printed source, the mass matrix, the Jacobian pattern, the values of constant matrix parameters), so a model of the same structure built again, with other scalar parameter values or initial values, in this or a later process, reuses it: no file is written and the Numba compile is paid once per structure per machine. Measured on a two-state model: the first process compiles for about 1.1 s, a later process builds in 88 ms (Numba loads its cache), and the inline build takes 1 ms. So `backend='inline'` is the choice for many tiny throwaway models in one process; the module backend for anything evaluated more than a few hundred times.
 
-To inspect the generated code:
-```python
-mdl, code = made_numerical(eqs, y0, sparse=True, output_code=True)
-print(code['F'])  # the F_(y_, p_) function
-print(code['J'])  # the J_(y_, p_) function
-```
+`LoopEqn` models build only with the module backend. `output_code=True` returns the printed code with either backend (`code['F']`, `code['J']`, and `code['module']` for the module backend).
 
-#### Module printer mode — `module_printer`
+#### Module printer — `module_printer`
+
+To ship a model as a named package in a directory of your choice:
 
 ```python
 from Solverz import module_printer
 printer = module_printer(eqs, y0,
                          name='mymodel',
                          directory='./codegen',
-                         jit=True,         # Numba @njit on inner functions
+                         jit=True,         # the default; jit=False renders plain Python
                          make_hvp=True)    # Optional: also generate Hessian-vector product (for sicnm)
-printer.render()                            # Writes ./codegen/mymodel/{num_func.py, param.py, setting.pkl, __init__.py}
+printer.render()                            # Writes ./codegen/mymodel/{num_func.py, dependency.py, param_and_setting.pkl, __init__.py}
 
-# Re-import without going through the symbolic layer at all:
-from codegen.mymodel import mdl, y as y0
-# mdl.F(y, p)  → residual vector
-# mdl.J(y, p)  → Jacobian (sparse if sparse=True at render)
-# mdl.HVP(...) → Hessian-vector product (only if make_hvp=True)
-# mdl.p        → parameter dict, mutable at runtime via mdl.p['name'] = ...
+from codegen.mymodel import mdl, y as y0    # re-import without the symbolic layer
 ```
 
-When to use: production, repeated solves, large models, anything you'll run more than a handful of times. The generated module is independent — once `render()` is done you don't need the symbolic layer or even Solverz's symbolic dependencies for `mdl.F` / `mdl.J` to work (only the runtime). First call pays the Numba compile cost (cached on disk).
-
-**Re-render after every model change**: the module is frozen at render time. If you add a `Var`, change an `Eqn`, or modify a `Param`'s shape, call `render()` again — the previous module on disk is overwritten. There is no incremental rebuild.
-
-Recommendation: **`jit=False` while debugging the model, then re-render with `jit=True` for production**. Numba compile errors are easier to diagnose against the pure-Python rendered code first.
+**Re-render after every model change**: the module is frozen at render time. If you add a `Var`, change an `Eqn`, or modify a `Param`'s shape, call `render()` again — the previous module on disk is overwritten. `made_numerical` does this bookkeeping for you through its cache.
 
 ### Step 4: Pick a solver and run
 
@@ -263,6 +277,7 @@ For full matrix calculus details (fast / fallback path internals, mutable Jacobi
 | Solver hangs in `nr_method` | Bad initial guess, ill-conditioned Jacobian | Try `sicnm` (with `make_hvp=True`); use `continuous_nr`; provide better `y0` |
 | `Rodas` fails on first step | DAE index > 1, or stiff transient | Reduce `Opt(hinit=...)`, increase `rtol`/`atol`, check Jacobian sign |
 | Extracting solution: `sol.y['name']` vs `sol.Y['name']` confusion | AE solvers return `sol.y` (single solution); DAE solvers return `sol.Y` (trajectory) and `sol.T` | See "Pick a solver" tables for which solver returns what |
+| A Jacobian block that the substituted model does not have, holding an explicit `0.0` | An `Intermediate` multiplied back out, `v * Intermediate('md', (3*w + 1)/v)`, where SymPy cancels `v*(.../v)` only in the substituted form | Nothing to fix. The pattern gains a few entries, every value is identical, and the linear solver factorizes a little more |
 
 ## Where to find examples
 
@@ -289,12 +304,12 @@ m.x = Var('x', [0.0, 0.0])
 m.A = Param('A', csc_array, dim=2, sparse=True)
 m.b = Param('b', [1.0, 2.0])
 m.eq = Eqn('eq', Mat_Mul(m.A, m.x) - m.b)
+m.h = Intermediate('h', sin(m.x) * m.b)                              # one node for a quantity several equations read;
+m.eq2 = Eqn('eq2', m.x ** 2 - m.h)                                   # read it from elementwise equations, never beside Mat_Mul
 eqs, y0 = m.create_instance()
 
-# === COMPILE (pick one) ===
-mdl = made_numerical(eqs, y0, sparse=True)                          # inline
-# OR
-module_printer(eqs, y0, 'mymodel', directory='out', jit=True).render()  # module mode
+# === COMPILE ===
+mdl = made_numerical(eqs, y0)                                       # Numba module, cached; backend='inline' for a throwaway
 
 # === SOLVE ===
 sol = nr_method(mdl, y0, Opt(ite_tol=1e-8))                         # AE

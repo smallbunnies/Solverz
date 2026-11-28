@@ -177,7 +177,7 @@ derived by Solverz, which are optimized for efficient simulation.
 Specifically, Solverz prints all the symbolic expressions to well-organized python functions based on mature 
 libraries such as numpy, scipy and numba. 
 
-To derive numerical functions, just use the `made_numerical` function as follows.
+To derive numerical functions, use `made_numerical`. By default it prints the model as a Python module whose kernels Numba compiles, keeps that module on disk, and returns the numerical object; the section on the module printer below says what that costs and how to switch it off.
 We have equation 
 $0=x-t\sin(\pi x)-x_1,$
 where $x$ is the known variabe, $t$ and $x_1$ are parameters.
@@ -273,7 +273,23 @@ It is suggested not to derive dense Jacobians because the decomposition and stor
 However, Solverz still provides both sparse and dense Jacobian options. 
 One can speficy whether to derive sparse Jacobian by setting the `sparse` argument in `made_numerical()`.
 ### The Module Printer
-To model very complex systems can be slow. If one wants to avoid the repeated derivations of symbolic and numerical equations, a good way is to render an independent python module for your simulation model using `module_printer`.
+`made_numerical` has two backends. `'module'`, the default, prints the model as a Python module with Numba kernels and keeps it in a cache directory, `SOLVERZ_CACHE_DIR` if that variable is set and `~/.cache/Solverz/models` otherwise. The module depends only on the structure of the model, namely the printed source, the mass matrix, the sparsity pattern of the Jacobian and the values of its constant matrix parameters, so a model with the same structure, built again with other scalar parameter values or other initial values, in this process or a later one, reuses the module and pays no compile. The first build of a structure compiles it, which takes seconds for a small model and minutes for a large one. `'inline'` compiles the printed code in the running process instead, with no file and no Numba compile, and evaluates more slowly. The backend can be chosen per call, for a block, or for the rest of the script:
+```python
+from Solverz import made_numerical, backend, set_backend
+
+dae = made_numerical(sdae, y0)                    # the module backend, cached
+dae = made_numerical(sdae, y0, backend='inline')  # this call only
+with backend('inline'):                           # this block only
+    dae = made_numerical(sdae, y0)
+set_backend('inline')                             # the rest of the script
+```
+The environment variable `SOLVERZ_BACKEND` sets the default for a whole process. `made_numerical(sdae, y0, jit=False)` renders the module without Numba, which is the form to debug in.
+
+Both backends compute each repeated subexpression of a kernel once. `sympy.cse` names every subtree that occurs more than once in an expression, and the printed function computes it into a temporary `_sz_cse_<n>` ahead of the statement that uses it, so a Jacobian kernel that repeats a substituted intermediate quantity along every chain-rule path prints once per subtree instead of once per path. The operations are the same, so the values agree with the plain printing to rounding, though not always to the bit, since a sum may be accumulated in another order. `made_numerical(sdae, y0, cse=False)` prints the expressions as they were differentiated, for instance to compare with a module rendered before, and `SOLVERZ_CSE=0` does so for a whole process; `module_printer` takes the same keyword.
+
+A quantity that a model uses in several equations can be declared once as `Intermediate(name, expr)` instead of being written as a Python local and substituted into each of them. The differentiation then keeps it as one node, so a derivative reads the named quantity and its named derivative rather than a copy of the whole expression per chain-rule path, and every kernel prints the definitions it needs once, in dependency order, ahead of its `return`. See {ref}`Named Intermediates <intermediate>` for the rules a definition must satisfy, for the measurements of the printed text and of the differentiation time, and for the one effect on the sparsity pattern.
+
+If one wants the module as a named package to import from a script, for instance to ship a simulation model, `module_printer` renders it to a directory of one's choice.
 An illustrative example is
 ```python
 from Solverz import Model, Var, Ode, Opt, made_numerical, Rodas4, module_printer
@@ -305,12 +321,11 @@ To resolve this, Solverz uses [Numba](https://numba.pydata.org/) to accelerate y
 compilation. Specifically, Numba translates Python functions to optimized machine code at runtime using the 
 industry-standard LLVM compiler library. Numba-compiled numerical algorithms in Python can approach the speeds of C or FORTRAN.
 
-If one wants to take advantage of the dynamic compilation, just set the `jit` arg in `module_printer` to be `True`. 
-Then the models will be compiled at the first time of function evaluation. 
+Both `made_numerical` and `module_printer` compile the model with Numba by default, `jit=True`; set `jit=False` to render plain Python instead. 
+The models are compiled at the first time of function evaluation. 
 Though the compilation time of complex models can be of several minutes, the largest measured in [#134](https://github.com/smallbunnies/Solverz/issues/134) being about six minutes for a model that renders 1\,230 kernels, the compilation results are cached locally. 
 Hence, the model should be compiled only once. 
 It is recommended to first set `jit=False` to debug the models and then perform dynamic compilation.
-Currently, dynamic compilation is not supported in `made_numerical`.
 ## Solvers
 Solverz provides basic solvers for the solutions of AE, FDAE and DAE. 
 We are working hard on implementing more mature solvers. Please feel free to contact us if you have any good idea~

@@ -12,6 +12,7 @@ from sympy.functions.special.tensor_functions import KroneckerDelta
 from Solverz.sym_algebra.symbols import iVar, Para, IdxVar, idx, IdxPara, iAliasVar, IdxAliasVar
 from Solverz.variable.ssymbol import Var
 from Solverz.sym_algebra.functions import Mat_Mul, Slice
+from Solverz.sym_algebra.intermediate import all_intermediates, direct_children, intermediate_statements
 from Solverz.sym_algebra.matrix_calculus import MixedEquationDiff
 from Solverz.num_api.module_parser import modules
 from Solverz.variable.ssymbol import sSym2Sym
@@ -43,6 +44,8 @@ class Eqn:
     """
     The Equation object
     """
+    #: the ``Intermediate`` nodes of the RHS, each once, in dependency order
+    intermediates: tuple = ()
 
     def __init__(self,
                  name: str,
@@ -53,12 +56,19 @@ class Eqn:
         self.LHS = 0
         self.RHS = sympify(sSym2Sym(eqn))
         self.SYMBOLS: Dict[str, Symbol] = self.obtain_symbols()
+        self.intermediates = self.obtain_intermediates()
 
         # if the eqn has Mat_Mul, then label it as mixed-matrix-vector equation
         if self.expr.has(Mat_Mul):
             self.mixed_matrix_vector = True
         else:
             self.mixed_matrix_vector = False
+        if self.mixed_matrix_vector and self.intermediates:
+            # the matrix calculus walks the tree and cannot see into an atom
+            raise NotImplementedError(
+                f"Equation {self.name!r} holds Mat_Mul and the intermediate(s) "
+                f"{[n.name for n in self.intermediates]}; an Intermediate cannot be used "
+                f"in a matrix-vector equation")
 
         self.NUM_EQN: Callable = self.lambdify()
         self.derivatives: Dict[str, EqnDiff] = dict()
@@ -81,8 +91,39 @@ class Eqn:
         sorted_dict = {key: temp_dict[key] for key in sorted(temp_dict)}
         return sorted_dict
 
+    def obtain_intermediates(self) -> tuple:
+        """The intermediates of the RHS, each once, in dependency order.
+
+        A name is the local variable of the kernel, so it can name neither a
+        symbol of the equation nor two definitions.
+        """
+        nodes = all_intermediates([self.RHS])
+        if not nodes:
+            return ()
+        by_name = {}
+        for node in nodes:
+            if node.name in by_name:
+                raise ValueError(
+                    f"Intermediate {node.name!r} is bound to two definitions in equation "
+                    f"{self.name!r}: {by_name[node.name].expr} and {node.expr}")
+            by_name[node.name] = node
+        clash = sorted(set(by_name) & set(self.SYMBOLS))
+        if clash:
+            raise ValueError(
+                f"Intermediate name(s) {clash} in equation {self.name!r} are also names of "
+                f"its variables or parameters")
+        return tuple(nodes)
+
     def lambdify(self) -> Callable:
-        return splambdify(self.SYMBOLS.values(), self.RHS, modules)
+        if not self.intermediates:
+            return splambdify(self.SYMBOLS.values(), self.RHS, modules)
+        # Each definition is printed once ahead of the return, through the
+        # ``cse`` hook of ``sympy.lambdify``. Without it lambdify binds the
+        # name of every Symbol atom of the expression to the atom itself,
+        # and the function returns an object array.
+        stmts, (reduced,) = intermediate_statements([self.RHS], reserved=self.SYMBOLS.keys())
+        pairs = [(st.lhs, st.rhs) for st in stmts]
+        return splambdify(self.SYMBOLS.values(), reduced, modules, cse=lambda e: (pairs, e))
 
     def eval(self, *args: Union[np.ndarray]) -> np.ndarray:
         return self.NUM_EQN(*args)
@@ -1145,6 +1186,13 @@ class LoopEqn(Eqn):
                 n_outer = tagged.size
         if body is None:
             raise ValueError("LoopEqn: body is required")
+        if isinstance(body, sp.Basic) and direct_children(body):
+            # the body rewriter finds the indexed variables by walking the
+            # tree, which stops at an atom
+            raise NotImplementedError(
+                f"LoopEqn {name!r}: the body holds the intermediate(s) "
+                f"{sorted(n.name for n in direct_children(body))}; an Intermediate "
+                f"cannot be used inside a LoopEqn body")
         if not isinstance(outer_index, sp.Idx):
             raise TypeError(
                 f"outer_index must be a sympy.Idx, got {type(outer_index).__name__}"
@@ -2003,6 +2051,10 @@ def _translate_loop_body(expr) -> str:
         # both the body (scalar Param element access) and the
         # sparse-walker inner loop.
         return str(int(expr))
+    if expr is sp.oo:
+        return 'np.inf'
+    if expr is -sp.oo:
+        return '-np.inf'
     if isinstance(expr, (sp.Float, sp.Rational)):
         return str(float(expr))
     if isinstance(expr, int):
@@ -2350,6 +2402,10 @@ def _translate_loop_body_njit(expr, state) -> str:
         # both the body (scalar Param element access) and the
         # sparse-walker inner loop.
         return str(int(expr))
+    if expr is sp.oo:
+        return 'np.inf'
+    if expr is -sp.oo:
+        return '-np.inf'
     if isinstance(expr, (sp.Float, sp.Rational)):
         return str(float(expr))
     if isinstance(expr, int):

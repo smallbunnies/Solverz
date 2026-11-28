@@ -15,6 +15,8 @@ from scipy.sparse import sparray, csc_array
 from numbers import Number
 
 from Solverz.equation.eqn import Eqn, LoopEqn
+from Solverz.equation.kernel_eqn import (KernelEqn, gather as kernel_gather,
+                                          output_name as kernel_output, argument_expression)
 from Solverz.equation.equations import Equations as SymEquations, FDAE as SymFDAE, DAE as SymDAE, AE as SymAE
 from Solverz.equation.jac import JacBlock, Jac
 from Solverz.equation.hvp import Hvp
@@ -24,6 +26,8 @@ from Solverz.sym_algebra.functions import *
 from Solverz.utilities.address import Address
 from Solverz.utilities.type_checker import is_number
 from Solverz.num_api.num_eqn import nAE, nFDAE, nDAE
+from Solverz.code_printer.python.cse import cse_statements, shared_cse_statements
+from Solverz.sym_algebra.intermediate import intermediate_statements, symbol_names
 
 
 # %%
@@ -301,12 +305,84 @@ def extract_matmuls(expr):
     return new_expr, matmul_list
 
 
+def with_docstring(func_src: str, doc: str) -> str:
+    """Insert ``doc`` as a one-line docstring immediately after the
+    ``def …:`` line of a rendered function-source string.
+
+    ``func_src`` is the text of a single function whose first ``def``
+    line ends with ``:``. ``doc`` is sanitised to one physical line
+    (collapsed whitespace, no triple quotes). Returns ``func_src``
+    unchanged when ``doc`` is empty. Works uniformly for the AST-rendered
+    (pycode) F/J functions and the string-rendered LoopEqn / loop-jac
+    kernels because all of them start with a ``def`` line.
+    """
+    if not doc:
+        return func_src
+    # Collapse to one line, neutralise embedded triple-quotes, and drop a
+    # trailing '"' or '\\' that would otherwise escape/extend the closing
+    # triple-quote and produce uncompilable source.
+    doc = ' '.join(doc.split()).replace('"""', "'''").rstrip('"\\')
+    lines = func_src.split('\n')
+    for i, ln in enumerate(lines):
+        stripped = ln.lstrip()
+        if stripped.startswith('def ') and ln.rstrip().endswith(':'):
+            indent = ' ' * (len(ln) - len(stripped) + 4)
+            lines.insert(i + 1, f'{indent}"""{doc}"""')
+            break
+    return '\n'.join(lines)
+
+
+def print_definitions(stmts, cse=True):
+    """The assignments of the intermediate definitions ``stmts``, each
+    preceded by the temporaries of its own repeated subexpressions when
+    ``cse``, named from ``_sz_cse_0`` again for every statement, so that a
+    definition prints the same text in every kernel and in both printers
+    and is accumulated in the same order."""
+    declaration = []
+    for st in stmts:
+        temps, rhs = cse_statements(st.rhs) if cse else ([], st.rhs)
+        declaration.extend(temps)
+        declaration.append(Assignment(st.lhs, rhs))
+    return declaration
+
+
+def kernel_call_statement(name: str, arg_names) -> Assignment:
+    """``_sz_out_<name> = <name>(<args>)``: the one call of a kernel per
+    dispatcher call, whose output the rows or blocks that read it slice, see
+    ``kernel_eqn.py``."""
+    return Assignment(iVar(kernel_output(name), internal_use=True),
+                      FunctionCall(name, [argument_expression(nm) for nm in arg_names]))
+
+
 def print_eqn_assignment(EQNs: Dict[str, Eqn],
                          EqnAddr: Address,
-                         module_printer=False):
+                         module_printer=False,
+                         cse=True):
     _F_ = iVar('_F_', internal_use=True)
     eqn_declaration = []
     count = 0
+    reduced = {}
+    locals_ = {}
+    called = set()
+    if not module_printer:
+        # the inline F_ is one function: the definitions every equation
+        # needs are printed once, ahead of the first residual assignment;
+        # a kernel row holds no expression
+        plain = [name for name, eqn in EQNs.items() if not isinstance(eqn, (LoopEqn, KernelEqn))]
+        reserved = set().union(*[set(EQNs[name].SYMBOLS) for name in plain]) if plain else set()
+        stmts, exprs = intermediate_statements([EQNs[name].RHS for name in plain], reserved=reserved)
+        reduced = dict(zip(plain, exprs))
+        eqn_declaration.extend(print_definitions(stmts, cse))
+        # then the subtrees two or more equations repeat, computed once;
+        # the equations of the module's kernels, so a Mat_Mul equation,
+        # whose kernel holds placeholders, takes no part: a subtree it
+        # shares with a plain equation is computed twice, on both backends
+        if cse:
+            keys = [name for name in plain if not EQNs[name].mixed_matrix_vector]
+            shared, locs, red = shared_cse_statements([reduced[name] for name in keys])
+            eqn_declaration.extend(shared)
+            reduced.update(zip(keys, red))
+            locals_ = dict(zip(keys, locs))
     for eqn_name in EQNs.keys():
         eqn_address = EqnAddr[eqn_name]
         eqn = EQNs[eqn_name]
@@ -326,6 +402,13 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
             # numba cannot handle. For non-LoopEqn equations and dense
             # LoopEqns, this is a no-op (``njit_arg_names`` falls back
             # to all SYMBOLS).
+            if isinstance(eqn, KernelEqn):
+                # a kernel row prints nothing in the module form, as in
+                # ``print_eqn_assignment_with_precompute``: the shared
+                # assembly the wrapper calls writes it, see
+                # ``Solverz/code_printer/assembly.py``
+                count = count + 1
+                continue
             if isinstance(eqn, LoopEqn):
                 call_args = ([eqn.SYMBOLS[nm] for nm in eqn.njit_arg_names()]
                              + [symbols(w, real=True) for w in eqn.walker_arg_names()]
@@ -350,8 +433,27 @@ def print_eqn_assignment(EQNs: Dict[str, Eqn],
                     FunctionCall(f'_sz_loop_{eqn_name}',
                                  list(eqn.SYMBOLS.values()))
                 ))
+            elif isinstance(eqn, KernelEqn):
+                # the kernel is called once, at the first row that reads
+                # it, and every row takes its slice of the output; the
+                # name resolves through the namespace of ``made_numerical``
+                if eqn.kernel_name not in called:
+                    eqn_declaration.append(kernel_call_statement(eqn.kernel_name, eqn.SYMBOLS))
+                    called.add(eqn.kernel_name)
+                eqn_declaration.append(Assignment(_F_[eqn_address],
+                                                  kernel_gather(eqn.kernel_name, eqn.index)))
             else:
-                eqn_declaration.append(Assignment(_F_[eqn_address], eqn.RHS))
+                # a fresh supply of temporaries per equation, so that each
+                # equation prints the text of its module kernel: the printer
+                # orders the terms of a sum by name, and a sum accumulated
+                # in another order is another number
+                rhs = reduced[eqn_name]
+                if eqn_name in locals_:
+                    temps = locals_[eqn_name]
+                else:
+                    temps, rhs = cse_statements(rhs) if cse else ([], rhs)
+                eqn_declaration.extend(temps)
+                eqn_declaration.append(Assignment(_F_[eqn_address], rhs))
     return eqn_declaration
 
 
