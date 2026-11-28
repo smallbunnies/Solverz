@@ -3,26 +3,26 @@
 ``made_numerical(eqs, y)`` returns an ``nAE``, ``nFDAE`` or ``nDAE`` either
 way; the ``backend`` decides how its ``F`` and ``J`` are made.
 
-``'module'``, the default, prints the model as a Python module whose kernels
-Numba compiles, and keeps the module on disk. The module depends only on
-the STRUCTURE of the model: the printed source, the mass matrix, the
-sparsity pattern of the Jacobian, the index arrays of its matrix blocks,
-and the Jacobian entries the generated ``J_`` never rewrites, which are the
-values of the constant matrix parameters. A model with that structure, met
-again in this or a later process, whatever its scalar parameter values or
-initial values, reuses the module without writing a file, so the Numba
-compile is paid once per structure; the parameters of the instance at hand
-are the ones the returned object carries. Rewriting the files would make
-Numba compile again, since its cache is keyed on the file.
+``'inline'``, the default, compiles the printed code in the running process,
+which takes no file and no Numba compile and evaluates more slowly.
+
+``'module'`` prints the model as a Python module whose kernels Numba compiles,
+and keeps the module on disk. The module depends only on the STRUCTURE of the
+model: the printed source, the mass matrix, the sparsity pattern of the
+Jacobian, the index arrays of its matrix blocks, and the Jacobian entries the
+generated ``J_`` never rewrites, which are the values of the constant matrix
+parameters. A model with that structure, met again in this or a later process,
+whatever its scalar parameter values or initial values, reuses the module
+without writing a file, so the Numba compile is paid once per structure; the
+parameters of the instance at hand are the ones the returned object carries.
+Rewriting the files would make Numba compile again, since its cache is keyed
+on the file.
 
 The kernel rows and blocks of a model, see ``Solverz/equation/kernel_eqn.py``,
 are assembled by a pair of functions shared by every module that calls the
 same kernels, written once beside the module directories and compiled once
 per machine, see ``Solverz/code_printer/assembly.py``; a module whose rows
 are all kernel rows compiles nothing of its own.
-
-``'inline'`` compiles the printed code in the running process, which takes
-no file and no Numba compile and evaluates more slowly.
 """
 import hashlib
 import importlib.util
@@ -67,7 +67,7 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
     make_hvp : bool
         Also print the Hessian-vector product.
     backend : {'module', 'inline'} or None
-        ``None`` takes the global selection, ``'module'`` by default; see
+        ``None`` takes the global selection, ``'inline'`` by default; see
         ``set_backend`` and the ``backend`` context manager.
     name : str or None
         The module name, a Python identifier; the model's name, else

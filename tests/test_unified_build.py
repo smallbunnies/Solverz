@@ -1,5 +1,5 @@
-"""``made_numerical`` builds a Numba module by default and caches it by the
-structure of the model; ``backend='inline'`` is the in-process build.
+"""``made_numerical`` builds inline by default; ``backend='module'`` builds
+a Numba module and caches it by the structure of the model.
 
 A module depends on the structure of a model only, so a model with the same
 structure reuses it, whatever its scalar parameter values or initial values,
@@ -48,26 +48,41 @@ def dirs(root):
 
 def stamps(location):
     files = sorted(glob.glob(os.path.join(location, '*.py'))
-                   + glob.glob(os.path.join(location, '__pycache__', '*')))
+                   + glob.glob(os.path.join(location, '*.txt')))
     return {f: os.path.getmtime(f) for f in files}
 
 
-def test_default_backend_is_module_and_returns_a_working_model(tmp_path):
+def _numba_cache_files(dispatcher):
+    cache = getattr(dispatcher, '_cache', None)
+    if cache is None:
+        return []
+    cache_path = getattr(cache, '_cache_path', None)
+    if not cache_path or not os.path.isdir(cache_path):
+        return []
+    return sorted(glob.glob(os.path.join(cache_path, '*.nbi'))
+                  + glob.glob(os.path.join(cache_path, '*.nbc')))
+
+
+def test_default_backend_is_inline_and_module_backend_returns_a_working_model(tmp_path):
+    assert get_backend() == 'inline'
+    inline = made_numerical(*decay(0.5))
+    assert not hasattr(inline, 'module')
     with backend('module'):
         dae = made_numerical(*decay(0.5), directory=str(tmp_path))
     assert hasattr(dae, 'module'), 'the module backend hands back the imported module'
     assert dirs(str(tmp_path)) == [os.path.basename(os.path.dirname(dae.module.__file__))]
     y = np.array([1.0, 2.0])
+    np.testing.assert_allclose(inline.F(0.0, y, inline.p), -0.5 * y + np.sin(y))
     np.testing.assert_allclose(dae.F(0.0, y, dae.p), -0.5 * y + np.sin(y))
 
 
 def test_same_structure_is_a_hit_that_writes_nothing_and_carries_its_own_parameters(tmp_path):
     root = str(tmp_path)
-    a = made_numerical(*decay(0.5), directory=root)
+    a = made_numerical(*decay(0.5), backend='module', directory=root)
     location = os.path.dirname(a.module.__file__)
     before = stamps(location)
-    assert any('__pycache__' in f for f in before), 'Numba wrote its cache on the first build'
-    b = made_numerical(*decay(0.7, x0=(3.0, 4.0)), directory=root)
+    assert _numba_cache_files(a.module.num_func.inner_F), 'Numba wrote its cache on the first build'
+    b = made_numerical(*decay(0.7, x0=(3.0, 4.0)), backend='module', directory=root)
     assert dirs(root) == [os.path.basename(location)], 'other values, same structure, same module'
     assert stamps(location) == before, 'a hit rewrites no file, so the Numba cache stays valid'
     assert a.F is b.F and a.p is not b.p
@@ -120,7 +135,7 @@ def test_backend_is_chosen_per_call_per_block_or_for_the_script(tmp_path):
 def test_inline_and_module_builds_agree_bit_for_bit(tmp_path):
     sdae, y0 = decay(0.5)
     a = made_numerical(sdae, y0, backend='inline')
-    b = made_numerical(sdae, y0, directory=str(tmp_path))
+    b = made_numerical(sdae, y0, backend='module', directory=str(tmp_path))
     y = np.array([0.3, -1.2])
     np.testing.assert_array_equal(np.asarray(a.F(0.0, y, a.p)), np.asarray(b.F(0.0, y, b.p)))
     np.testing.assert_array_equal(a.J(0.0, y, a.p).toarray(), b.J(0.0, y, b.p).toarray())
@@ -128,10 +143,10 @@ def test_inline_and_module_builds_agree_bit_for_bit(tmp_path):
 
 def test_constant_matrix_parameter_values_are_part_of_the_module(tmp_path):
     root = str(tmp_path)
-    a = made_numerical(*linear([[1, 3], [-1, 2]], [0.5, 1.0]), directory=root)
-    b = made_numerical(*linear([[1, 3], [-1, 2]], [2.5, -1.0]), directory=root)
+    a = made_numerical(*linear([[1, 3], [-1, 2]], [0.5, 1.0]), backend='module', directory=root)
+    b = made_numerical(*linear([[1, 3], [-1, 2]], [2.5, -1.0]), backend='module', directory=root)
     assert len(dirs(root)) == 1, 'another right-hand side, same matrix: the same module'
-    c = made_numerical(*linear([[2, 3], [-1, 2]], [0.5, 1.0]), directory=root)
+    c = made_numerical(*linear([[2, 3], [-1, 2]], [0.5, 1.0]), backend='module', directory=root)
     assert len(dirs(root)) == 2, 'another matrix value: another module, since J_ carries the matrix'
     y = np.array([0.0, 0.0])
     np.testing.assert_array_equal(a.J(y, a.p).toarray(), -np.array([[1, 3], [-1, 2]], dtype=float))
@@ -141,7 +156,7 @@ def test_constant_matrix_parameter_values_are_part_of_the_module(tmp_path):
 
 def test_module_backend_without_numba_and_with_the_code(tmp_path):
     sdae, y0 = decay(0.5)
-    dae, code = made_numerical(sdae, y0, directory=str(tmp_path), jit=False, output_code=True)
+    dae, code = made_numerical(sdae, y0, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert 'def F_(t, y_, p_, out=None):' in code['F'] and 'inner_F' in code['module']
     assert '@njit' not in code['module']
     y = np.array([1.0, 2.0])

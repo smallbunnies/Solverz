@@ -32,8 +32,8 @@ m.f1 = Ode('f1', f=m.v, diff_var=m.h)
 m.f2 = Ode('f2', f=-9.8, diff_var=m.v)
 # Create the symbolic equation instance and the variable combination 
 bball, y0 = m.create_instance()
-# Transform symbolic equations to python numerical functions. By default the
-# functions are compiled by Numba and cached on disk, keyed by the model's structure.
+# Transform symbolic equations to python numerical functions.
+# Pass backend='module' to compile with Numba and cache on disk by model structure.
 nbball = made_numerical(bball, y0)
 
 # Define events, that is,  if the apple hits the ground then the simulation will cease.
@@ -81,7 +81,7 @@ while max(abs(df)) > tol:
 The numerical AE object `eqn` provides the $F(t,y,p)$ interface and its Jacobian $J(t,y,p)$, which grants
 your full flexibility. So that the implementation of the NR solver just resembles the formulae above.
 
-`made_numerical` already keeps the compiled model on disk, so a model of the same structure is not compiled twice. If you want the module as a named package to import from your scripts, you can use
+`made_numerical(..., backend='module')` keeps the compiled model on disk, so a model of the same structure is not compiled twice. If you want the module as a named package to import from your scripts, you can use
 ```python
 from Solverz import module_printer
 

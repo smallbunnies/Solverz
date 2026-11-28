@@ -78,7 +78,7 @@ def builds(eqs, y, tmp_path, jit=(False, True)):
     with backend('inline'):
         out['inline'] = made_numerical(eqs, y, sparse=True)
     for j in jit:
-        out[f'module jit={j}'] = made_numerical(eqs, y, directory=str(tmp_path), jit=j)
+        out[f'module jit={j}'] = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=j)
     return out
 
 
@@ -117,7 +117,7 @@ def test_a_block_declared_in_another_order_is_gathered_into_the_stored_order(tmp
     assert '_sz_out_J_two_reversed[6:9][[2, 1, 0]]' in code['J']
     # the module gathers the block through the slice [0:3] of the one
     # permutation array its wrapper passes to the shared assembly
-    module = made_numerical(eqs, y, directory=str(tmp_path), jit=False)
+    module = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
     setting = module.module.setting
     np.testing.assert_array_equal(setting[PERM_TABLE], [2, 1, 0])
     blocks = setting['_sz_kernel_blocks_J_two_reversed']
@@ -134,7 +134,7 @@ def test_one_call_per_kernel_per_dispatcher(tmp_path):
     ``inner_F_kernels`` and one in ``inner_J_kernels``, none in the module,
     and no ``inner_F<N>`` for a kernel row."""
     eqs, y = kernel_two()
-    num, code = made_numerical(eqs, y, directory=str(tmp_path), jit=False, output_code=True)
+    num, code = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert code['assembly'].count('F_two(') == 1 and code['assembly'].count('J_two(') == 1
     assert 'F_two(' not in code['F'] and 'J_two(' not in code['J']
     assert 'inner_F0' not in code['F'] and 'inner_J0' not in code['J']
@@ -185,11 +185,11 @@ def _rowsum(kernel_g):
 
 def test_a_kernel_row_beside_a_loop_eqn(tmp_path):
     eqs, y = _rowsum(kernel_g=True)
-    reference = made_numerical(*_rowsum(kernel_g=False), directory=str(tmp_path), jit=False)
+    reference = made_numerical(*_rowsum(kernel_g=False), backend='module', directory=str(tmp_path), jit=False)
     point = np.concatenate([y['x'] * 1.3, y['z'] * 0.7])
     F0, J0 = values(reference, point)
     for jit in (False, True):
-        num = made_numerical(eqs, y, directory=str(tmp_path), jit=jit)
+        num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=jit)
         F, J = values(num, point)
         np.testing.assert_array_equal(F, F0)
         np.testing.assert_array_equal(J, J0)
@@ -278,7 +278,7 @@ def test_the_shared_assembly_imports_the_kernel_by_name_with_the_digest_of_its_f
     module, name, digest = kernel_import(F_two)
     assert (module, name) == ('tests.kernel_fixtures', 'F_two') and len(digest) == 16
     eqs, y = kernel_two()
-    num = made_numerical(eqs, y, directory=str(tmp_path), jit=False)
+    num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
     # the shared module is loaded once per process under its key, so an
     # earlier build of the same kernels in another directory may have
     # loaded it; the file of this build holds the same text
@@ -326,7 +326,7 @@ def test_a_changed_kernel_file_is_another_module(tmp_path, monkeypatch):
         m = Model()
         m.x, m.k = Var('x', X0), Param('k', K0)
         m.f = KernelEqn('f', [m.x, m.k], mod.F_k, blocks=[KernelBlock(m.x, mod.J_k, D, D)])
-        return made_numerical(*m.create_instance(), directory=str(tmp_path / 'cache'), jit=False)
+        return made_numerical(*m.create_instance(), backend='module', directory=str(tmp_path / 'cache'), jit=False)
 
     a = build()
     np.testing.assert_array_equal(a.F(X0, a.p), K0 * X0 - 1.0)
@@ -353,7 +353,7 @@ def test_the_scatter_order_is_the_same_in_every_process(tmp_path):
         gen = generate_modules(eqs, y)
         print('RESULT', gen['eqn_parameter']['_sz_kernel_perm'].tolist())
         print('RESULT', gen['code_dict']['assembly_key'])
-        num = made_numerical(eqs, y, directory=sys.argv[1], jit=False)
+        num = made_numerical(eqs, y, backend='module', directory=sys.argv[1], jit=False)
         print('RESULT', os.path.basename(os.path.dirname(num.module.__file__)))
     ''')
     outs = []
@@ -447,7 +447,7 @@ def test_a_nested_kernel_serves_the_inline_backend_only(tmp_path):
         reference = made_numerical(*symbolic_two(), sparse=True)
     assert_same({'inline': num}, reference)
     with pytest.raises(ValueError, match='module-level function'):
-        made_numerical(eqs, y, directory=str(tmp_path), jit=False)
+        made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
 
 
 def test_the_reserved_prefixes_are_refused_for_symbols():
@@ -506,7 +506,7 @@ def test_a_kernel_row_copies_like_a_symbolic_one():
 def test_a_plain_python_kernel_is_refused_by_the_compiled_module(tmp_path):
     eqs, y = kernel_two(F=plain_F_two)
     with pytest.raises(ValueError, match=r"\['plain_F_two'\] are not Numba dispatchers"):
-        made_numerical(eqs, y, directory=str(tmp_path), jit=True)
+        made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=True)
 
 
 def test_a_kernel_without_a_source_file_is_refused(tmp_path, monkeypatch):
@@ -582,7 +582,7 @@ def test_a_block_of_the_whole_output_with_another_length_raises_on_every_backend
         num.J(POINT, num.p)
     for jit in (False, True):
         with pytest.raises(ValueError):
-            made_numerical(eqs, y, directory=str(tmp_path / f'jit{jit}'), jit=jit)
+            made_numerical(eqs, y, backend='module', directory=str(tmp_path / f'jit{jit}'), jit=jit)
 
 
 def test_a_kernel_reading_a_sparse_matrix_symbol_is_refused_when_the_module_is_printed(tmp_path):
@@ -596,7 +596,7 @@ def test_a_kernel_reading_a_sparse_matrix_symbol_is_refused_when_the_module_is_p
     m.f = KernelEqn('f', [m.x, Para('A', dim=2)], plain_first, blocks=[KernelBlock(m.x, J_forced, D, D)])
     eqs, y = m.create_instance()
     with pytest.raises(RuntimeError, match=r"F_ does not receive \['A'\]"):
-        made_numerical(eqs, y, directory=str(tmp_path), jit=False)
+        made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
 
 
 def _two_models(n, seed=0):
@@ -634,7 +634,7 @@ def test_a_permutation_of_any_size_is_an_argument_of_the_shared_assembly(tmp_pat
     assert gen['eqn_parameter'][PERM_TABLE].shape == (n,)
     with backend('inline'):
         reference = made_numerical(ref_eqs, ref_y, sparse=True)
-    num = made_numerical(eqs, y, directory=str(tmp_path), jit=False)
+    num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
     point = np.concatenate([ref_y['x'] * 1.1, ref_y['y'] * 0.9])
     J0, J = reference.J(point, reference.p).tocsc(), num.J(point, num.p).tocsc()
     np.testing.assert_array_equal(J.indptr, J0.indptr)
@@ -657,8 +657,8 @@ def test_two_models_of_one_kernel_set_share_one_assembly_file(tmp_path):
     kernel is another file."""
     (_, _), (eqs3, y3) = _two_models(3)
     (_, _), (eqs5, y5) = _two_models(5)
-    a = made_numerical(eqs3, y3, directory=str(tmp_path), jit=False)
-    b = made_numerical(eqs5, y5, directory=str(tmp_path), jit=False)
+    a = made_numerical(eqs3, y3, backend='module', directory=str(tmp_path), jit=False)
+    b = made_numerical(eqs5, y5, backend='module', directory=str(tmp_path), jit=False)
     m = Model()
     m.u, m.v, m.c = Var('u', X0), Var('v', Y0), Param('c', K0)
     m.f = KernelEqn('f', [m.u, m.v, m.c], F_two, index=(0, N), blocks=[
@@ -667,11 +667,11 @@ def test_two_models_of_one_kernel_set_share_one_assembly_file(tmp_path):
     m.g = KernelEqn('g', [m.u, m.v, m.c], F_two, index=(N, 2 * N), blocks=[
         KernelBlock(m.u, J_two_reversed, D[::-1], D[::-1], index=(2 * N, 3 * N)),
         KernelBlock(m.v, J_two_reversed, D, D, index=(3 * N, 4 * N))])
-    c = made_numerical(*m.create_instance(), directory=str(tmp_path), jit=False)
+    c = made_numerical(*m.create_instance(), backend='module', directory=str(tmp_path), jit=False)
     assert len({os.path.dirname(x.module.__file__) for x in (a, b, c)}) == 3
     assert _assembly_of(a) == _assembly_of(b) == _assembly_of(c)
     assert a.module.num_func._sz_assembly is c.module.num_func._sz_assembly
-    other = made_numerical(*kernel_two(), directory=str(tmp_path), jit=False)
+    other = made_numerical(*kernel_two(), backend='module', directory=str(tmp_path), jit=False)
     assert _assembly_of(other) != _assembly_of(a)
     files = sorted(f for f in os.listdir(tmp_path / ASSEMBLY_DIR) if f.endswith('.py'))
     assert files == sorted({_assembly_of(a), _assembly_of(other)})
@@ -687,7 +687,7 @@ def test_a_module_of_kernel_rows_only_compiles_nothing_of_its_own(tmp_path):
     compiled dispatcher."""
     from numba.core.dispatcher import Dispatcher
     eqs, y = kernel_two()
-    num = made_numerical(eqs, y, directory=str(tmp_path), jit=True)
+    num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=True)
     nf = num.module.num_func
     assert not isinstance(nf.inner_F, Dispatcher) and not isinstance(nf.inner_J, Dispatcher)
     assert isinstance(nf.inner_F_kernels, Dispatcher) and isinstance(nf.inner_J_kernels, Dispatcher)
@@ -700,7 +700,7 @@ def test_a_module_of_kernel_rows_only_compiles_nothing_of_its_own(tmp_path):
         KernelBlock(m.x, J_two, D, D, index=(0, N)),
         KernelBlock(m.y, J_two, D, D, index=(N, 2 * N))])
     m.g = Eqn('g', m.x ** 2 + m.k * m.y - 1)
-    mixed = made_numerical(*m.create_instance(), directory=str(tmp_path), jit=True)
+    mixed = made_numerical(*m.create_instance(), backend='module', directory=str(tmp_path), jit=True)
     assert isinstance(mixed.module.num_func.inner_F, Dispatcher)
     assert isinstance(mixed.module.num_func.inner_J, Dispatcher)
     assert_same({'mixed': mixed}, reference)
@@ -718,7 +718,7 @@ def test_a_second_model_of_the_same_kernels_compiles_no_assembly(tmp_path):
         from tests.test_kernel_eqn import _two_models
         n, root = int(sys.argv[1]), sys.argv[2]
         (_, _), (eqs, y) = _two_models(n)
-        num = made_numerical(eqs, y, directory=root, jit=True)
+        num = made_numerical(eqs, y, backend='module', directory=root, jit=True)
         asm = num.module.num_func._sz_assembly
         hits = misses = 0
         for fn in (asm.inner_F_kernels, asm.inner_J_kernels):

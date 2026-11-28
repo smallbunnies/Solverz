@@ -24,3 +24,33 @@ try:
 except PackageNotFoundError:
     # package is not installed
     pass
+
+__all__ = [
+    # Equations & modeling
+    'Model', 'Eqn', 'Ode', 'LoopEqn', 'LoopOde', 'Idx', 'Sum', 'Set',
+    'KernelEqn', 'KernelOde', 'KernelBlock',
+    'AE', 'FDAE', 'DAE',
+    'Var', 'AliasVar', 'Vars', 'TimeVars',
+    'Param', 'IdxParam', 'TimeSeriesParam',
+    'Intermediate',
+    'stamp_source', 'format_source',
+    # Symbolic functions
+    'Sign', 'Abs', 'transpose', 'exp', 'Diag', 'Mat_Mul', 'sin', 'cos',
+    'atan2', 'Min', 'AntiWindUp', 'Saturation', 'heaviside', 'ln',
+    'MulVarFunc', 'UniVarFunc', 'MatVecMul',
+    # Code generation & build backends
+    'made_numerical', 'module_printer', 'set_backend', 'get_backend', 'backend',
+    # Integrator core (public methods and callbacks; solve/init stay in Solverz.integrator)
+    'Rodas3', 'Rodas4', 'Rodasp', 'Rodas5P',
+    'ContinuousCallback', 'DiscreteCallback',
+    # Legacy solvers & linear solver controls
+    'Rodas', 'Radau', 'ode15s', 'PE', 'AdamsBDF',
+    'backward_euler', 'implicit_trapezoid',
+    'nr_method', 'continuous_nr', 'sicnm', 'lm',
+    'fdae_solver',
+    'Opt',
+    'set_linsolver', 'get_linsolver', 'linsolver', 'KLU_AVAILABLE',
+    'set_klu_matching', 'klu_matching_enabled',
+    # Utilities
+    'save', 'load', 'save_result', 'count_time', 'derive_incidence_matrix',
+]

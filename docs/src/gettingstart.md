@@ -177,7 +177,7 @@ derived by Solverz, which are optimized for efficient simulation.
 Specifically, Solverz prints all the symbolic expressions to well-organized python functions based on mature 
 libraries such as numpy, scipy and numba. 
 
-To derive numerical functions, use `made_numerical`. By default it prints the model as a Python module whose kernels Numba compiles, keeps that module on disk, and returns the numerical object; the section on the module printer below says what that costs and how to switch it off.
+To derive numerical functions, use `made_numerical`. By default it builds the model inline in the running process (`backend='inline'`); pass `backend='module'` to print a Python module with Numba-compiled kernels cached on disk, as described in the module printer section below.
 We have equation 
 $0=x-t\sin(\pi x)-x_1,$
 where $x$ is the known variabe, $t$ and $x_1$ are parameters.
@@ -273,17 +273,17 @@ It is suggested not to derive dense Jacobians because the decomposition and stor
 However, Solverz still provides both sparse and dense Jacobian options. 
 One can speficy whether to derive sparse Jacobian by setting the `sparse` argument in `made_numerical()`.
 ### The Module Printer
-`made_numerical` has two backends. `'module'`, the default, prints the model as a Python module with Numba kernels and keeps it in a cache directory, `SOLVERZ_CACHE_DIR` if that variable is set and `~/.cache/Solverz/models` otherwise. The module depends only on the structure of the model, namely the printed source, the mass matrix, the sparsity pattern of the Jacobian and the values of its constant matrix parameters, so a model with the same structure, built again with other scalar parameter values or other initial values, in this process or a later one, reuses the module and pays no compile. The first build of a structure compiles it, which takes seconds for a small model and minutes for a large one. `'inline'` compiles the printed code in the running process instead, with no file and no Numba compile, and evaluates more slowly. The backend can be chosen per call, for a block, or for the rest of the script:
+`made_numerical` has two backends. `'inline'`, the default, compiles the printed code in the running process with no file and no Numba compile, which returns immediately and is suited to quick scripts and tests. `'module'` prints the model as a Python module with Numba kernels and keeps it in a cache directory, `SOLVERZ_CACHE_DIR` if that variable is set and `~/.cache/Solverz/models` otherwise. The module depends only on the structure of the model, namely the printed source, the mass matrix, the sparsity pattern of the Jacobian and the values of its constant matrix parameters, so a model with the same structure, built again with other scalar parameter values or other initial values, in this process or a later one, reuses the module and pays no compile. The first build of a structure compiles it, which takes seconds for a small model and minutes for a large one. The backend can be chosen per call, for a block, or for the rest of the script:
 ```python
 from Solverz import made_numerical, backend, set_backend
 
-dae = made_numerical(sdae, y0)                    # the module backend, cached
-dae = made_numerical(sdae, y0, backend='inline')  # this call only
-with backend('inline'):                           # this block only
+dae = made_numerical(sdae, y0)                    # the inline backend, default
+dae = made_numerical(sdae, y0, backend='module')  # this call only, cached on disk
+with backend('module'):                           # this block only
     dae = made_numerical(sdae, y0)
-set_backend('inline')                             # the rest of the script
+set_backend('module')                             # the rest of the script
 ```
-The environment variable `SOLVERZ_BACKEND` sets the default for a whole process. `made_numerical(sdae, y0, jit=False)` renders the module without Numba, which is the form to debug in.
+The environment variable `SOLVERZ_BACKEND` sets the default for a whole process. `made_numerical(sdae, y0, backend='module', jit=False)` renders the module without Numba, which is the form to debug in.
 
 Both backends compute each repeated subexpression of a kernel once. `sympy.cse` names every subtree that occurs more than once in an expression, and the printed function computes it into a temporary `_sz_cse_<n>` ahead of the statement that uses it, so a Jacobian kernel that repeats a substituted intermediate quantity along every chain-rule path prints once per subtree instead of once per path. The operations are the same, so the values agree with the plain printing to rounding, though not always to the bit, since a sum may be accumulated in another order. `made_numerical(sdae, y0, cse=False)` prints the expressions as they were differentiated, for instance to compare with a module rendered before, and `SOLVERZ_CSE=0` does so for a whole process; `module_printer` takes the same keyword.
 

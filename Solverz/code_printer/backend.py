@@ -1,12 +1,12 @@
 """Which build of a numerical model ``made_numerical`` returns by default.
 
-``'module'``, the default, renders a Python module with Numba kernels,
-cached on disk by the structure of the model; ``'inline'`` compiles the
-printed code in the running process. The choice can be made for the rest of
-the script (``set_backend``), for a block (the ``backend`` context manager),
-or per call (``made_numerical(..., backend=...)``), and the default is read
-at import from ``SOLVERZ_BACKEND``. A ``ContextVar`` keeps the selection
-thread- and async-safe, the way the linear solver selection is kept.
+``'inline'``, the default, compiles the printed code in the running process;
+``'module'`` renders a Python module with Numba kernels, cached on disk by the
+structure of the model. The choice can be made for the rest of the script
+(``set_backend``), for a block (the ``backend`` context manager), or per call
+(``made_numerical(..., backend=...)``), and the default is read at import from
+``SOLVERZ_BACKEND``. A ``ContextVar`` keeps the selection thread- and
+async-safe, the way the linear solver selection is kept.
 """
 import contextvars
 import os
@@ -15,7 +15,7 @@ _BACKENDS = ('module', 'inline')
 
 _BACKEND = contextvars.ContextVar(
     'solverz_build_backend',
-    default=os.environ.get('SOLVERZ_BACKEND', 'module').lower())
+    default=os.environ.get('SOLVERZ_BACKEND', 'inline').lower())
 
 
 def _check_name(name):

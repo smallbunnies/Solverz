@@ -549,7 +549,7 @@ def test_the_module_kernels_carry_their_own_definitions_when_sharing_is_off(tmp_
     defines what it does not read. No node function and no buffer exist."""
     eqs, y0 = three_unit_dae(True)
     names = [n.name for n in eqs.intermediates]
-    _, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True,
+    _, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), make_hvp=True,
                              jit=False, output_code=True, shared_intermediates=False)
     for prefix, text in (('inner_F', code['F']), ('inner_J', code['J']),
                          ('inner_Hvp', code['module'])):
@@ -657,7 +657,7 @@ def test_the_module_backend_agrees_with_the_inline_backend(tmp_path):
     ``assert_allclose`` at a few ulps, never to a tolerance."""
     eqs, y0 = three_unit_dae(True)
     a = made_numerical(eqs, y0, backend='inline')
-    b = made_numerical(eqs, y0, directory=str(tmp_path))
+    b = made_numerical(eqs, y0, backend='module', directory=str(tmp_path))
     for y in points(y0):
         np.testing.assert_array_equal(_F(a, eqs, y), _F(b, eqs, y))
         np.testing.assert_array_equal(_J(a, eqs, y), _J(b, eqs, y))
@@ -728,7 +728,7 @@ def test_an_alias_variable_inside_a_definition(tmp_path):
         agree(_F(num_p, eqs_p, y), _F(num_n, eqs_n, y), f'fdae F at {label}')
         agree(_J(num_p, eqs_p, y), _J(num_n, eqs_n, y), f'fdae J at {label}')
     # on the module backend the node function reads the alias like a variable
-    mod, code = made_numerical(eqs_n, y0_n, directory=str(tmp_path), jit=False, output_code=True)
+    mod, code = made_numerical(eqs_n, y0_n, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert 'inner_H(_H_, x, x_tag_0)' in code['F'] and 'inner_DH(_DH_, x, x_tag_0)' in code['J']
     for y in points(y0_n):
         np.testing.assert_array_equal(_F(num_n, eqs_n, y), _F(mod, eqs_n, y))
@@ -831,7 +831,7 @@ def test_the_compiled_module_carries_the_definitions_of_its_hvp_kernels(tmp_path
     also where the two backends stand on the substituted model."""
     eqs, y0 = three_unit_dae(True)
     inline = made_numerical(eqs, y0, backend='inline', make_hvp=True)
-    module = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True)
+    module = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), make_hvp=True)
     v = np.random.default_rng(1).standard_normal(y0.array.size)
     for y in points(y0):
         np.testing.assert_array_equal(_F(inline, eqs, y), _F(module, eqs, y))
@@ -858,7 +858,7 @@ def timed_model(use_inter):
 @pytest.mark.parametrize('backend', ['inline', 'module'])
 def test_a_time_varying_or_triggered_parameter_inside_a_definition(backend, tmp_path):
     (eqs, y0), (plain, _) = timed_model(True), timed_model(False)
-    kw = {'backend': 'inline'} if backend == 'inline' else {'directory': str(tmp_path), 'jit': False}
+    kw = {'backend': 'inline'} if backend == 'inline' else {'backend': 'module', 'directory': str(tmp_path), 'jit': False}
     named = made_numerical(eqs, y0, output_code=True, **kw)[0]
     ref = made_numerical(plain, y0, **kw)
     y = np.asarray(y0.array, dtype=float)
@@ -895,7 +895,7 @@ def test_a_loop_equation_beside_an_intermediate_equation(tmp_path):
     h = Intermediate('h', sin(m.x) + 1)
     m.g = Eqn('g', m.z - h)
     eqs, y0 = m.create_instance()
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path), jit=False, output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert 'for ' in code['F'] and len(defines(code['F'], 'h')) == 1, 'defined once, in inner_H'
     assert not defines(kernel(code['F'], 'inner_F', 'g'), 'h') and 'inner_F1(_H_[0:2], z)' in code['F']
     y = np.array([1.0, 2.0, 0.0, 0.0])
@@ -904,8 +904,8 @@ def test_a_loop_equation_beside_an_intermediate_equation(tmp_path):
 
 def test_cse_off_on_the_module_backend(tmp_path):
     eqs, y0 = three_unit_dae(True)
-    fast = made_numerical(eqs, y0, directory=str(tmp_path / 'on'), jit=False, output_code=True)
-    plain, code = made_numerical(eqs, y0, directory=str(tmp_path / 'off'), jit=False, cse=False, output_code=True)
+    fast = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'on'), jit=False, output_code=True)
+    plain, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'off'), jit=False, cse=False, output_code=True)
     assert '_sz_cse_' not in code['F'] and '_sz_cse_' not in code['J']
     assert len(defines(code['J'], 'h2_d_x1')) == 1, 'defined once, in inner_DH'
     assert not defines(kernel(code['J'], 'inner_J', 'd(f1)/d(x1)'), 'h2_d_x1')
@@ -930,7 +930,7 @@ def test_cse_off_on_the_module_backend(tmp_path):
 def test_the_module_computes_each_definition_once_in_a_node_function(tmp_path):
     eqs, y0 = three_unit_dae(True)
     names = [n.name for n in eqs.intermediates]
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
     module = code['module']
     for name in names + ['h1_d_x1_d_x1', 'h2_d_x2_d_x2']:
         assert len(defines(module, name)) == 1, f'{name} is defined once in the module'
@@ -975,12 +975,12 @@ def test_a_kernel_that_reads_no_node_is_printed_as_before(tmp_path):
     none; and in the cancel model the equation without a node keeps the
     argument list of its symbols."""
     eqs, y0 = const_slice_model()
-    _, code = made_numerical(eqs, y0, directory=str(tmp_path / 'c'), jit=False, output_code=True)
+    _, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'c'), jit=False, output_code=True)
     # ``0*z + 3`` is the number 3, one entry, and reads no variable
     assert 'inner_H(_H_, k, x)' in code['F'] and '_H_size_ = 3' in code['module']
     assert '_H_' not in code['J'] and 'inner_DH' not in code['module'] and '_DH_' not in code['module']
     eqs, y0 = cancel_model(True)
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 'm'), jit=False, output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'm'), jit=False, output_code=True)
     assert 'def inner_F0(md, v):' in code['F'] and '_F_[0:2] = inner_F0(_H_[0:2], v)' in code['F']
     assert 'def inner_F1(v, w):' in code['F'] and '_F_[2:4] = inner_F1(v, w)' in code['F']
     ref = made_numerical(eqs, y0, backend='inline')
@@ -1003,7 +1003,7 @@ def test_the_length_of_a_node_is_that_of_its_value(tmp_path):
     m.e = Eqn('e', m.x * s - 1)
     m.f = Eqn('f', m.y - s * m.x ** 2)
     eqs, y0 = m.create_instance()
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 's'), output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 's'), output_code=True)
     assert '_H_size_ = 1' in code['module'] and '_F_[0:3] = inner_F0(_H_[0:1], x)' in code['F']
     assert 'inner_DH' not in code['module'], 'd(s)/dx is zero and d(f)/dx reads s, a node of the residual'
     ref = made_numerical(eqs, y0, backend='inline')
@@ -1011,7 +1011,7 @@ def test_the_length_of_a_node_is_that_of_its_value(tmp_path):
         np.testing.assert_array_equal(_F(ref, eqs, y), _F(num, eqs, y))
         np.testing.assert_array_equal(_J(ref, eqs, y), _J(num, eqs, y))
     eqs_n, y0_n = sliced_model(True)
-    num_n, code = made_numerical(eqs_n, y0_n, directory=str(tmp_path / 'n'), output_code=True)
+    num_n, code = made_numerical(eqs_n, y0_n, backend='module', directory=str(tmp_path / 'n'), output_code=True)
     assert '_H_size_ = 2' in code['module'] and '_DH_size_ = 3' in code['module'], \
         'h has two entries, h_d_x_s0_2 = x[2] one and h_d_x_i2 = x[0:2] two'
     ref = made_numerical(eqs_n, y0_n, backend='inline')
@@ -1139,7 +1139,7 @@ def test_the_extracted_model_is_the_named_one(tmp_path):
     num_a = made_numerical(eqs_a, y0_a, backend='inline')
     num_n = made_numerical(eqs_n, y0_n, backend='inline')
     num_p = made_numerical(eqs_p, y0_p, backend='inline')
-    mod_a, code = made_numerical(eqs_a, y0_a, directory=str(tmp_path), jit=False, output_code=True)
+    mod_a, code = made_numerical(eqs_a, y0_a, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert 'inner_H(_H_, a, x1, x2)' in code['F'] and '_ai_0 = a*x1 + x2*np.sin(x1)' in code['F']
     for label, y in zip(('y0', 'perturbed'), points(y0_a)):
         agree(_F(num_n, eqs_n, y), _F(num_a, eqs_a, y), f'auto against named F at {label}')
@@ -1231,8 +1231,8 @@ def test_extraction_keeps_what_the_printers_and_the_devices_need(tmp_path):
     assert m.g.source == {'component': 'unit', 'package': 'pkg', 'version': '1'} and m.g.source is not plain.g.source
     eqs, y0 = m.create_instance()
     assert eqs.EQNs['g'].source['component'] == 'unit'
-    num_p = made_numerical(eqs_p, y0_p, directory=str(tmp_path / 'p'), jit=False)
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path / 'a'), jit=False, output_code=True)
+    num_p = made_numerical(eqs_p, y0_p, backend='module', directory=str(tmp_path / 'p'), jit=False)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'a'), jit=False, output_code=True)
     assert 'inner_H(_H_, pl, w, x)' in code['F'] and 'for ' in code['F']
     y = np.array([1.0, 2.0, 0.0, 0.0, 0.5, 1.5])
     for t in (0.0, 5.0):
@@ -1242,7 +1242,7 @@ def test_extraction_keeps_what_the_printers_and_the_devices_need(tmp_path):
     eqs_a, y0_a = auto_model().create_instance(auto_intermediates=True)
     eqs_n, y0_n = three_unit_dae(True)
     inline = made_numerical(eqs_n, y0_n, backend='inline')
-    compiled = made_numerical(eqs_a, y0_a, directory=str(tmp_path / 'c'))
+    compiled = made_numerical(eqs_a, y0_a, backend='module', directory=str(tmp_path / 'c'))
     for label, y in zip(('y0', 'perturbed'), points(y0_a)):
         agree(_F(inline, eqs_n, y), _F(compiled, eqs_a, y), f'compiled extracted F at {label}')
         agree(_J(inline, eqs_n, y), _J(compiled, eqs_a, y), f'compiled extracted J at {label}')
@@ -1273,7 +1273,7 @@ def test_the_hvp_dispatcher_receives_the_buffers_its_node_functions_read(tmp_pat
     m.f = Eqn('f', g - 1)
     m.f2 = Eqn('f2', m.w - 2)
     eqs, y0 = m.create_instance()
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), make_hvp=True, jit=False, output_code=True)
     module = code['module']
     assert 'inner_DH(_DH_, _H_, w, z)' in function(module, 'inner_Hvp')
     assert '_H_ = np.zeros((_H_size_, ))' in function(module, 'Hvp_')

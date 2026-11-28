@@ -166,7 +166,7 @@ def test_the_repeated_subtree_is_named_once(tmp_path):
     _, code = made_numerical(eqs, y0, backend='inline', output_code=True)
     assert code['F'].count('k*x*y') == 1 and f'{CSE_PREFIX}0 = ' in code['F']
     # the module kernel keeps its provenance docstring ahead of the temporary
-    _, code = made_numerical(eqs, y0, directory=str(tmp_path), output_code=True)
+    _, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), output_code=True)
     kernel = code['F'].split('def inner_F0')[1]
     assert kernel.index('"""f"""') < kernel.index(f'{CSE_PREFIX}0 = ')
     assert kernel.count('k*x*y') == 1
@@ -213,8 +213,8 @@ def test_inline_kernels_agree_with_the_plain_printing(name):
 @pytest.mark.parametrize('name', ['clamped', 'linear'])
 def test_module_kernels_agree_with_the_plain_printing(name, tmp_path):
     eqs, y0 = FIXTURES[name]()
-    plain = made_numerical(eqs, y0, directory=str(tmp_path / 'plain'), cse=False)
-    fast = made_numerical(eqs, y0, directory=str(tmp_path / 'fast'), cse=True)
+    plain = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'plain'), cse=False)
+    fast = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'fast'), cse=True)
     for label, y in zip(('y0', 'perturbed'), points(y0)):
         agree(_F(plain, eqs, y), _F(fast, eqs, y), f'{name} module F at {label}')
         agree(_J(plain, eqs, y), _J(fast, eqs, y), f'{name} module J at {label}')
@@ -229,7 +229,7 @@ def test_inline_and_module_builds_agree_bit_for_bit_with_cse(tmp_path):
     module's by an ulp."""
     eqs, y0 = clamped()
     a = made_numerical(eqs, y0, backend='inline')
-    b = made_numerical(eqs, y0, directory=str(tmp_path))
+    b = made_numerical(eqs, y0, backend='module', directory=str(tmp_path))
     for y in points(y0):
         np.testing.assert_array_equal(_F(a, eqs, y), _F(b, eqs, y))
         np.testing.assert_array_equal(_J(a, eqs, y), _J(b, eqs, y))
@@ -254,7 +254,7 @@ def test_matrix_blocks_are_printed_whole():
 
 def test_a_loopeqn_kernel_is_untouched(tmp_path):
     eqs, y0 = loop_model()
-    num, code = made_numerical(eqs, y0, directory=str(tmp_path), cse=True, output_code=True)
+    num, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), cse=True, output_code=True)
     assert 'for ' in code['F'] and CSE_PREFIX not in code['F']
     y = np.array([1.0, 2.0])
     np.testing.assert_allclose(np.asarray(num.F(y, num.p)), 2 * y * y - y)
@@ -350,7 +350,7 @@ def test_shared_cse_statements_splits_the_temporaries():
 def test_a_subtree_two_kernels_read_is_computed_once_per_call(tmp_path):
     eqs, y0 = four_rows()
     inline, ci = made_numerical(eqs, y0, backend='inline', output_code=True)
-    module, cm = made_numerical(eqs, y0, directory=str(tmp_path), jit=False, output_code=True)
+    module, cm = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     for code in (ci, cm):
         assert code['F'].count(f'{SHARED_PREFIX}0 = np.cos(x)') == 1
         assert code['F'].count(f'{CSE_PREFIX}0 = z + 1') == 1, 'e1 repeats it alone, so it stays local'
@@ -374,7 +374,7 @@ def test_the_compiled_module_shares_the_subtrees_too(tmp_path):
     ``**3`` differs from NumPy's by one ulp in one entry."""
     eqs, y0 = four_rows()
     inline = made_numerical(eqs, y0, backend='inline')
-    module = made_numerical(eqs, y0, directory=str(tmp_path))
+    module = made_numerical(eqs, y0, backend='module', directory=str(tmp_path))
     for label, y in zip(('y0', 'perturbed'), points(y0)):
         agree(_F(inline, eqs, y), _F(module, eqs, y), f'compiled four rows F at {label}')
         agree(_J(inline, eqs, y), _J(module, eqs, y), f'compiled four rows J at {label}')
@@ -394,7 +394,7 @@ def test_a_shared_temporary_that_reads_a_node(tmp_path):
     m.e2 = Eqn('e2', m.x - m.z ** 2)
     eqs, y0 = m.create_instance()
     inline, ci = made_numerical(eqs, y0, backend='inline', output_code=True)
-    module, cm = made_numerical(eqs, y0, directory=str(tmp_path), jit=False, output_code=True)
+    module, cm = made_numerical(eqs, y0, backend='module', directory=str(tmp_path), jit=False, output_code=True)
     assert ci['F'].index('h = k*x**2') < ci['F'].index(f'{SHARED_PREFIX}0 = np.exp(h)')
     F = cm['F'].split('def inner_F(')[1].split('def inner_H(')[0]
     assert F.index('inner_H(_H_, k, x)') < F.index('h = _H_[0:2]') < F.index(f'{SHARED_PREFIX}0 = np.exp(h)')
@@ -406,10 +406,10 @@ def test_a_shared_temporary_that_reads_a_node(tmp_path):
 
 def test_sharing_is_off_with_cse_off_or_the_form_before(tmp_path):
     eqs, y0 = four_rows()
-    for kw in (dict(backend='inline', cse=False), dict(directory=str(tmp_path / 'off'), jit=False, cse=False)):
+    for kw in (dict(backend='inline', cse=False), dict(backend='module', directory=str(tmp_path / 'off'), jit=False, cse=False)):
         _, code = made_numerical(eqs, y0, output_code=True, **kw)
         assert SHARED_PREFIX not in code['F'] and SHARED_PREFIX not in code['J'], kw
-    before, code = made_numerical(eqs, y0, directory=str(tmp_path / 'before'), jit=False,
+    before, code = made_numerical(eqs, y0, backend='module', directory=str(tmp_path / 'before'), jit=False,
                                   shared_intermediates=False, output_code=True)
     assert SHARED_PREFIX not in code['module']
     inline = made_numerical(eqs, y0, backend='inline')
