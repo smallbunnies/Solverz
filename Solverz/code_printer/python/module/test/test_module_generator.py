@@ -71,7 +71,7 @@ print(f'Compiling time elapsed: {{end - start}}s')
 '''.format(vs=__version__)
 
 
-def test_AE_module_printer():
+def test_AE_module_printer(tmp_path, monkeypatch):
     x = iVar('x', [1, 1])
     f1 = Eqn('f1', 2 * x[0] + x[1])
     f2 = Eqn('f2', x[0] ** 2 + sin(x[1]))
@@ -79,27 +79,23 @@ def test_AE_module_printer():
     F = AE([f1, f2])
     y = as_Vars([x])
 
-    current_file_path = os.path.abspath(__file__)
-    current_folder = os.path.dirname(current_file_path)
-
-    test_folder_path = os.path.join(current_folder, 'Solverz_testaabbccddeeffgghh')
-    test_module_path = os.path.join(test_folder_path, 'a_test_direc')
+    test_module_path = str(tmp_path / 'a_test_direc')
 
     pyprinter = module_printer(F,
                                y,
                                'test_eqn1',
-                               directory= test_module_path,
+                               directory=test_module_path,
                                jit=True)
     pyprinter.render()
 
     pyprinter1 = module_printer(F,
                                 y,
                                 'test_eqn2',
-                                directory= test_module_path,
+                                directory=test_module_path,
                                 jit=False)
     pyprinter1.render()
 
-    sys.path.extend([test_module_path])
+    monkeypatch.syspath_prepend(test_module_path)
 
     from test_eqn1 import mdl, y
     from test_eqn1.num_func import inner_F, inner_F0, inner_F1, inner_J
@@ -121,12 +117,12 @@ def test_AE_module_printer():
                      '    return _data_\n')
 
     # read dependency.py
-    with open(os.path.join(test_folder_path, 'a_test_direc', 'test_eqn1', 'dependency.py'), 'r', encoding='utf-8') as file:
+    with open(os.path.join(test_module_path, 'test_eqn1', 'dependency.py'), 'r', encoding='utf-8') as file:
         file_content = file.read()
 
     assert file_content == expected_dependency
 
-    with open(os.path.join(test_folder_path, 'a_test_direc', 'test_eqn1', '__init__.py'), 'r', encoding='utf-8') as file:
+    with open(os.path.join(test_module_path, 'test_eqn1', '__init__.py'), 'r', encoding='utf-8') as file:
         file_content = file.read()
 
     # Normalize the per-render UTC timestamp on the header line so the
@@ -151,8 +147,6 @@ def test_AE_module_printer():
         inner_J) == ('def inner_J(_data_, x):\n    _sz_shared_0 = np.ones(1)\n'
                      '    _data_[2:3] = inner_J0(_sz_shared_0, x)\n    _data_[3:4] = inner_J1(_sz_shared_0, x)\n'
                      '    return _data_\n')
-
-    shutil.rmtree(test_folder_path)
 
 
 expected_F_mat = """def F_(y_, p_, out=None):
@@ -207,7 +201,7 @@ def inner_J(_data_, x, y, A_data, A_indices, A_indptr, A_shape0, b, c):
 """
 
 
-def test_AE_module_generator_with_matrix():
+def test_AE_module_generator_with_matrix(tmp_path, monkeypatch):
     m = Model()
     m.x = Var('x', [0, 0])
     m.y = Var('y', [0])
@@ -219,10 +213,7 @@ def test_AE_module_generator_with_matrix():
 
     smdl, y0 = m.create_instance()
 
-    current_file_path = os.path.abspath(__file__)
-    current_folder = os.path.dirname(current_file_path)
-
-    test_folder_path = current_folder + '\\Solverz_testaabbccddeeffgghh'
+    test_folder_path = str(tmp_path)
 
     pyprinter = module_printer(smdl,
                                y0,
@@ -231,7 +222,7 @@ def test_AE_module_generator_with_matrix():
                                jit=True)
     pyprinter.render()
 
-    sys.path.extend([test_folder_path])
+    monkeypatch.syspath_prepend(test_folder_path)
 
     from test_ae2.num_func import F_, J_, inner_F, inner_J, inner_F0, inner_F1
 
@@ -241,8 +232,6 @@ def test_AE_module_generator_with_matrix():
     assert inspect.getsource(inner_F0) == expected_inner_F0_mat
     assert inspect.getsource(inner_F1) == expected_inner_F1_mat
     assert inspect.getsource(inner_J) == expected_inner_J_mat
-
-    shutil.rmtree(test_folder_path)
 
 
 expected_Hvp_ = """def Hvp_(y_, p_, v_):
@@ -280,7 +269,7 @@ def inner_Hvp2(_sz_shared_1, c):
 """
 
 
-def test_AE_module_generator_with_hvp():
+def test_AE_module_generator_with_hvp(tmp_path, monkeypatch):
     m = Model()
     m.x = Var('x', [1, 1])
     m.c = Param('c', 2)
@@ -289,11 +278,8 @@ def test_AE_module_generator_with_hvp():
 
     F, y0 = m.create_instance()
 
-    current_file_path = os.path.abspath(__file__)
-    current_folder = os.path.dirname(current_file_path)
-
-    test_folder_path = current_folder + '\\Solverz_test_ae_module_printer_with_hvp'
-    sys.path.extend([test_folder_path])
+    test_folder_path = str(tmp_path)
+    monkeypatch.syspath_prepend(test_folder_path)
 
     pyprinter = module_printer(F,
                                y0,
@@ -322,8 +308,6 @@ def test_AE_module_generator_with_hvp():
     assert inspect.getsource(inner_Hvp0.func_code) == expected_inner_Hvp0
     assert inspect.getsource(inner_Hvp1.func_code) == expected_inner_Hvp1
     assert inspect.getsource(inner_Hvp2.func_code) == expected_inner_Hvp2
-
-    shutil.rmtree(test_folder_path)
 
 
 expected_F = """def F_(t, y_, p_, y_0, out=None):
@@ -377,7 +361,7 @@ def inner_J(_data_, p, q, p_tag_0, q_tag_0, pb, qb):
 """
 
 
-def test_FDAE_module_generator():
+def test_FDAE_module_generator(tmp_path, monkeypatch):
     L = 51000 * 0.8
     p0 = 6621246.69079594
     q0 = 14
@@ -420,10 +404,7 @@ def test_FDAE_module_generator():
     m1.bd2 = Eqn('bd2', m1.q[M] - m1.qb)
     fdae, y0 = m1.create_instance()
 
-    current_file_path = os.path.abspath(__file__)
-    current_folder = os.path.dirname(current_file_path)
-
-    test_folder_path = current_folder + '\\Solverz_testaabbccddeeffgghh'
+    test_folder_path = str(tmp_path)
 
     pyprinter = module_printer(fdae,
                                y0,
@@ -432,7 +413,7 @@ def test_FDAE_module_generator():
                                jit=True)
     pyprinter.render()
 
-    sys.path.extend([test_folder_path])
+    monkeypatch.syspath_prepend(test_folder_path)
 
     from test_fdae.num_func import F_, J_, inner_F, inner_J
 
@@ -440,8 +421,6 @@ def test_FDAE_module_generator():
     assert inspect.getsource(J_) == expected_J
     assert inspect.getsource(inner_F) == expected_inner_F
     assert inspect.getsource(inner_J) == expected_inner_J
-
-    shutil.rmtree(test_folder_path)
 
 
 expected_F1 = """def F_(t, y_, p_, out=None):
@@ -471,7 +450,7 @@ def inner_J(_data_, h, v):
 """
 
 
-def test_DAE_module_generator():
+def test_DAE_module_generator(tmp_path, monkeypatch):
     m = Model()
     m.h = Var('h', 0)
     m.v = Var('v', 20)
@@ -479,10 +458,7 @@ def test_DAE_module_generator():
     m.f2 = Ode('f2', f=-9.8, diff_var=m.v)
     bball, y0 = m.create_instance()
 
-    current_file_path = os.path.abspath(__file__)
-    current_folder = os.path.dirname(current_file_path)
-
-    test_folder_path = current_folder + '\\Solverz_testaabbccddeeffgghh'
+    test_folder_path = str(tmp_path)
 
     pyprinter = module_printer(bball,
                                y0,
@@ -491,7 +467,7 @@ def test_DAE_module_generator():
                                jit=True)
     pyprinter.render()
 
-    sys.path.extend([test_folder_path])
+    monkeypatch.syspath_prepend(test_folder_path)
 
     from test_dae.num_func import F_, J_, inner_F, inner_J
 
@@ -499,5 +475,3 @@ def test_DAE_module_generator():
     assert inspect.getsource(J_) == expected_J1
     assert inspect.getsource(inner_F) == expected_inner_F1
     assert inspect.getsource(inner_J) == expected_inner_J1
-
-    shutil.rmtree(test_folder_path)

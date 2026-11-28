@@ -45,4 +45,4 @@ class module_printer:
                                cse=self.cse,
                                shared_intermediates=self.shared_intermediates)
         else:
-            raise NotImplemented(f"{self.lang} module renderer not implemented!")
+            raise NotImplementedError(f"{self.lang} module renderer not implemented!")

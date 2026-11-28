@@ -55,12 +55,17 @@ from sympy.core.relational import Relational
 from sympy.logic.boolalg import BooleanAtom, BooleanFunction
 from sympy.core.cache import cacheit
 from sympy.core.sorting import default_sort_key
-from sympy.printing.numpy import _known_constants_numpy, _known_functions_numpy
-from sympy.printing.pycode import _known_constants_math, _known_functions, _known_functions_math
 
 from Solverz.sym_algebra.functions import MatrixFunction, MatVecMul
+from Solverz.sym_algebra.reserved import (
+    AUTO_INTERMEDIATE_PREFIX,
+    FDAE_STAGE_RE,
+    KERNEL_LOCAL_NAMES,
+    PRINTED_CALLABLE_NAMES,
+    RESERVED_PREFIX,
+    find_reserved_prefix,
+)
 from Solverz.sym_algebra.symbols import (IdxAliasVar, IdxPara, IdxVar, IndexPrinter, Para,
-                                         Solverz_internal_name, Solverz_internal_prefixes,
                                          iAliasVar, iVar)
 from Solverz.variable.ssymbol import sSym2Sym
 
@@ -71,23 +76,12 @@ VARIABLES = (iVar, IdxVar, iAliasVar, IdxAliasVar)
 #: ``has(Mat_Mul)``, ``has(Diag)`` and the ``LoopEqn`` body rewriter
 FORBIDDEN_IN_DEFINITION = (MatrixFunction, MatVecMul, Indexed, IndexedBase, Sum, Idx, Derivative)
 
-#: names the generated kernels assign or receive besides ``Solverz_internal_name``
-_KERNEL_LOCALS = frozenset(Solverz_internal_name) | frozenset({'t', 'out', '_F_size_'})
-#: names the generated kernels call: the module aliases of the printed code
-#: and the functions and constants the SymPy printers emit bare, ``cos``,
-#: ``sqrt``, ``pi``; a definition of that name would shadow them
-_PRINTED_NAMES = (frozenset({'np', 'sps', 'SolCF', 'numpy', 'scipy', 'math', 'builtins', 'range', 'numba'})
-                  | frozenset(_known_functions_numpy.values()) | frozenset(_known_constants_numpy.values())
-                  | frozenset(_known_functions_math.values()) | frozenset(_known_constants_math.values())
-                  | frozenset(_known_functions.values()))
-#: the stage arguments ``y_0, y_1, ...`` of an FDAE kernel
-_FDAE_STAGE = re.compile(r'^y_\d+$')
-#: every helper the code generator emits starts with this
-_RESERVED_PREFIX = '_sz_'
-#: the prefix of the nodes ``extract_intermediates`` names; reserved to it in
-#: ``Solverz_internal_prefixes``, so that no variable, parameter or hand-named
-#: intermediate can carry it
-AUTO_PREFIX = '_ai_'
+#: aliases kept for backward compatibility (sourced from ``reserved.py``)
+_KERNEL_LOCALS = KERNEL_LOCAL_NAMES
+_PRINTED_NAMES = PRINTED_CALLABLE_NAMES
+_FDAE_STAGE = FDAE_STAGE_RE
+_RESERVED_PREFIX = RESERVED_PREFIX
+AUTO_PREFIX = AUTO_INTERMEDIATE_PREFIX
 
 
 def check_name(name, auto: bool = False) -> str:
@@ -106,8 +100,9 @@ def check_name(name, auto: bool = False) -> str:
             return name
         raise ValueError(f"Intermediate name {name!r} starts with the prefix {AUTO_PREFIX!r}, "
                          f"which is reserved to the nodes of extract_intermediates")
-    if name.startswith(_RESERVED_PREFIX) or any(name.startswith(p) for p in Solverz_internal_prefixes):
-        raise ValueError(f"Intermediate name {name!r} starts with the prefix {_RESERVED_PREFIX!r}, "
+    prefix = find_reserved_prefix(name)
+    if prefix is not None:
+        raise ValueError(f"Intermediate name {name!r} starts with the prefix {prefix!r}, "
                          f"which the code generator reserves for its helpers")
     return name
 

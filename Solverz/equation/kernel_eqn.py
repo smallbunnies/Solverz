@@ -59,8 +59,13 @@ from sympy.abc import t
 from Solverz.equation.eqn import Eqn, EqnDiff, Ode
 from Solverz.equation.param import ParamBase
 from Solverz.num_api.module_parser import module_dict
-from Solverz.sym_algebra.symbols import (Para, Solverz_internal_name, Solverz_internal_prefixes,
-                                         IdxVar, IdxPara, iVar, idx)
+from Solverz.sym_algebra.reserved import (
+    KERNEL_LIKE_RE,
+    MODULE_BOUND_NAMES,
+    SOLVERZ_INTERNAL_NAMES,
+    find_reserved_prefix,
+)
+from Solverz.sym_algebra.symbols import (Para, IdxVar, IdxPara, iVar, idx)
 from Solverz.variable.ssymbol import Var, sSym2Sym, sSymBasic
 
 #: the local of a dispatcher that holds the output of a kernel: ``_sz_out_<kernel>``
@@ -70,16 +75,9 @@ OUTPUT_PREFIX = '_sz_out_'
 #: ``_sz_kernel_blocks_<kernel>`` and ``_sz_kernel_perm``
 KERNEL_PREFIX = '_sz_kernel_'
 
-#: names the generated module binds besides the variables and parameters
-_MODULE_NAMES = frozenset({
-    'np', 'sps', 'SolCF', 'njit', 'os', 'load', 'auxiliary', 'setting', 'current_module_dir',
-    'row', 'col', 'row_hvp', 'col_hvp', 'data_hvp', 'p__', 'y__', 'p', 'y', 'mdl', 'time',
-    '_sz_coo2csc', '_F_size_', 'F_', 'J_', 'Hvp_', 'inner_F', 'inner_J', 'inner_Hvp',
-    'inner_H', 'inner_DH', 'inner_D2H', 't', 'out',
-    # the two functions of the shared assembly, see ``assembly.py``
-    'inner_F_kernels', 'inner_J_kernels',
-})
-_KERNEL_LIKE = re.compile(r'inner_(F|J|Hvp|H|DH|D2H)\d*')
+#: aliases kept for backward compatibility (sourced from ``reserved.py``)
+_MODULE_NAMES = MODULE_BOUND_NAMES
+_KERNEL_LIKE = KERNEL_LIKE_RE
 
 
 def kernel_name(kernel) -> str:
@@ -101,12 +99,12 @@ def kernel_name(kernel) -> str:
     if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
         raise ValueError(f"a kernel needs a __name__ that is an identifier, got {name!r}; "
                          f"a lambda has none")
-    if (name in Solverz_internal_name or name in _MODULE_NAMES or _KERNEL_LIKE.fullmatch(name)
+    if (name in SOLVERZ_INTERNAL_NAMES or name in _MODULE_NAMES or _KERNEL_LIKE.fullmatch(name)
             or name.endswith('_trigger_func')):
         raise ValueError(f"kernel name {name!r} is a name the generated module binds")
-    for prefix in Solverz_internal_prefixes:
-        if name.startswith(prefix):
-            raise ValueError(f"kernel name {name!r} starts with the reserved prefix {prefix!r}")
+    prefix = find_reserved_prefix(name)
+    if prefix is not None:
+        raise ValueError(f"kernel name {name!r} starts with the reserved prefix {prefix!r}")
     if hasattr(np, name):
         raise ValueError(f"kernel name {name!r} is a name of numpy, which the generated module "
                          f"imports as a whole")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Union, List, Dict, Callable
+import weakref
 
 import numpy as np
 import sympy as sp
@@ -743,7 +744,7 @@ class SetIdx(sp.Idx):
 # detect non-identity sets and wrap their accesses with the set's gather
 # Param. Tokens are unique per set, so no two sets and no plain ``Idx``
 # can share an entry.
-_IDX_SET_TAGS: Dict[int, 'IndexSet'] = {}
+_IDX_SET_TAGS: weakref.WeakValueDictionary[int, 'IndexSet'] = weakref.WeakValueDictionary()
 
 
 def _lookup_index_set(idx_expr: sp.Expr):
@@ -1835,44 +1836,6 @@ class LoopEqn(Eqn):
             self.derivatives[var_iVar.name] = ed
 
 
-class _LoopJacBlockScatter(Function):
-    """Sympy ``Function`` node whose ``_numpycode`` emits fancy
-    indexing into a LoopEqn kernel's dense block result:
-
-        ``<block_var>[<row_sym>, <col_sym>]``
-
-    Used by the JIT module printer's ``print_J`` wrapper — the
-    kernel runs first and stores its ``(n_outer, n_diff)`` result
-    in a local variable, then this scatter node emits the
-    fancy-index Assignment that writes the ``(row_arr, col_arr)``
-    positions of the dense result into ``_data_[addr_slice]``.
-
-    We can't use ``sympy.Indexed`` for this because sympy's
-    ``Assignment._check_args`` tries to infer the shape of
-    ``Indexed`` RHSs by reading the index range bounds — and our
-    row/col ``Symbol``s are plain unbounded symbols pointing at
-    module-level constant arrays, so the shape lookup raises.
-    A custom ``Function`` with a direct ``_numpycode`` bypasses
-    the shape inference entirely.
-    """
-
-    @classmethod
-    def eval(cls, *args):
-        return None
-
-    def _numpycode(self, printer, **kwargs):
-        block_var = printer._print(self.args[0])
-        row = printer._print(self.args[1])
-        col = printer._print(self.args[2])
-        return f'{block_var}[{row}, {col}]'
-
-    def _pythoncode(self, printer, **kwargs):
-        return self._numpycode(printer, **kwargs)
-
-    def _lambdacode(self, printer, **kwargs):
-        return self._numpycode(printer, **kwargs)
-
-
 class _LoopJacBlockCall(Function):
     """Sympy ``Function`` node that lambdifies to a call into a
     pre-registered LoopEqn Jacobian block kernel.
@@ -1993,78 +1956,6 @@ class _LoopJacSelectMat(Function):
 
     def _lambdacode(self, printer, **kwargs):
         return self._numpycode(printer, **kwargs)
-
-
-def _translate_loop_body(expr) -> str:
-    """Recursively translate a sympy expression to a Python expression
-    string. Supports the subset needed for ``LoopEqn`` bodies:
-
-    - ``sympy.Add``, ``sympy.Mul``, ``sympy.Pow`` — arithmetic
-    - ``sympy.Sum(body, (j, lo, hi))`` — rewritten as
-      ``sum((body) for j in range(lo, hi+1))``
-    - ``sympy.Indexed(IndexedBase('G'), i, j)`` — left as ``G[i, j]``
-      (the IndexedBase name resolves to a numpy-array argument at
-      eval time)
-    - ``sympy.Idx`` / ``sympy.Symbol`` — emit as the bare name
-    - ``sympy.Integer`` / ``sympy.Float`` / ``sympy.Number`` — emit as
-      the literal value
-
-    Everything else raises ``NotImplementedError`` — the test driver
-    catches this and surfaces the unsupported node type so we can
-    extend the translator.
-    """
-    if isinstance(expr, sp.Sum):
-        if len(expr.args) < 2 or len(expr.args[1]) != 3:
-            raise NotImplementedError(
-                f"LoopEqn body translator only supports single-index "
-                f"Sum with explicit (dummy, lo, hi); got {expr}"
-            )
-        inner_body = expr.args[0]
-        dummy, lo, hi = expr.args[1]
-        body_code = _translate_loop_body(inner_body)
-        return (
-            f"sum(({body_code}) "
-            f"for {dummy.name} in range({int(lo)}, {int(hi) + 1}))"
-        )
-    if isinstance(expr, sp.Add):
-        parts = [_translate_loop_body(a) for a in expr.args]
-        return "(" + " + ".join(parts) + ")"
-    if isinstance(expr, sp.Mul):
-        parts = [_translate_loop_body(a) for a in expr.args]
-        return "(" + " * ".join(parts) + ")"
-    if isinstance(expr, sp.Pow):
-        base = _translate_loop_body(expr.args[0])
-        exp = _translate_loop_body(expr.args[1])
-        return f"({base} ** {exp})"
-    if isinstance(expr, sp.Indexed):
-        base_name = expr.base.name
-        index_strs = [_translate_loop_body(idx) for idx in expr.indices]
-        return f"{base_name}[{', '.join(index_strs)}]"
-    if isinstance(expr, sp.Idx):
-        return expr.name
-    if isinstance(expr, sp.Symbol):
-        return expr.name
-    if isinstance(expr, sp.Integer):
-        # Integer literals must stay int in the generated Python
-        # source — numpy 2.x rejects float scalars as array
-        # indices, and ``Cp[0]`` / ``indices[_sz_kk]`` show up in
-        # both the body (scalar Param element access) and the
-        # sparse-walker inner loop.
-        return str(int(expr))
-    if expr is sp.oo:
-        return 'np.inf'
-    if expr is -sp.oo:
-        return '-np.inf'
-    if isinstance(expr, (sp.Float, sp.Rational)):
-        return str(float(expr))
-    if isinstance(expr, int):
-        return str(expr)
-    if isinstance(expr, float):
-        return str(expr)
-    raise NotImplementedError(
-        f"LoopEqn body translator does not yet handle "
-        f"{type(expr).__name__}: {expr!r}"
-    )
 
 
 def _find_sum_sparse_walker(sum_node, var_map, outer_name):
