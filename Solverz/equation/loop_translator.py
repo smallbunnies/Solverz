@@ -1,0 +1,526 @@
+"""Numba-compatible LoopEqn body translator, trig hoisting, and freeze policy."""
+from __future__ import annotations
+
+from typing import Dict, List
+
+import numpy as np
+import sympy as sp
+from sympy.functions.special.tensor_functions import KroneckerDelta
+
+
+# Numba compiles a global NumPy array into a function as a constant only when
+# the array is C or F contiguous and holds at most this many bytes; see
+# ``BaseContext.make_constant_array`` in ``numba/core/base.py``. Any other
+# global array is embedded by its address, which marks the function as using
+# dynamic globals, and Numba then refuses to cache the function. The limit is
+# a local variable of that method, so it cannot be imported and is repeated
+# here. ``test_numba_freeze_limit_matches_numba`` fails if Numba changes it.
+_NUMBA_FREEZE_LIMIT = 10 ** 6
+
+
+def numba_freezes(arr: np.ndarray) -> bool:
+    """Whether Numba compiles a global reference to ``arr`` as a constant.
+
+    The generated LoopEqn functions read an array that Numba freezes as a
+    module-level global, which keeps them cacheable and lets LLVM treat the
+    data as known. Any other array must reach them as an argument, because a
+    global reference to it disables Numba's cache (issues #162 and #170).
+    """
+    return (arr.nbytes <= _NUMBA_FREEZE_LIMIT
+            and (arr.flags.c_contiguous or arr.flags.f_contiguous))
+
+
+def _find_sum_sparse_walker(sum_node, var_map, outer_name):
+    """Return ``(walker_name, walker_param, row_expr)`` if the ``Sum``
+    body has exactly one sparse 2-D ``Param`` whose column index is
+    the sum dummy and whose row index is either the outer index or
+    ``P[outer]`` for some 1-D int ``Param`` ``P``; ``None`` otherwise.
+
+    Mirrors the logic in :meth:`LoopEqn._collect_sparse_walkers` but
+    operates on a single ``Sum`` node for the per-Sum per-call check
+    the translator needs. The stricter invariants (no non-walker
+    sparse access anywhere in the body, full-column range, 1-D int
+    Param for indirect row map) are enforced at ``LoopEqn.__init__``
+    time, so this helper can trust that any sparse Param it finds is
+    already a valid walker and just needs to recover the ``row_expr``
+    so the translator can emit the right CSR row lookup.
+    """
+    from Solverz.equation.param import ParamBase
+
+    dummy, _lo, _hi = sum_node.args[1]
+    dummy_name = dummy.name
+    inner = sum_node.args[0]
+    found = None
+    for idx_node in inner.atoms(sp.Indexed):
+        base = idx_node.base.name
+        obj = var_map.get(base)
+        if not isinstance(obj, ParamBase):
+            continue
+        if not (getattr(obj, 'sparse', False) and obj.dim == 2):
+            continue
+        indices = idx_node.indices
+        if len(indices) != 2 or str(indices[1]) != dummy_name:
+            continue
+        row_idx = indices[0]
+        # Direct outer: row is the outer index itself.
+        if isinstance(row_idx, sp.Idx) and str(row_idx) == outer_name:
+            row_expr = row_idx
+        elif (isinstance(row_idx, sp.Indexed)
+              and len(row_idx.indices) == 1
+              and isinstance(row_idx.indices[0], sp.Idx)
+              and str(row_idx.indices[0]) == outer_name):
+            # Indirect outer: row = <map_param>[outer]. Validation
+            # that map_param is a 1-D int Param already happened in
+            # _collect_sparse_walkers.
+            row_expr = row_idx
+        else:
+            continue
+        if found is None:
+            found = (base, obj, row_expr)
+        elif found[0] != base:
+            return None
+    return found
+
+
+def _csr_point_args(base_name: str, walker_args) -> List[str]:
+    """The CSR arrays of the sparse Param ``base_name`` that its point-lookup
+    helper ``_sz_csr_<base_name>_point`` takes after ``row`` and ``col``.
+
+    These are the arrays among ``walker_args`` that its caller receives as
+    arguments because Numba would not freeze them; the helper reads the
+    other ones as module-level globals. The helper's signature and every
+    call to it are built from this one list (issues #162 and #170).
+    """
+    return [f'_sz_csr_{base_name}_{part}' for part in ('data', 'indices', 'indptr')
+            if f'_sz_csr_{base_name}_{part}' in walker_args]
+
+
+def _translate_loop_body_njit(expr, state) -> str:
+    """Numba-compatible body translator shared by the inline
+    ``_build_num_eqn`` path and the JIT ``print_njit_source`` path.
+
+    Numba's ``@njit`` does not accept generator expressions, and the
+    inline path also benefits from the same explicit-accumulator shape
+    (consistent code, single translator to maintain). Each ``sympy.Sum``
+    in the body is hoisted into an explicit accumulator variable that is
+    initialised inside the outer loop and incremented by an explicit
+    inner ``for`` loop; the for-loop statements are appended to
+    ``state['prelude']`` and the accumulator's name is returned in place
+    of the ``Sum`` expression.
+
+    Parameters
+    ----------
+    expr : sympy.Expr
+        Sub-expression to translate.
+    state : dict
+        Mutable walker state. Must contain:
+
+        - ``acc_counter`` (int — increments per ``Sum`` encountered)
+        - ``prelude`` (list[str] — accumulator + for-loop statements)
+        - ``var_map`` (dict — IndexedBase-name → Var/Param, for sparse
+          walker detection)
+        - ``outer_name`` (str — the LoopEqn outer index name, used to
+          recognise the walker access pattern ``M[outer, dummy]``)
+        - ``sparse_walker_ctx`` (None or dict with ``base_name`` and
+          ``kk_var``; when set, any ``Indexed`` node whose base matches
+          ``base_name`` is rewritten to ``_sz_csr_<base>_data[kk_var]``)
+
+    Sparse walker rewrite
+    ---------------------
+    When a ``Sum``'s body contains a sparse 2-D ``Param`` accessed as
+    ``M[outer, dummy]``, the Sum is rewritten from::
+
+        _sz_loop_acc_N = 0.0
+        for j in range(0, n_cols):
+            _sz_loop_acc_N += <body with M[i, j], ux[j], ...>
+
+    to::
+
+        _sz_loop_acc_N = 0.0
+        for _sz_kk_N in range(_sz_csr_M_indptr[i], _sz_csr_M_indptr[i + 1]):
+            j = _sz_csr_M_indices[_sz_kk_N]
+            _sz_loop_acc_N += <body with M[i,j] → _sz_csr_M_data[_sz_kk_N],
+                              ux[j] → ux[j] (j is still in scope)>
+
+    i.e. the outer loop iterates CSR row ``i`` directly, visiting only
+    stored non-zeros of ``M``. Co-dummy-accesses like ``ux[j]`` stay
+    literal because ``j`` is still a live variable bound to the current
+    column index.
+
+    Notes
+    -----
+    Nested ``Sum``s (Sum inside the body of another Sum) are rejected:
+    the inner Sum's accumulator would need to reset on each iteration
+    of the outer Sum's dummy, which the linear ``prelude`` approach
+    does not capture. SolMuseum's network modules don't currently use
+    nested Sums; if a real use case appears, the right answer is to
+    emit a properly nested for-loop block instead of the flat prelude.
+    """
+    if isinstance(expr, sp.Sum):
+        if len(expr.args) < 2 or len(expr.args[1]) != 3:
+            raise NotImplementedError(
+                f"LoopEqn njit body translator only supports single-"
+                f"index Sum with explicit (dummy, lo, hi); got {expr}"
+            )
+        inner_body = expr.args[0]
+        if inner_body.has(sp.Sum):
+            raise NotImplementedError(
+                f"LoopEqn njit body translator: nested Sum (Sum "
+                f"inside the body of another Sum) is not yet "
+                f"supported; got {expr}"
+            )
+        dummy, lo, hi = expr.args[1]
+
+        # Detect sparse walker for this Sum.
+        walker = _find_sum_sparse_walker(expr, state['var_map'],
+                                         state['outer_name'])
+
+        acc_idx = state['acc_counter']
+        state['acc_counter'] += 1
+        acc_name = f"_sz_loop_acc_{acc_idx}"
+
+        if walker is None:
+            # Dense path — identical to the original behaviour.
+            inner_expr_code = _translate_loop_body_njit(inner_body, state)
+            state['prelude'].append(f"{acc_name} = 0.0")
+            state['prelude'].append(
+                f"for {dummy.name} in range({int(lo)}, {int(hi) + 1}):"
+            )
+            state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+            return acc_name
+
+        # Sparse-walker path.
+        walker_name, _walker_param, row_expr = walker
+        kk_name = f"_sz_kk_{acc_idx}"
+        row_name = f"_sz_row_{acc_idx}"
+
+        # Push the sparse walker context so inner ``M[row_expr, dummy]``
+        # references rewrite to ``_sz_csr_<M>_data[kk]``. Restore on
+        # exit even though there's no chance of exception here — the
+        # next sibling Sum must see a clean context.
+        prev_ctx = state['sparse_walker_ctx']
+        state['sparse_walker_ctx'] = {
+            'base_name': walker_name,
+            'kk_var': kk_name,
+        }
+        try:
+            inner_expr_code = _translate_loop_body_njit(inner_body, state)
+        finally:
+            state['sparse_walker_ctx'] = prev_ctx
+
+        # Decide whether the CSR row is the outer index directly
+        # (``row_expr`` is a bare ``sp.Idx`` matching the outer loop
+        # variable) or an indirect lookup via a 1-D int ``Param``
+        # (``row_expr`` is an ``Indexed`` ``map_param[outer_idx]``).
+        # In the indirect case we materialise the row to a local
+        # variable once and then reuse it for both ``indptr`` bounds
+        # — numba's type inference keeps this as an int64 scalar.
+        if isinstance(row_expr, sp.Idx):
+            row_code = row_expr.name
+            state['prelude'].append(f"{acc_name} = 0.0")
+        else:
+            row_code = row_name
+            map_name = row_expr.base.name
+            state['prelude'].append(
+                f"{row_name} = {map_name}[{state['outer_name']}]"
+            )
+            state['prelude'].append(f"{acc_name} = 0.0")
+        state['prelude'].append(
+            f"for {kk_name} in range("
+            f"_sz_csr_{walker_name}_indptr[{row_code}], "
+            f"_sz_csr_{walker_name}_indptr[{row_code} + 1]"
+            f"):"
+        )
+        state['prelude'].append(
+            f"    {dummy.name} = _sz_csr_{walker_name}_indices[{kk_name}]"
+        )
+        state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+        return acc_name
+
+    if isinstance(expr, sp.Add):
+        parts = [_translate_loop_body_njit(a, state) for a in expr.args]
+        return "(" + " + ".join(parts) + ")"
+    if isinstance(expr, sp.Mul):
+        delta_factors = []
+        other_factors = []
+        for a in expr.args:
+            if isinstance(a, KroneckerDelta):
+                delta_factors.append(a)
+            else:
+                other_factors.append(a)
+        if delta_factors and other_factors:
+            # The product is zero unless every delta holds, so the Sums
+            # among the other factors get a prelude of their own that runs
+            # only under the delta condition. Otherwise a sparse Jacobian
+            # kernel walks the whole row at every nonzero of the row, to use
+            # the result at the one nonzero where the delta holds (issue
+            # #179). The expression returned is unchanged, and so are the
+            # values it computes.
+            outer_prelude, first_acc = state['prelude'], state['acc_counter']
+            state['prelude'] = []
+            try:
+                other_parts = [_translate_loop_body_njit(a, state)
+                               for a in other_factors]
+            finally:
+                guarded, state['prelude'] = state['prelude'], outer_prelude
+            other_code = " * ".join(other_parts)
+            conds = []
+            for d in delta_factors:
+                ac = _translate_loop_body_njit(d.args[0], state)
+                bc = _translate_loop_body_njit(d.args[1], state)
+                conds.append(f"{ac} == {bc}")
+            cond_code = " and ".join(conds)
+            if guarded:
+                outer_prelude.append(f"if {cond_code}:")
+                outer_prelude.extend(f"    {stmt}" for stmt in guarded)
+                # The expression reads these accumulators only where the
+                # condition holds, but Numba needs them bound on both paths.
+                accs = [f"_sz_loop_acc_{n}"
+                        for n in range(first_acc, state['acc_counter'])]
+                if accs:
+                    outer_prelude.append("else:")
+                    outer_prelude.extend(f"    {acc} = 0.0" for acc in accs)
+            return f"(({other_code}) if {cond_code} else 0.0)"
+        parts = [_translate_loop_body_njit(a, state) for a in expr.args]
+        return "(" + " * ".join(parts) + ")"
+    if isinstance(expr, sp.Pow):
+        base = _translate_loop_body_njit(expr.args[0], state)
+        exp = _translate_loop_body_njit(expr.args[1], state)
+        return f"({base} ** {exp})"
+    if isinstance(expr, KroneckerDelta):
+        # ``KroneckerDelta(a, b)`` appears in J-side canonical
+        # expressions when the delta's second argument is NOT the
+        # sum dummy (e.g. ``δ(i, k)`` where ``i`` is the outer index
+        # and ``k`` is the diff index). Emit a Python conditional —
+        # valid both for pure Python (inline path) and ``@njit``
+        # (module path). For J-side kernels both operand names are
+        # loop variables in scope (``outer_name`` and the diff
+        # index name), so the comparison resolves at runtime.
+        #
+        # Integer (``1`` / ``0``) instead of float (``1.0`` /
+        # ``0.0``) so callers can build *integer-valued* index
+        # expressions like ``Tsp_all[off + k - 1 + 2 *
+        # KroneckerDelta(k, 0)]`` to clamp out-of-range stencil
+        # accesses at boundary cells without introducing a float
+        # index that numpy refuses. Downstream arithmetic with the
+        # float bodies of ``sp.Sum`` / ``sp.Mul`` still promotes to
+        # float as needed via Python's own int→float coercion.
+        a_code = _translate_loop_body_njit(expr.args[0], state)
+        b_code = _translate_loop_body_njit(expr.args[1], state)
+        return f"(1 if {a_code} == {b_code} else 0)"
+    if isinstance(expr, sp.Indexed):
+        base_name = expr.base.name
+        ctx = state.get('sparse_walker_ctx')
+        if ctx is not None and base_name == ctx['base_name']:
+            # Rewrite sparse walker access to a CSR data load. Index
+            # correctness (must be [outer, dummy]) is guaranteed by
+            # ``_collect_sparse_walkers`` at __init__ time.
+            return f"_sz_csr_{base_name}_data[{ctx['kk_var']}]"
+        # Point access to a sparse 2-D Param *outside* any walker.
+        # Common when the canonical Jacobian collapses a ``δ(j, k)``
+        # inside ``Sum(..., j)`` into the point ``M[row, k]``. Numba
+        # cannot type ``csc_array`` function arguments, so rewrite
+        # this to a module-level ``@njit`` scalar-lookup helper and
+        # record the walker name so the caller (LoopEqnDiff.__init__
+        # or the module_printer) emits the helper definition.
+        var_map = state.get('var_map')
+        if (var_map is not None and len(expr.indices) == 2):
+            from Solverz.equation.param import ParamBase
+            sol_obj = var_map.get(base_name)
+            if (isinstance(sol_obj, ParamBase)
+                    and getattr(sol_obj, 'sparse', False)
+                    and sol_obj.dim == 2):
+                row_code = _translate_loop_body_njit(
+                    expr.indices[0], state)
+                col_code = _translate_loop_body_njit(
+                    expr.indices[1], state)
+                # A sparse Jacobian kernel knows the row and the column of
+                # every nonzero it evaluates, so it can read the entry at a
+                # position computed when the pattern is built instead of
+                # searching the row for it (issue #179). ``point_position``
+                # returns None where the entry does not follow from the
+                # nonzero alone, and the search helper is used there.
+                point_position = state.get('point_position')
+                if point_position is not None:
+                    code = point_position(base_name, row_code, col_code)
+                    if code is not None:
+                        return code
+                state.setdefault('sparse_point_helpers', set()).add(
+                    base_name)
+                call_args = [row_code, col_code] + _csr_point_args(
+                    base_name, state.get('walker_args', ()))
+                return (f"_sz_csr_{base_name}_point("
+                        f"{', '.join(call_args)})")
+        index_strs = [_translate_loop_body_njit(idx, state)
+                      for idx in expr.indices]
+        return f"{base_name}[{', '.join(index_strs)}]"
+    if isinstance(expr, sp.Idx):
+        return expr.name
+    if isinstance(expr, sp.Symbol):
+        return expr.name
+    if isinstance(expr, sp.Integer):
+        # Integer literals must stay int in the generated Python
+        # source — numpy 2.x rejects float scalars as array
+        # indices, and ``Cp[0]`` / ``indices[_sz_kk]`` show up in
+        # both the body (scalar Param element access) and the
+        # sparse-walker inner loop.
+        return str(int(expr))
+    if expr is sp.oo:
+        return 'np.inf'
+    if expr is -sp.oo:
+        return '-np.inf'
+    if isinstance(expr, (sp.Float, sp.Rational)):
+        return str(float(expr))
+    if isinstance(expr, int):
+        return str(expr)
+    if isinstance(expr, float):
+        return str(expr)
+    # Sympy / Solverz function nodes — trig, exp / log, abs, sign,
+    # heaviside, arctan2, etc. Matches the numpy backends Solverz's
+    # own ``_numpycode`` methods emit (see
+    # ``Solverz/sym_algebra/functions.py``), so the LoopEqn-generated
+    # code uses the same symbols numba already imports at module level.
+    if isinstance(expr, sp.Function):
+        fname = expr.func.__name__
+        mapped = _FUNCTION_NUMPY_MAP.get(fname)
+        if mapped is not None:
+            # A transcendental function of one entry of a Var reads that
+            # entry of a vector which the caller computes once per call,
+            # instead of being evaluated wherever the body reads it, which
+            # inside a Sum is once per stored entry (issue #183). The vector
+            # holds the same numbers, so the result is unchanged.
+            hoist = state.get('hoist')
+            arg = expr.args[0] if len(expr.args) == 1 else None
+            if (hoist is not None and fname in _HOISTED_FUNCTIONS
+                    and isinstance(arg, sp.Indexed) and len(arg.indices) == 1):
+                vector = hoist(mapped, arg.base.name)
+                if vector is not None:
+                    index_code = _translate_loop_body_njit(arg.indices[0], state)
+                    return f"{vector}[{index_code}]"
+            args_code = [_translate_loop_body_njit(a, state)
+                         for a in expr.args]
+            return f"{mapped}({', '.join(args_code)})"
+        # Fallback for Solverz / SolMuseum function nodes that carry
+        # their own ``_numpycode`` method (e.g. ``SolPde`` subclasses
+        # like ``kt1_ode``, ``kt2_ode``, ``minmod``, ``switch_minmod``
+        # from SolMuseum — every instance emits
+        # ``SolMF.pde.<classname>(<args>)``). Delegate to that method
+        # via a minimal printer whose ``_print`` just recurses back
+        # into this body translator so each argument is rewritten
+        # with the current ``state`` (Indexed ``[outer, inner]``
+        # walker context, ``_sz_loop_dk`` diff index handling, etc.).
+        if hasattr(expr, '_numpycode'):
+            class _MinimalPrinter:
+                def _print(self, arg, **_kwargs):
+                    return _translate_loop_body_njit(arg, state)
+
+            try:
+                return expr._numpycode(_MinimalPrinter())
+            except Exception:
+                pass
+    raise NotImplementedError(
+        f"LoopEqn njit body translator does not yet handle "
+        f"{type(expr).__name__}: {expr!r}"
+    )
+
+
+# Map sympy / Solverz ``Function`` node ``.func.__name__`` → the
+# numpy (or ``SolCF``) call the LoopEqn translator emits. Names are
+# chosen to match what Solverz's existing ``_numpycode`` methods in
+# ``Solverz/sym_algebra/functions.py`` already emit so generated
+# modules / the inline exec namespace both have the callable in scope.
+_FUNCTION_NUMPY_MAP = {
+    # sympy standard
+    'sin': 'np.sin',
+    'cos': 'np.cos',
+    'tan': 'np.tan',
+    'asin': 'np.arcsin',
+    'acos': 'np.arccos',
+    'atan': 'np.arctan',
+    'exp': 'np.exp',
+    'log': 'np.log',
+    'sqrt': 'np.sqrt',
+    # sympy Abs; Solverz re-exports under the same class name.
+    'Abs': 'np.abs',
+    # Solverz-specific names (``Solverz.sym_algebra.functions``).
+    'ln': 'np.log',
+    'Sign': 'np.sign',
+    'atan2': 'np.arctan2',
+    # Heaviside needs Solverz's numba-friendly custom helper, not
+    # ``np.heaviside`` (which takes an explicit second argument).
+    'heaviside': 'SolCF.Heaviside',
+    'Heaviside': 'SolCF.Heaviside',
+}
+
+# The functions whose value at an entry of a Var a LoopEqn kernel reads from a
+# vector computed once per call (issue #183): the transcendental ones, which
+# cost far more than the load that replaces them.
+_HOISTED_FUNCTIONS = frozenset({'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'exp', 'log', 'ln'})
+
+
+def _hoisting(var_map, vectors: Dict[str, tuple]):
+    """The ``hoist`` callback of :func:`_translate_loop_body_njit`.
+
+    ``hoist(np_func, base_name)`` returns the name of the vector that holds
+    ``np_func`` of every entry of the 1-D Var ``base_name`` and records it in
+    ``vectors`` as name → ``(np_func, base_name)``, or returns None when
+    ``base_name`` is not such a Var. The caller of the generated function
+    computes every recorded vector once per evaluation, as
+    ``np_func(base_name)``, and passes it on (issue #183).
+    """
+    from Solverz.variable.ssymbol import Var
+
+    def hoist(np_func, base_name):
+        obj = var_map.get(base_name)
+        if not isinstance(obj, Var) or np.ndim(obj.value) != 1:
+            return None
+        name = f"_sz_h_{np_func.rsplit('.', 1)[-1]}_{base_name}"
+        vectors.setdefault(name, (np_func, base_name))
+        return name
+    return hoist
+
+
+def expand_trig_differences(expr, var_map):
+    """Rewrite ``cos(X[p] - X[q])`` as ``cos X[p] cos X[q] + sin X[p] sin X[q]``
+    and ``sin(X[p] - X[q])`` as ``sin X[p] cos X[q] - cos X[p] sin X[q]``,
+    wherever ``X`` is a Var of ``var_map`` (issue #183).
+
+    The generated code then evaluates the sine and cosine of single entries,
+    which it reads from vectors computed once per call, and no trigonometric
+    function per stored entry of a ``Sum``. The values change at the level of
+    rounding. Any other argument, such as a difference of two Vars or of a Var
+    and a Param, is left as it is. Both SymPy's and Solverz's ``sin`` and
+    ``cos`` are rewritten, each into functions of its own kind.
+    """
+    from Solverz.variable.ssymbol import Var
+    from Solverz.sym_algebra.functions import cos as sol_cos, sin as sol_sin
+
+    kinds = {sp.sin: (sp.sin, sp.cos), sp.cos: (sp.sin, sp.cos),
+             sol_sin: (sol_sin, sol_cos), sol_cos: (sol_sin, sol_cos)}
+
+    def difference(arg):
+        if not isinstance(arg, sp.Add) or len(arg.args) != 2:
+            return None
+        plus = [a for a in arg.args if isinstance(a, sp.Indexed)]
+        minus = [a.args[1] for a in arg.args
+                 if isinstance(a, sp.Mul) and len(a.args) == 2
+                 and a.args[0] == -1 and isinstance(a.args[1], sp.Indexed)]
+        if len(plus) != 1 or len(minus) != 1:
+            return None
+        p, q = plus[0], minus[0]
+        if (p.base != q.base or len(p.indices) != 1 or len(q.indices) != 1
+                or not isinstance(var_map.get(p.base.name), Var)):
+            return None
+        return p, q
+
+    def is_difference(e):
+        return type(e) in kinds and len(e.args) == 1 and difference(e.args[0]) is not None
+
+    def expand(e):
+        s, c = kinds[type(e)]
+        p, q = difference(e.args[0])
+        if type(e) is c:
+            return c(p) * c(q) + s(p) * s(q)
+        return s(p) * c(q) - c(p) * s(q)
+
+    return expr.replace(is_difference, expand)

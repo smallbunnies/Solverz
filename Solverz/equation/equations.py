@@ -122,6 +122,8 @@ class Equations:
                         f"{list(args)} and elsewhere with {list(known[1])}; a dispatcher calls a "
                         f"kernel once, so every declaration names the same arguments in the same "
                         f"order")
+        if not self._kernels:
+            return
         clash = sorted(set(self._kernels) & (set(self.SYMBOLS) | set(self._intermediates)))
         if clash:
             raise ValueError(
@@ -149,6 +151,8 @@ class Equations:
                     f"Intermediate {node.name!r} of equation {eqn.name!r} is bound to another "
                     f"definition by an earlier equation: {node.expr} against {known.expr}")
             self._intermediates[node.name] = node
+        if not self._intermediates:
+            return
         clash = sorted(set(self._intermediates) & set(self.SYMBOLS))
         if clash:
             raise ValueError(
