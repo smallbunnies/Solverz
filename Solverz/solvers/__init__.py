@@ -2,5 +2,5 @@ from Solverz.solvers.daesolver import *
 from Solverz.solvers.nlaesolver import *
 from Solverz.solvers.fdesolver import fdae_solver
 from Solverz.solvers.option import Opt
-from Solverz.solvers.laesolver import set_linsolver, get_linsolver, linsolver, KLU_AVAILABLE
+from Solverz.solvers.laesolver import set_linsolver, get_linsolver, linsolver, KLU_AVAILABLE, KLU_Z_AVAILABLE
 from Solverz.solvers.klu_backend import set_klu_matching, klu_matching_enabled
