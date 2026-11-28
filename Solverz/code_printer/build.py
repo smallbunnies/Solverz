@@ -166,7 +166,7 @@ def fingerprint(module_code, eqn_parameter, constant_data_slices):
 
 def _is_hit(location, key):
     try:
-        with open(os.path.join(location, _FINGERPRINT_FILE)) as f:
+        with open(os.path.join(location, _FINGERPRINT_FILE), encoding='utf-8') as f:
             return f.read().strip() == key and os.path.exists(os.path.join(location, 'num_func.py'))
     except OSError:
         return False
@@ -181,7 +181,8 @@ def _write(root, dirname, key, sources, auxiliary):
         init_code, module_code, dependency_code = sources
         create_python_module(dirname, init_code, module_code, dependency_code,
                              auxiliary, directory=tmp_parent)
-        with open(os.path.join(tmp_parent, dirname, _FINGERPRINT_FILE), 'w') as f:
+        with open(os.path.join(tmp_parent, dirname, _FINGERPRINT_FILE), 'w',
+                  encoding='utf-8', newline='\n') as f:
             f.write(key + '\n')
         if os.path.exists(location):
             shutil.rmtree(location)

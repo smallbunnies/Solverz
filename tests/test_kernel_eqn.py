@@ -749,11 +749,13 @@ def test_the_shared_file_is_written_once_and_named_by_its_text(tmp_path):
     text = 'from numba import njit\n'
     key = assembly_key(text)
     path = write_assembly(str(tmp_path), key, text)
-    assert path == assembly_file(str(tmp_path), key) and open(path).read() == text
+    with open(path, encoding='utf-8') as f:
+        assert path == assembly_file(str(tmp_path), key) and f.read() == text
     stamp = os.stat(path).st_mtime_ns
     os.utime(path, ns=(stamp - 10 ** 9, stamp - 10 ** 9))
     assert write_assembly(str(tmp_path), key, 'other text') == path
-    assert open(path).read() == text and os.stat(path).st_mtime_ns == stamp - 10 ** 9
+    with open(path, encoding='utf-8') as f:
+        assert f.read() == text and os.stat(path).st_mtime_ns == stamp - 10 ** 9
     module_dir = tmp_path / 'model_x'
     module_dir.mkdir()
     with pytest.raises(ImportError, match='assembly_0123456789abcdef.py .* missing'):

@@ -143,23 +143,65 @@ def test_a_first_step_above_hmax(model, backend, scheme, grid):
         assert sol.T[1] == 0.1, 'the first step was not clamped to hmax'
 
 
-@pytest.mark.parametrize('solver, tend, last', [('klu', 6543.21, -9.09e-13), ('klu', 1618.03, 2.27e-13),
-                                                 ('superlu', 6886.87, -9.09e-13), ('superlu', 7137.71, 9.09e-13)],
-                         ids=['klu-overshoot', 'klu-undershoot', 'superlu-overshoot', 'superlu-undershoot'])
-def test_a_last_stretch_that_misses_tend(model, solver, tend, last):
+def _find_missing_tend(dae, y0, solver, overshoot):
+    """Find ``(tend, hinit, last)`` on ``dae_test`` whose stretched final step
+    ``t_k + (tend - t_k)`` misses ``tend`` by one ulp in the requested
+    direction, independent of platform or BLAS rounding.
+
+    A positive ``overshoot`` selects a span where ``t_k + (tend - t_k)`` equals
+    ``tend + spacing(tend)``, so legacy takes a backward final step of
+    ``-spacing(tend)``; ``overshoot=False`` selects an undershoot with a
+    forward final step of ``+spacing(tend)``.
+    """
+    want = 1 if overshoot else -1
+    with linsolver(solver):
+        for hinit in (1e-2, 2e-2, 3e-2, 5e-2, 7e-2):
+            ref = Rodas(dae, [0.0, 1e8], y0.copy(),
+                        Opt(scheme='rodas4', rtol=1e-3, atol=1e-6, hinit=hinit))
+            if ref.stats.ret is not None or ref.stats.nreject != 0:
+                continue
+            T = ref.T
+            for k in range(2, len(T) - 1):
+                tk = float(T[k])
+                if tk < 2.0:
+                    continue
+                lo = max(float(T[j]) + 2.0 * float(T[j + 1] - T[j]) for j in range(k))
+                hi = float(T[k + 1])
+                b = int(np.floor(np.log2(tk)))
+                a = max(lo, 2.0 ** (b + 1) + tk)
+                c = min(hi, 2.0 ** (b + 2))
+                if a >= c:
+                    continue
+                x = np.float64(0.5 * (a + c))
+                for _ in range(4):
+                    d = (tk + (x - tk)) - x
+                    if d != 0.0 and np.sign(d) == want:
+                        return float(x), hinit, float(-d)
+                    x = np.nextafter(x, c)
+    raise AssertionError(f"could not find a span for {solver} with overshoot={overshoot}")
+
+
+@pytest.mark.parametrize('solver, overshoot', [
+    ('klu', True), ('klu', False),
+    ('superlu', True), ('superlu', False),
+], ids=['klu-overshoot', 'klu-undershoot', 'superlu-overshoot', 'superlu-undershoot'])
+def test_a_last_stretch_that_misses_tend(model, solver, overshoot):
     """Legacy stretches its last step to ``dt = tend - t``, and ``t + dt`` can
     miss ``tend`` by an ulp. Its end test ``|tend - t| < spacing(1)`` then
     fails, and it takes one more step of that ulp, backwards after an
-    overshoot; the compatible configuration takes the same steps. The two
-    backends differ in the last bits of the steps, so each has its own
-    spans."""
+    overshoot; the compatible configuration takes the same steps. The span is
+    selected from an actual trajectory on the running backend so that both
+    signs occur deterministically on every platform and BLAS stack."""
     if solver == 'klu' and not KLU_AVAILABLE:
         pytest.skip('libklu is not available')
     dae, y0 = model('dae_test')
+    tend, hinit, last = _find_missing_tend(dae, y0, solver, overshoot)
     with linsolver(solver):
-        sol = _parity(dae, y0, [0, tend], dict(scheme='rodas4', rtol=1e-3, atol=1e-6))
+        sol = _parity(dae, y0, [0.0, tend],
+                      dict(scheme='rodas4', rtol=1e-3, atol=1e-6, hinit=hinit))
     assert sol.T[-1] == tend
-    np.testing.assert_allclose(sol.T[-1] - sol.T[-2], last, rtol=0.01)
+    assert sol.T[-1] - sol.T[-2] == last
+    assert abs(last) == np.spacing(tend)
 
 
 def _second_state():
