@@ -81,7 +81,7 @@ MODULE_BOUND_NAMES: frozenset[str] = frozenset({
     'np', 'sps', 'SolCF', 'njit', 'os', 'load', 'auxiliary', 'setting',
     'current_module_dir', 'row', 'col', 'row_hvp', 'col_hvp', 'data_hvp',
     'p__', 'y__', 'p', 'y', 'mdl', 'time', '_sz_coo2csc', '_F_size_',
-    'F_', 'J_', 'Hvp_', 'inner_F', 'inner_J', 'inner_Hvp',
+    'F_', 'J_', 'J_data_', 'Hvp_', 'inner_F', 'inner_J', 'inner_Hvp',
     'inner_H', 'inner_DH', 'inner_D2H', 't', 'out',
     'inner_F_kernels', 'inner_J_kernels',
 })

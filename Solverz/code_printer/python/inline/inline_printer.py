@@ -222,6 +222,25 @@ def print_Hvp(eqs_type: str,
     return pycode(Jd, fully_qualified_modules=False)
 
 
+def _print_J_data_inline(code_J: str) -> str:
+    """Derive an inline ``J_data_`` function from a sparse ``print_J`` source.
+
+    Returns the flat 1-D float64 COO values array aligned with
+    ``eqs.jac.parse_row_col_data()`` without constructing a CSC matrix.
+    """
+    lines = code_J.splitlines()
+    if not lines or not lines[0].startswith('def J_('):
+        raise ValueError("Expected sparse print_J source starting with 'def J_('")
+    lines[0] = 'def J_data_(' + lines[0][len('def J_('):]
+    for i in range(len(lines) - 1, -1, -1):
+        stripped = lines[i].lstrip()
+        if stripped.startswith('return '):
+            indent = lines[i][:len(lines[i]) - len(stripped)]
+            lines[i] = f'{indent}return np.asarray(data, dtype=float)'
+            break
+    return '\n'.join(lines)
+
+
 def made_numerical(eqs: SymEquations,
                    y: Vars,
                    sparse=False,
@@ -269,6 +288,13 @@ def made_numerical(eqs: SymEquations,
     custom_func.update(eqs.kernels)
     F = Solverzlambdify(code_F, 'F_', modules=[custom_func]+modules)
     J = Solverzlambdify(code_J, 'J_', modules=[custom_func]+modules)
+    if sparse:
+        row0, col0, _ = eqs.jac.parse_row_col_data()
+        jac_shape = tuple(int(s) for s in eqs.jac.shape)
+        code_J_data = _print_J_data_inline(code_J)
+        J_data = Solverzlambdify(code_J_data, 'J_data_', modules=[custom_func]+modules)
+        J._solverz_j_data = J_data
+        J._solverz_jac_pattern = (row0, col0, jac_shape)
     if make_hvp:
         HVP = Solverzlambdify(code_HVP, 'Hvp_', modules=[custom_func]+modules)
     p = parse_p(eqs.PARAM)

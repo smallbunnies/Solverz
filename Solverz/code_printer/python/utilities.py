@@ -177,14 +177,29 @@ class IfNone(Function):
         return self._numpycode(printer, **kwargs)
 
 
+def extract_expr_symbols(expr) -> List:
+    """Return ordered list of unique base variable/parameter/alias symbols
+    referenced by ``expr``, matching ``Eqn.obtain_symbols`` without
+    constructing a throwaway :class:`Eqn`."""
+    temp = {}
+    if hasattr(expr, 'free_symbols'):
+        for s in expr.free_symbols:
+            if isinstance(s, (iVar, Para, idx, iAliasVar)):
+                temp[s.name] = s
+            elif isinstance(s, (IdxVar, IdxPara, IdxAliasVar)):
+                temp[s.name0] = s.symbol0
+                temp.update(s.SymInIndex)
+    return [temp[k] for k in sorted(temp)]
+
+
 def print_F_J_prototype(eqs_type: str, func_name: str, nstep=0, out=False):
-    """The prototype of ``F_`` or ``J_``.
+    """The prototype of ``F_``, ``J_``, or ``J_data_``.
 
     With ``out=True`` the parameter list ends in ``out=None``, the array the
     residual is written into when the caller supplies one: the in-place form
     of SciML's ``f!(du, u, p, t)``, spelled the way NumPy spells it.
     """
-    if func_name not in ['F_', 'J_']:
+    if func_name not in ['F_', 'J_', 'J_data_']:
         raise ValueError(f"Func name {func_name} not supported!")
     t, y_, p_ = symbols('t y_ p_', real=True)
     if eqs_type == 'DAE' or eqs_type == 'FDAE':
