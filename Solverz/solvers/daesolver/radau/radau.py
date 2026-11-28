@@ -27,12 +27,12 @@ References
 
 from typing import List
 import numpy as np
-from scipy.sparse.linalg import splu
 
 from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
-from Solverz.solvers.laesolver import lu_decomposition, model_cache
+from Solverz.solvers.laesolver import model_cache
+from Solverz.solvers.pencil import PencilCache
 
 from Solverz.solvers.daesolver.radau import param as P
 
@@ -231,6 +231,7 @@ def Radau(dae: nDAE,
 
     M = dae.M.tocsc() if hasattr(dae.M, 'tocsc') else dae.M
     p = dae.p
+    pencil = PencilCache(backend=getattr(opt, 'linsolver', None), cache=model_cache(dae))
 
     # Constants from SciML tableau.
     GAMMA = P.GAMMA
@@ -304,10 +305,9 @@ def Radau(dae: nDAE,
         alpha_dt = ALPHA / h
         beta_dt = BETA / h
         try:
-            LU1 = lu_decomposition((J_cache - gamma_dt * M).tocsc(), cache=model_cache(dae))
+            LU1 = pencil.factor_real(M, J_cache, alpha=-gamma_dt, beta=1.0)
             cscale = alpha_dt + 1j * beta_dt
-            Wc = (J_cache.astype(complex) - cscale * M.astype(complex)).tocsc()
-            LU2 = lu_decomposition(Wc)  # complex -> auto superlu fallback
+            LU2 = pencil.factor_complex(M, J_cache, alpha=-cscale, beta=1.0)
             stats.ndecomp += 2
         except Exception:
             h *= 0.25

@@ -28,6 +28,7 @@ ALLOWED = {
     'Solverz.solvers.parser',
     'Solverz.solvers.laesolver',
     'Solverz.solvers.klu_backend',
+    'Solverz.solvers.pencil',
     'Solverz.solvers.daesolver.daeic',
     'Solverz.solvers.daesolver.rodas.param',
     'Solverz.solvers.daesolver.rodas.rodas',

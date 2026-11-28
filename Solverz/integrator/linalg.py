@@ -1,7 +1,6 @@
 """The iteration matrix ``W = M - (dt*gamma) J`` of an integration: its
 assembly, its factorization and its solves."""
 import numpy as np
-from numba import njit
 from scipy.linalg.lapack import dgetrf, dgetrs
 from scipy.sparse import csc_array, diags_array
 
@@ -10,172 +9,18 @@ from scipy.sparse import csc_array, diags_array
 import Solverz.solvers.klu_backend as klu_backend
 from Solverz.solvers.klu_backend import KLUCache, klu_decomposition, klu_matching_enabled
 from Solverz.solvers.laesolver import lu_decomposition, model_cache
+from Solverz.solvers.pencil import (
+    _InputPattern,
+    _UnionPattern,
+    _assemble_w,
+    _csc_float64,
+    _equal_pattern,
+    _keys,
+    _same_memory,
+)
 from Solverz.integrator.algorithm import StepFailure
 
 __all__ = []
-
-
-@njit(cache=True, error_model='numpy')
-def _assemble_w(m_slot, m_val, j_slot, j_val, dtgamma, indices, j_dup, j_sum, w, rscale):
-    """Write the row-scaled ``M - dtgamma J`` into ``w`` and its row scaling
-    into ``rscale``, on the union pattern, with the operations of the SciPy
-    chain of ``IterationMatrix.build`` in their order.
-
-    ``m_slot[k]`` and ``j_slot[k]`` are the positions in ``w`` of the
-    ``k``-th stored entry of ``M`` and of ``J``, and ``indices[p]`` is the row
-    of position ``p``. ``j_sum`` is scratch of the size of ``w`` when ``j_dup``
-    is true. NumPy's error model makes ``1 / 0`` give ``inf``, as the chain
-    does, where the Python model would raise ``ZeroDivisionError``.
-    """
-    nnz = w.shape[0]
-    n = rscale.shape[0]
-    # SciPy's subtraction sums the duplicates of each operand from zero, in
-    # storage order, and subtracts the two sums, so the scaled duplicates of J
-    # are summed apart before the subtraction; without duplicates the sum is
-    # the one scaled entry, which is subtracted directly
-    for p in range(nnz):
-        w[p] = 0.0
-    for k in range(m_slot.shape[0]):
-        w[m_slot[k]] += m_val[k]
-    if j_dup:
-        for p in range(nnz):
-            j_sum[p] = 0.0
-        for k in range(j_slot.shape[0]):
-            j_sum[j_slot[k]] += dtgamma * j_val[k]
-        for p in range(nnz):
-            w[p] = w[p] - j_sum[p]
-    else:
-        for k in range(j_slot.shape[0]):
-            p = j_slot[k]
-            w[p] = w[p] - dtgamma * j_val[k]
-    # the row maxima of |M - dtgamma J|, into rscale; the maximum is exact in
-    # any order, and a NaN is kept once met, as np.maximum keeps it
-    for r in range(n):
-        rscale[r] = 0.0
-    for p in range(nnz):
-        a = abs(w[p])
-        r = indices[p]
-        if a > rscale[r] or a != a:
-            rscale[r] = a
-    for r in range(n):
-        rscale[r] = 1.0 / rscale[r]
-    # SciPy drops an exact zero of M - dtgamma J and a zero scale, that of a
-    # row whose maximum is inf, before the product, so neither turns into the
-    # NaN of 0 * inf; such an entry is an explicit zero here
-    for p in range(nnz):
-        v = w[p]
-        s = rscale[indices[p]]
-        if v != 0.0 and s != 0.0:
-            w[p] = v * s
-        else:
-            w[p] = 0.0
-
-
-def _same_memory(a, ref):
-    """Whether the array ``a`` is ``ref``, or a contiguous view of exactly the
-    memory of ``ref``.
-
-    SciPy builds every ``csc_array`` with ``indices[:nnz]``, a new view of the
-    array it is given, so the ``indices`` of two Jacobians of a rendered
-    model are two views of one array, not one object. A view whose bytes
-    cover the whole of the array that owns the memory starts at its first
-    byte. ``ref`` is kept alive by the caller, so the owner cannot be freed
-    and its memory handed to another array.
-    """
-    if a is ref:
-        return True
-    if ref is None:
-        return False
-    owner = a if a.base is None else a.base
-    ref_owner = ref if ref.base is None else ref.base
-    return (owner is ref_owner and type(owner) is np.ndarray and owner.base is None
-            and a.dtype == ref.dtype and a.shape == ref.shape
-            and a.flags.c_contiguous and ref.flags.c_contiguous and a.nbytes == owner.nbytes)
-
-
-def _equal_pattern(A, indptr, indices):
-    """Whether the CSC matrix ``A`` has the pattern ``(indptr, indices)``, by value."""
-    return (A.indptr.shape == indptr.shape and A.indices.shape == indices.shape
-            and np.array_equal(A.indptr, indptr) and np.array_equal(A.indices, indices))
-
-
-class _InputPattern:
-    """The pattern of ``M`` or ``J`` for which the slots of a ``_UnionPattern``
-    were computed.
-
-    ``indptr`` and ``indices`` are the caller's arrays, kept to recognize the
-    next matrix by its memory, which costs no pass over the pattern. A matrix
-    with other arrays is compared by value with the private copies, since
-    each Jacobian of an inline model, for one, comes with new arrays of the
-    same pattern; it then becomes the matrix recognized by memory.
-    """
-
-    __slots__ = ('indptr', 'indices', 'indptr_copy', 'indices_copy')
-
-    def __init__(self, A):
-        self.indptr, self.indices = A.indptr, A.indices
-        self.indptr_copy, self.indices_copy = A.indptr.copy(), A.indices.copy()
-
-    def holds(self, A):
-        if _same_memory(A.indptr, self.indptr) and _same_memory(A.indices, self.indices):
-            return True
-        if _equal_pattern(A, self.indptr_copy, self.indices_copy):
-            self.indptr, self.indices = A.indptr, A.indices
-            return True
-        return False
-
-    def forget(self):
-        """Compare the next matrix by value, after its arrays may have been changed in place."""
-        self.indptr = self.indices = None
-
-
-def _keys(A, n):
-    """``col * n + row`` of every stored entry of the CSC matrix ``A``, in storage order."""
-    indptr = np.asarray(A.indptr, dtype=np.int64)
-    col = np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr))
-    return col * n + np.asarray(A.indices[:indptr[-1]], dtype=np.int64)
-
-
-class _UnionPattern:
-    """The canonical CSC pattern of ``M + J``, on which the default
-    configuration assembles ``W``, and the position in it of every stored
-    entry of ``M`` and of ``J``.
-
-    The pattern holds every entry that ``M`` or ``J`` stores, so an entry
-    that SciPy would drop as an exact zero stays as an explicit zero, and the
-    pattern of ``W`` is that of the model rather than of its values. Its rows
-    are sorted and unique, so ``W`` is canonical by construction. ``indices``
-    and ``indptr`` are read-only, since every ``W`` of the pattern holds them.
-    """
-
-    __slots__ = ('indptr', 'indices', 'm', 'j', 'm_slot', 'j_slot', 'j_dup', 'j_sum')
-
-    def __init__(self, M, J, n):
-        m_key, j_key = _keys(M, n), _keys(J, n)
-        key = np.concatenate((m_key, j_key))
-        key.sort()
-        first = np.ones(key.size, dtype=bool)
-        first[1:] = key[1:] != key[:-1]
-        key = key[first]
-        # int32 when it fits, so that neither csc_array nor KLU converts the
-        # index arrays at every factorization
-        idx = np.int32 if max(key.size, n) < np.iinfo(np.int32).max else np.int64
-        self.indices = (key % n).astype(idx)
-        self.indptr = np.zeros(n + 1, dtype=idx)
-        self.indptr[1:] = np.cumsum(np.bincount(key // n, minlength=n))
-        self.indices.flags.writeable = False
-        self.indptr.flags.writeable = False
-        self.m, self.j = _InputPattern(M), _InputPattern(J)
-        self.m_slot = np.searchsorted(key, m_key)
-        self.j_slot = np.searchsorted(key, j_key)
-        j_sorted = np.sort(j_key)
-        self.j_dup = bool(np.any(j_sorted[1:] == j_sorted[:-1]))
-        self.j_sum = np.empty(key.size if self.j_dup else 0)
-
-
-def _csc_float64(A, n):
-    """Whether ``A`` is a SciPy CSC matrix of float64 entries and shape ``(n, n)``."""
-    return getattr(A, 'format', None) == 'csc' and A.shape == (n, n) and A.data.dtype == np.float64
 
 
 class IterationMatrix:
@@ -315,7 +160,7 @@ class IterationMatrix:
         n = self.n
         if self.fixed_pattern and _csc_float64(M, n) and _csc_float64(J, n):
             pat = self._pattern
-            if pat is None or not (pat.m.holds(M) and pat.j.holds(J)):
+            if pat is None or not (pat.m.holds(M, _equal_pattern) and pat.j.holds(J, _equal_pattern)):
                 pat = self._pattern = _UnionPattern(M, J, n)
             m_val, j_val = M.data, J.data
             # the kernel does not check its bounds
