@@ -228,13 +228,13 @@ def csc_matvec(data, indices, indptr, shape, x):
 @njit(cache=True)
 def csr_matvec(indptr, indices, data, x):
     n = indptr.shape[0] - 1
-    out = np.zeros(n, dtype=np.float64)
+    out = np.zeros(n, dtype=(data[:0] * x[:0]).dtype)
     for i in range(n):
-        s = 0.0
+        s = out[i]
         for p in range(indptr[i], indptr[i + 1]):
             s += data[p] * x[indices[p]]
         out[i] = s
     return out
 
 
-from Solverz.num_api.sparse_ops import CooToCsc, precompute_csc_map, csc_from_map  # noqa: E402, F401
+from Solverz.num_api.sparse_ops import CooToCsc, as_scalar, precompute_csc_map, csc_from_map  # noqa: E402, F401

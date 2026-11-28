@@ -9,12 +9,20 @@ import numpy as np
 from scipy.sparse import csc_array, _sparsetools
 
 __all__ = [
+    "as_scalar",
     "precompute_csc_map",
     "csc_from_map",
     "CooToCsc",
     "csr_matvec_np",
     "csc_matvec_np",
 ]
+
+
+def as_scalar(v):
+    """Extract the scalar element of a length-1 NumPy array, or pass a Python
+    scalar through unchanged. Used by plain-Python chunked dispatchers when
+    forwarding scalar parameters to ``@njit`` chunks."""
+    return v.flat[0] if isinstance(v, np.ndarray) else v
 
 
 def precompute_csc_map(row, col, shape):
@@ -122,8 +130,16 @@ class CooToCsc:
         without repeating the sort or duplicate analysis."""
         obj = cls.__new__(cls)
         obj.shape = (int(shape[0]), int(shape[1]))
-        obj.indptr = np.asarray(indptr)
-        obj.indices = np.asarray(indices)
+        indptr_arr = np.asarray(indptr)
+        if indptr_arr.flags.writeable:
+            indptr_arr = indptr_arr.copy()
+            indptr_arr.flags.writeable = False
+        indices_arr = np.asarray(indices)
+        if indices_arr.flags.writeable:
+            indices_arr = indices_arr.copy()
+            indices_arr.flags.writeable = False
+        obj.indptr = indptr_arr
+        obj.indices = indices_arr
         obj.nnz = int(obj.indices.size)
         obj.has_duplicates = bool(has_dups)
         map_arr = np.asarray(map_idx, dtype=np.int64)
@@ -143,6 +159,11 @@ class CooToCsc:
             self.has_duplicates,
             self.shape,
         )
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.indptr.flags.writeable = False
+        self.indices.flags.writeable = False
 
     def __call__(self, data):
         return csc_from_map(

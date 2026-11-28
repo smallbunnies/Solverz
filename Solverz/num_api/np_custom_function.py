@@ -13,6 +13,7 @@ from scipy.sparse import diags, csc_array, coo_array, linalg as sla, issparse
 
 from Solverz.num_api.sparse_ops import (
     CooToCsc,
+    as_scalar,
     precompute_csc_map,
     csc_from_map,
     csr_matvec_np as csr_matvec,

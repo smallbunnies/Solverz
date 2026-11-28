@@ -49,7 +49,7 @@ __all__ = [
     'nr_method', 'continuous_nr', 'sicnm', 'lm',
     'fdae_solver',
     'Opt',
-    'set_linsolver', 'get_linsolver', 'linsolver', 'KLU_AVAILABLE',
+    'set_linsolver', 'get_linsolver', 'linsolver', 'KLU_AVAILABLE', 'KLU_Z_AVAILABLE',
     'set_klu_matching', 'klu_matching_enabled',
     # Utilities
     'save', 'load', 'save_result', 'count_time', 'derive_incidence_matrix',
