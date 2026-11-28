@@ -310,6 +310,8 @@ class SharedNodes:
                                      or any(t.is_chunked for t in self.f_tables))
         skip_j = allow_chunking and (_exceeds_chunk_budget(self.reduced_J)
                                      or any(t.is_chunked for t in self.j_tables))
+        skip_hvp = allow_chunking and (_exceeds_chunk_budget(self.reduced_Hvp)
+                                       or any(t.is_chunked for t in self.hvp_tables))
         self.shared_F, self.locals_F, self.reduced_F = (
             ([], {k: [] for k in self.reduced_F}, dict(self.reduced_F))
             if skip_f else self._share(self.reduced_F)
@@ -318,7 +320,10 @@ class SharedNodes:
             ([], {k: [] for k in self.reduced_J}, dict(self.reduced_J))
             if skip_j else self._share(self.reduced_J)
         )
-        self.shared_Hvp, self.locals_Hvp, self.reduced_Hvp = self._share(self.reduced_Hvp)
+        self.shared_Hvp, self.locals_Hvp, self.reduced_Hvp = (
+            ([], {k: [] for k in self.reduced_Hvp}, dict(self.reduced_Hvp))
+            if skip_hvp else self._share(self.reduced_Hvp)
+        )
 
     def _share(self, reduced: Dict):
         """``(shared, locals, reduced)`` over the kernel expressions of one

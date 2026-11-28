@@ -20,10 +20,11 @@ import numpy as np
 from sympy import Symbol, pycode, symbols
 from sympy.codegen.ast import Assignment, FunctionDefinition, FunctionPrototype, Return, real
 
-from Solverz.code_printer.python.cse import cse_statements
+from Solverz.code_printer.python.cse import cse_statements, hoist_large_shared_subexprs
 from Solverz.code_printer.python.module.chunker import (
     build_var_slice_map,
     emit_chunk_function,
+    emit_shared_prepass_functions,
     get_chunk_limits,
     should_chunk,
     split_by_budget,
@@ -140,17 +141,71 @@ def _node_table_call_in_chunked(table, var_slices: Dict[str, Tuple[str, slice]],
     return FunctionCall(table.func, call_args)
 
 
+def _non_1d_param_names(PARAM: Dict[str, ParamBase]) -> set:
+    return {
+        nm for nm, p_obj in PARAM.items()
+        if getattr(p_obj, 'dim', 1) != 1 or getattr(p_obj, 'sparse', False)
+    }
+
+
+def _emit_prepass_calls_into_body(body, call_specs, vec_set, buf_set, local_set):
+    """Append dispatcher call statements for cross-chunk hoisted pre-passes
+    and register produced ``_sz_xsh_*`` names in ``local_set``."""
+    for out_names, fn_name, call_arg_names, scalar_args in call_specs:
+        call_exprs = [
+            _chunk_call_arg_expr(nm, vec_set, buf_set, local_set, scalar_args)
+            for nm in call_arg_names
+        ]
+        lhs_sym = Symbol(', '.join(out_names), real=True)
+        body.append(Assignment(lhs_sym, FunctionCall(fn_name, call_exprs)))
+        local_set.update(out_names)
+
+
 def print_inner_Hvp(var_addr: Address,
                     PARAM: Dict[str, ParamBase],
                     hvp: Hvp,
                     nstep: int = 0,
                     cse=True,
-                    sharing: SharedNodes | None = None):
-    """Print the ``inner_Hvp`` dispatcher and its kernels."""
+                    sharing: SharedNodes | None = None,
+                    allow_chunking: bool = False):
+    """Print the ``inner_Hvp`` dispatcher and its kernels (or budget-bounded
+    chunks when ``allow_chunking=True`` and the symbolic block budget is
+    exceeded)."""
     _, var_list = print_var(var_addr, nstep)
     _, param_list = print_param(PARAM)
     args = [symbols(var.name, real=True) for var in var_list + param_list]
     tables = sharing.hvp_tables if sharing is not None else []
+
+    sym_blocks = []
+    addr_by_ele_0 = 0
+    for eqn_name, jbs_row in hvp.blocks_sorted.items():
+        for var, jb in jbs_row.items():
+            addr_by_ele = slice(addr_by_ele_0, addr_by_ele_0 + jb.SpEleSize)
+            if not jb.IsDeriNumber:
+                sym_blocks.append((eqn_name, var, jb, addr_by_ele))
+            addr_by_ele_0 += jb.SpEleSize
+
+    lim_items, lim_chars = get_chunk_limits()
+    use_chunked = False
+    if allow_chunking and len(sym_blocks) > 1:
+        if len(sym_blocks) > lim_items:
+            use_chunked = True
+        else:
+            est_chars = 0
+            for eqn_name, var, jb, _ in sym_blocks:
+                expr = (sharing.reduced_Hvp[(eqn_name, var)]
+                        if (sharing is not None and (eqn_name, var) in sharing.reduced_Hvp)
+                        else jb.SpDeriExpr)
+                est_chars += len(str(expr)) + 30
+                if est_chars > lim_chars:
+                    use_chunked = True
+                    break
+    if allow_chunking and any(getattr(t, 'is_chunked', False) for t in tables):
+        use_chunked = True
+
+    if use_chunked:
+        return _emit_chunked_inner_Hvp(sym_blocks, var_addr, PARAM, nstep, tables, sharing, cse)
+
     fp = FunctionPrototype(real, 'inner_Hvp',
                            [symbols('_data_hvp', real=True), symbols('v_', real=True)]
                            + SharedNodes.buffer_symbols(tables) + args)
@@ -158,38 +213,104 @@ def print_inner_Hvp(var_addr: Address,
 
     code_sub_inner_Hvp_blocks = []
     count = 0
-    addr_by_ele_0 = 0
-    for eqn_name, jbs_row in hvp.blocks_sorted.items():
-        for var, jb in jbs_row.items():
-            rhs = jb.SpDeriExpr
-            addr_by_ele = slice(addr_by_ele_0, addr_by_ele_0 + jb.SpEleSize)
-            if not jb.IsDeriNumber:
-                if sharing is not None and (eqn_name, var) in sharing.reduced_Hvp:
-                    reduced = sharing.reduced_Hvp[(eqn_name, var)]
-                    stmts, temps = [], sharing.locals_Hvp[(eqn_name, var)]
-                    names = SharedNodes.kernel_names(reduced, temps)
-                    SymbolsInDeri = [symbols(nm, real=True) for nm in names]
-                    call_args = [sharing.ref(nm, tables) for nm in names]
-                else:
-                    SymbolsInDeri_ = extract_expr_symbols(rhs)
-                    SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
-                    call_args = SymbolsInDeri
-                    stmts, (rhs_reduced,) = intermediate_statements(
-                        [rhs], reserved=[s.name for s in SymbolsInDeri])
-                    temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
-                body.append(Assignment(iVar('_data_hvp', internal_use=True)[addr_by_ele],
-                                       FunctionCall(f'inner_Hvp{int(count)}', call_args)))
-                fp1 = FunctionPrototype(real, f'inner_Hvp{int(count)}', SymbolsInDeri)
-                body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
-                fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
-                code_sub_inner_Hvp_blocks.append(pycode(fd1, fully_qualified_modules=False))
-                count += 1
-            addr_by_ele_0 += jb.SpEleSize
+    for eqn_name, var, jb, addr_by_ele in sym_blocks:
+        rhs = jb.SpDeriExpr
+        if sharing is not None and (eqn_name, var) in sharing.reduced_Hvp:
+            reduced = sharing.reduced_Hvp[(eqn_name, var)]
+            stmts, temps = [], sharing.locals_Hvp[(eqn_name, var)]
+            names = SharedNodes.kernel_names(reduced, temps)
+            SymbolsInDeri = [symbols(nm, real=True) for nm in names]
+            call_args = [sharing.ref(nm, tables) for nm in names]
+        else:
+            SymbolsInDeri_ = extract_expr_symbols(rhs)
+            SymbolsInDeri = [symbols(arg.name, real=True) for arg in SymbolsInDeri_]
+            call_args = SymbolsInDeri
+            stmts, (rhs_reduced,) = intermediate_statements(
+                [rhs], reserved=[s.name for s in SymbolsInDeri])
+            temps, reduced = cse_statements(rhs_reduced) if cse else ([], rhs_reduced)
+        body.append(Assignment(iVar('_data_hvp', internal_use=True)[addr_by_ele],
+                               FunctionCall(f'inner_Hvp{int(count)}', call_args)))
+        fp1 = FunctionPrototype(real, f'inner_Hvp{int(count)}', SymbolsInDeri)
+        body1 = [*print_definitions(stmts, cse), *temps, Return(reduced)]
+        fd1 = FunctionDefinition.from_FunctionPrototype(fp1, body1)
+        code_sub_inner_Hvp_blocks.append(pycode(fd1, fully_qualified_modules=False))
+        count += 1
     body.append(Return(iVar('_data_hvp', internal_use=True)))
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return {'code_inner_Hvp': pycode(fd, fully_qualified_modules=False),
             'code_sub_inner_Hvp': code_sub_inner_Hvp_blocks,
-            'hvp_buffers': tables}
+            'hvp_buffers': tables,
+            'chunked': False}
+
+
+def _emit_chunked_inner_Hvp(sym_blocks, var_addr, PARAM, nstep, tables, sharing, cse):
+    lim_items, lim_chars = get_chunk_limits()
+    var_slices = build_var_slice_map(var_addr, nstep)
+    vec_names = _state_vec_names(nstep)
+    dyn_names = _dynamic_param_names(PARAM)
+    scalar_params = _scalar_static_param_names(PARAM)
+    non_1d_params = _non_1d_param_names(PARAM)
+    vec_set = set(vec_names)
+    buf_set = {t.buffer for t in tables}
+    local_set = {'_data_hvp', 'v_'} | set(dyn_names)
+
+    raw_exprs = [
+        (sharing.reduced_Hvp[(eqn_name, var)]
+         if (sharing is not None and (eqn_name, var) in sharing.reduced_Hvp)
+         else jb.SpDeriExpr)
+        for eqn_name, var, jb, _ in sym_blocks
+    ]
+    hoisted_stmts = []
+    if cse and sharing is not None:
+        hoisted_stmts, raw_exprs = hoist_large_shared_subexprs(raw_exprs)
+
+    items = [
+        (addr_by_ele, expr, True)
+        for (_, _, _, addr_by_ele), expr in zip(sym_blocks, raw_exprs)
+    ]
+    chunks = split_by_budget(
+        items, lim_items, lim_chars,
+        len_fn=lambda it: len(str(it[1])) + 30,
+    )
+
+    body = []
+    for t in tables:
+        body.append(_node_table_call_in_chunked(t, var_slices, set(dyn_names)))
+
+    pre_srcs, pre_calls, scalar_hoisted = emit_shared_prepass_functions(
+        '_sz_Hvp_shared', hoisted_stmts, var_slices, tables=tables,
+        cse=cse, scalar_params=scalar_params, non_1d_params=non_1d_params,
+    )
+    _emit_prepass_calls_into_body(body, pre_calls, vec_set, buf_set, local_set)
+
+    code_sub_inner_Hvp_blocks = list(pre_srcs)
+    for ci, ch in enumerate(chunks):
+        fn_name = f'_sz_Hvp_chunk_{ci}'
+        src, call_arg_names, scalar_args = emit_chunk_function(
+            fn_name, '_data_hvp', ch, var_slices, tables=tables,
+            cse=cse, shared_intermediates=(sharing is not None),
+            doc=f'Hvp chunk {ci} ({len(ch)} blocks)',
+            scalar_params=scalar_params,
+            scalar_locals=scalar_hoisted,
+            non_1d_params=non_1d_params,
+        )
+        code_sub_inner_Hvp_blocks.append(src)
+        call_exprs = [_chunk_call_arg_expr(nm, vec_set, buf_set, local_set, scalar_args)
+                      for nm in call_arg_names]
+        body.append(FunctionCall(fn_name, call_exprs))
+
+    proto_args = ([symbols('_data_hvp', real=True), symbols('v_', real=True)]
+                  + [symbols(v, real=True) for v in vec_names]
+                  + [symbols('p_', real=True)]
+                  + SharedNodes.buffer_symbols(tables)
+                  + [symbols(nm, real=True) for nm in dyn_names])
+    body.append(Return(iVar('_data_hvp', internal_use=True)))
+    fp = FunctionPrototype(real, 'inner_Hvp', proto_args)
+    fd = FunctionDefinition.from_FunctionPrototype(fp, body)
+    return {'code_inner_Hvp': pycode(fd, fully_qualified_modules=False),
+            'code_sub_inner_Hvp': code_sub_inner_Hvp_blocks,
+            'hvp_buffers': tables,
+            'chunked': True}
 
 
 def _classify_jac_block(jb, PARAM):
@@ -485,14 +606,23 @@ def _emit_chunked_inner_J(
     buf_set = {t.buffer for t in tables}
     local_set = {'_data_'} | set(dyn_names) | set(extra_names)
 
-    # Prepare (addr_slice, expr, is_plain) items using reduced_J when available
-    items = []
-    for eqn_name, var, jb, addr_by_ele in sym_blocks:
-        if sharing is not None and (eqn_name, var) in sharing.reduced_J:
-            expr = sharing.reduced_J[(eqn_name, var)]
-        else:
-            expr = jb.SpDeriExpr
-        items.append((addr_by_ele, expr, jb.DeriType != 'matrix'))
+    # Prepare (addr_slice, expr, is_plain) items using reduced_J when available,
+    # hoisting large cross-chunk shared subexpressions BEFORE budget splitting
+    # so shared multi-term denominators/sums are computed once, not duplicated.
+    raw_exprs = [
+        (sharing.reduced_J[(eqn_name, var)]
+         if (sharing is not None and (eqn_name, var) in sharing.reduced_J)
+         else jb.SpDeriExpr)
+        for eqn_name, var, jb, _ in sym_blocks
+    ]
+    hoisted_stmts = []
+    if cse and sharing is not None:
+        hoisted_stmts, raw_exprs = hoist_large_shared_subexprs(raw_exprs)
+
+    items = [
+        (addr_by_ele, expr, jb.DeriType != 'matrix')
+        for (_, _, jb, addr_by_ele), expr in zip(sym_blocks, raw_exprs)
+    ]
 
     chunks = split_by_budget(
         items, lim_items, lim_chars,
@@ -505,7 +635,14 @@ def _emit_chunked_inner_J(
         body.append(_node_table_call_in_chunked(t, var_slices, set(dyn_names)))
 
     scalar_params = _scalar_static_param_names(PARAM)
-    code_sub_inner_J_blocks = []
+    non_1d_params = _non_1d_param_names(PARAM)
+    pre_srcs, pre_calls, scalar_hoisted = emit_shared_prepass_functions(
+        '_sz_J_shared', hoisted_stmts, var_slices, tables=tables,
+        cse=cse, scalar_params=scalar_params, non_1d_params=non_1d_params,
+    )
+    _emit_prepass_calls_into_body(body, pre_calls, vec_set, buf_set, local_set)
+
+    code_sub_inner_J_blocks = list(pre_srcs)
     for ci, ch in enumerate(chunks):
         fn_name = f'_sz_J_chunk_{ci}'
         src, call_arg_names, scalar_args = emit_chunk_function(
@@ -513,6 +650,8 @@ def _emit_chunked_inner_J(
             cse=cse, shared_intermediates=(sharing is not None),
             doc=f'Jacobian chunk {ci} ({len(ch)} blocks)',
             scalar_params=scalar_params,
+            scalar_locals=scalar_hoisted,
+            non_1d_params=non_1d_params,
         )
         code_sub_inner_J_blocks.append(src)
         call_exprs = [_chunk_call_arg_expr(nm, vec_set, buf_set, local_set, scalar_args)
@@ -724,6 +863,21 @@ def print_chunked_F(EQNs: Dict[str, Eqn],
         else:
             sym_items.append((addr, eqn.RHS, True))
 
+    # Hoist large cross-chunk shared subexpressions across plain F equations
+    # BEFORE budget splitting so multi-equation shared sums/expressions are
+    # evaluated once in a dedicated @njit pre-pass instead of duplicated.
+    hoisted_stmts = []
+    if cse and sharing is not None and sym_items:
+        plain_positions = [idx for idx, (_, _, is_p) in enumerate(sym_items) if is_p]
+        if len(plain_positions) >= 2:
+            hoisted_stmts, red_plain = hoist_large_shared_subexprs(
+                [sym_items[idx][1] for idx in plain_positions]
+            )
+            if hoisted_stmts:
+                for pos, new_e in zip(plain_positions, red_plain):
+                    addr_p, _, is_p = sym_items[pos]
+                    sym_items[pos] = (addr_p, new_e, is_p)
+
     indexed_items = list(zip(sym_eqn_names, sym_items))
     chunks_indexed = split_by_budget(
         indexed_items, lim_items, lim_chars,
@@ -783,7 +937,14 @@ def print_chunked_F(EQNs: Dict[str, Eqn],
     local_set = {'_F_'} | set(dyn_names) | mm_local_names | set(walker_args) | set(spm_extra_args)
 
     scalar_params = _scalar_static_param_names(PARAM)
-    sub_funcs = []
+    non_1d_params = _non_1d_param_names(PARAM)
+    pre_srcs, pre_calls, scalar_hoisted = emit_shared_prepass_functions(
+        '_sz_F_shared', hoisted_stmts, var_slices, tables=tables,
+        cse=cse, scalar_params=scalar_params, non_1d_params=non_1d_params,
+    )
+    _emit_prepass_calls_into_body(body, pre_calls, vec_set, buf_set, local_set)
+
+    sub_funcs = list(pre_srcs)
     for ci, ch in enumerate(chunks):
         fn_name = f'_sz_F_chunk_{ci}'
         src, call_arg_names, scalar_args = emit_chunk_function(
@@ -791,6 +952,8 @@ def print_chunked_F(EQNs: Dict[str, Eqn],
             cse=cse, shared_intermediates=(sharing is not None),
             doc=f'Residual chunk {ci} ({len(ch)} equations)',
             scalar_params=scalar_params,
+            scalar_locals=scalar_hoisted,
+            non_1d_params=non_1d_params,
         )
         sub_funcs.append(src)
         call_exprs = [_chunk_call_arg_expr(nm, vec_set, buf_set, local_set, scalar_args)

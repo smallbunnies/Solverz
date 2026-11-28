@@ -366,3 +366,126 @@ def test_coo_to_csc_from_precomputed_readonly_and_pickle_roundtrip():
 def test_klu_z_available_in_top_level_all():
     assert 'KLU_Z_AVAILABLE' in Solverz.__all__
     assert hasattr(Solverz, 'KLU_Z_AVAILABLE')
+
+
+# ---------------------------------------------------------------------------
+# 7. Cross-chunk shared CSE (#53) + integer-indexed Ones(1) stripping + chunked Hvp (#54)
+# ---------------------------------------------------------------------------
+
+def test_cross_chunk_shared_cse_prevents_denominator_blowup(tmp_path):
+    """Regression test for #53 (COI frequency equation): 120 derivatives sharing
+    one 120-term denominator must hoist the denominator once into a shared
+    @njit pre-pass instead of duplicating it across 120 chunks."""
+    n = 120
+    m = Model()
+    m.w_coi = Var('w_coi', [1.0])
+    m.w = Var('w', np.linspace(0.95, 1.05, n))
+    m.Tj = Param('Tj', np.linspace(2.0, 8.0, n))
+    m.st = Param('st', np.ones(n))
+    num = sum(m.Tj[i] * m.w[i] * m.st[i] for i in range(n))
+    den = sum(m.Tj[i] * m.st[i] for i in range(n))
+    m.eqn_coi = Eqn('eqn_coi', m.w_coi - num / den)
+    m.eqn_w = Eqn('eqn_w', m.w - 1.0)
+
+    sae, y0 = m.create_instance()
+    mdl_in = made_numerical(sae, y0, backend='inline', sparse=True)
+    mdl_jit, code = made_numerical(
+        sae, y0, backend='module', directory=str(tmp_path / 'jit'), jit=True, output_code=True
+    )
+    mdl_nj = made_numerical(
+        sae, y0, backend='module', directory=str(tmp_path / 'nj'), jit=False
+    )
+
+    src = code['module']
+    assert 'def _sz_J_shared_0(' in src
+    assert '@njit(cache=True)\ndef _sz_J_shared_0(' in src
+    # Compact O(N) source, NOT O(N^2) blowup
+    assert len(src) < 40_000, f'Unexpected source blowup: {len(src)} chars'
+    assert src.count('def _sz_J_chunk_') <= 5
+    # Integer-indexed scalar derivatives should strip np.ones(1)
+    j0_start = src.index('def _sz_J_chunk_0(')
+    j0_end = src.find('\ndef ', j0_start + 1)
+    j0_body = src[j0_start:j0_end if j0_end != -1 else len(src)]
+    assert 'np.ones(1)' not in j0_body
+
+    rng = np.random.default_rng(7)
+    y_probe = y0.array + rng.uniform(-0.1, 0.1, size=y0.array.shape)
+    np.testing.assert_allclose(mdl_jit.F(y_probe, mdl_jit.p), mdl_in.F(y_probe, mdl_in.p), rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(mdl_nj.F(y_probe, mdl_nj.p), mdl_in.F(y_probe, mdl_in.p), rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        mdl_jit.J(y_probe, mdl_jit.p).toarray(), mdl_in.J(y_probe, mdl_in.p).toarray(),
+        rtol=1e-13, atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        mdl_nj.J(y_probe, mdl_nj.p).toarray(), mdl_in.J(y_probe, mdl_nj.p).toarray(),
+        rtol=1e-13, atol=1e-14,
+    )
+
+
+def test_cross_chunk_shared_cse_topological_nested_hoisting():
+    """Verify ``hoist_large_shared_subexprs`` handles shared base denominators
+    used at multiple powers and nested heavy subexpressions in topological order."""
+    from sympy import Symbol
+    from Solverz.code_printer.python.cse import hoist_large_shared_subexprs
+
+    xs = [Symbol(f'x{i}', real=True) for i in range(10)]
+    ks = [Symbol(f'k{i}', real=True) for i in range(10)]
+    denom = sum(xs[i] * ks[i] for i in range(10))
+
+    # Case A: denom appears inside both 1/denom (5 exprs) and 1/denom**2 (5 exprs)
+    exprs_a = [xs[i] / denom for i in range(5)] + [ks[i] / denom**2 for i in range(5)]
+    hoisted_a, red_a = hoist_large_shared_subexprs(exprs_a)
+    assert len(hoisted_a) == 1
+    assert hoisted_a[0].rhs == denom
+    assert all(not r.has(denom) for r in red_a)
+
+    # Case B: nested heavy subexpression denom (repeated inside B and outside)
+    # wrapped inside a non-flattened node (1/B) so SymPy preserves B as a subtree
+    B = sin(denom) + cos(denom) + denom**2 + xs[0] * xs[1] + xs[2] * xs[3]
+    exprs_b = [xs[0] / denom, xs[1] / denom, xs[2] / B, xs[3] / B, xs[4] / B]
+    hoisted_b, red_b = hoist_large_shared_subexprs(exprs_b)
+    assert len(hoisted_b) == 2
+    assert hoisted_b[0].rhs == denom
+    # Second hoisted expression must reference the first hoisted symbol
+    assert hoisted_b[1].rhs.has(hoisted_b[0].lhs)
+    assert not hoisted_b[1].rhs.has(denom)
+    assert all(not r.has(denom) for r in red_b)
+
+
+@pytest.mark.parametrize('jit', [False, True])
+def test_chunked_hvp_parity_and_structure(tmp_path, jit):
+    """Verify budget-chunked Hvp codegen matches inline HVP to machine
+    precision under both jit=True and jit=False."""
+    n = 75
+    m = Model()
+    for i in range(n):
+        setattr(m, f'x{i}', Var(f'x{i}', 0.4 + 0.01 * (i % 5)))
+    for i in range(n):
+        xi = getattr(m, f'x{i}')
+        xn = getattr(m, f'x{(i + 1) % n}')
+        setattr(m, f'f{i}', Eqn(f'f{i}', xi**3 + sin(xn) + 0.5 * xi * xn - 1.0))
+    sae, y0 = m.create_instance()
+
+    mdl_in = made_numerical(sae, y0, backend='inline', sparse=True, make_hvp=True)
+    mdl_mod, code = made_numerical(
+        sae, y0, backend='module', directory=str(tmp_path), jit=jit,
+        make_hvp=True, output_code=True,
+    )
+
+    src = code['module']
+    assert 'def _sz_Hvp_chunk_0(' in src
+    assert 'def _sz_Hvp_chunk_1(' in src
+    assert '@njit(cache=True)\ndef inner_Hvp(' not in src
+    if jit:
+        assert '@njit(cache=True)\ndef _sz_Hvp_chunk_0(' in src
+    else:
+        assert '@njit' not in src
+
+    rng = np.random.default_rng(99)
+    for _ in range(2):
+        y_p = y0.array + rng.uniform(-0.2, 0.2, size=y0.array.shape)
+        v_p = rng.uniform(-1.0, 1.0, size=y0.array.shape)
+        H_in = mdl_in.HVP(y_p, mdl_in.p, v_p).toarray()
+        H_mod = mdl_mod.HVP(y_p, mdl_mod.p, v_p).toarray()
+        np.testing.assert_allclose(H_mod, H_in, rtol=1e-12, atol=1e-13)
+

@@ -23,11 +23,12 @@ from __future__ import annotations
 import os
 from typing import Callable, Dict, List, Sequence, Tuple
 
-from sympy import Basic, Function, Integer, Symbol, pycode, symbols
+import numpy as np
+from sympy import Basic, Function, Integer, Symbol, Tuple as SymTuple, pycode, symbols
 from sympy.codegen.ast import Assignment, FunctionDefinition, FunctionPrototype, Return, real
 
 from Solverz.code_printer.python.cse import cse_statements, shared_cse_statements
-from Solverz.code_printer.python.utilities import print_definitions, with_docstring
+from Solverz.code_printer.python.utilities import FunctionCall, print_definitions, with_docstring
 from Solverz.sym_algebra.functions import Ones
 from Solverz.sym_algebra.intermediate import intermediate_statements, symbol_names
 from Solverz.sym_algebra.symbols import iVar
@@ -59,6 +60,24 @@ def _expr_is_scalar_safe(expr, allow_ones_1: bool = False) -> bool:
     return True
 
 
+def _is_int_indexed_1d(sym, non_1d_params: set | None = None) -> bool:
+    """True when ``sym`` is a single integer-indexed element of a 1-D vector
+    variable/parameter (e.g. ``Vm[3]``, ``Tj_syn[100]``, ``v_[0]``), which
+    evaluates to a scalar float in NumPy and Numba."""
+    if not hasattr(sym, 'name0'):
+        return False
+    if getattr(sym, 'SymInIndex', None):
+        return False
+    idx = getattr(sym, 'index', None)
+    if not isinstance(idx, (int, np.integer, Integer)):
+        return False
+    if getattr(sym, 'dim', 1) != 1:
+        return False
+    if non_1d_params and sym.name0 in non_1d_params:
+        return False
+    return True
+
+
 def _indexed_base_names(exprs) -> set:
     indexed = set()
     for e in exprs:
@@ -69,6 +88,7 @@ def _indexed_base_names(exprs) -> set:
                 indexed.add(s.name0)
     return indexed
 
+
 __all__ = [
     "CHUNK_MAX_ITEMS",
     "CHUNK_MAX_CHARS",
@@ -77,6 +97,7 @@ __all__ = [
     "should_chunk",
     "build_var_slice_map",
     "emit_chunk_function",
+    "emit_shared_prepass_functions",
 ]
 
 CHUNK_MAX_ITEMS = 64
@@ -147,6 +168,8 @@ def emit_chunk_function(
     shared_intermediates: bool = True,
     doc: str = '',
     scalar_params: set | None = None,
+    scalar_locals: set | None = None,
+    non_1d_params: set | None = None,
 ) -> Tuple[str, List[str], set]:
     """Emit one self-contained chunk function writing into ``target_name``.
 
@@ -155,7 +178,7 @@ def emit_chunk_function(
     fn_name : str
         Name of the generated chunk function, e.g. ``'_sz_F_chunk_0'``.
     target_name : str
-        Output array argument name (``'_F_'`` or ``'_data_'``).
+        Output array argument name (``'_F_'``, ``'_data_'``, or ``'_data_hvp'``).
     chunk_items : sequence of (slice, expr, is_plain)
         Each entry is ``(addr_slice, expr, is_plain)`` where ``is_plain`` is
         True when ``expr`` can participate in chunk-scoped CSE (no matrix node
@@ -172,6 +195,12 @@ def emit_chunk_function(
     scalar_params : set[str] or None
         Names of plain length-1 static parameters that can safely be passed as
         Python/NumPy float scalars instead of 1-element arrays.
+    scalar_locals : set[str] or None
+        Names of precomputed local temporaries (such as scalar ``_sz_xsh_*``
+        cross-chunk hoisted values) already known to hold scalar floats.
+    non_1d_params : set[str] or None
+        Names of parameters that are 2-D or sparse (whose integer indexing
+        does not return a scalar).
 
     Returns
     -------
@@ -206,9 +235,6 @@ def emit_chunk_function(
         if not _expr_is_scalar_safe(e, allow_ones_1=True):
             array_required.update(symbol_names([e]))
 
-    # Identify scalar-only target items (length-1 output, scalar-safe ops,
-    # no vector/indexed/array-required operands): strip redundant ``* Ones(1)``
-    # broadcast and emit direct scalar store ``target[i] = ...``.
     def _sym_is_scalar(nm: str) -> bool:
         if nm in array_required:
             return False
@@ -218,26 +244,41 @@ def emit_chunk_function(
         if nm in node_lookup:
             sl = node_lookup[nm].slices[nm]
             return (sl.stop - sl.start) == 1
+        if scalar_locals is not None and nm in scalar_locals:
+            return True
         if scalar_params is not None and nm in scalar_params:
             return True
         return False
 
+    def _expr_all_operands_scalar(e, extra_scalar_names: set) -> bool:
+        if not isinstance(e, Basic):
+            return True
+        for s in e.free_symbols:
+            if hasattr(s, 'name0'):
+                if not _is_int_indexed_1d(s, non_1d_params):
+                    return False
+            else:
+                nm = getattr(s, 'name', str(s))
+                if nm not in extra_scalar_names and not _sym_is_scalar(nm):
+                    return False
+        return True
+
     local_def_names = {str(st.lhs) for st in def_stmts}
-    def_all_scalar = (
-        all(_expr_is_scalar_safe(st.rhs, allow_ones_1=False) for st in def_stmts)
-        and all(_sym_is_scalar(nm) for nm in (symbol_names([st.rhs for st in def_stmts]) - local_def_names))
-    ) if def_stmts else True
+    scalar_def_names = set()
+    for st in def_stmts:
+        if _expr_is_scalar_safe(st.rhs, allow_ones_1=False) and _expr_all_operands_scalar(st.rhs, scalar_def_names):
+            scalar_def_names.add(str(st.lhs))
 
     scalar_target_flags: List[bool] = []
     cleaned_exprs = []
     for (addr_slice, _, is_plain), e in zip(chunk_items, exprs):
         is_len1 = (addr_slice.stop - addr_slice.start) == 1
-        e_syms = symbol_names([e])
-        all_syms_scalar = all(
-            (nm in local_def_names and def_all_scalar) or _sym_is_scalar(nm)
-            for nm in e_syms
-        )
-        if is_len1 and is_plain and all_syms_scalar and _expr_is_scalar_safe(e, allow_ones_1=True):
+        if (
+            is_len1
+            and is_plain
+            and _expr_is_scalar_safe(e, allow_ones_1=True)
+            and _expr_all_operands_scalar(e, scalar_def_names)
+        ):
             if isinstance(e, Basic) and e.has(_ONES_1):
                 e = e.xreplace({_ONES_1: Integer(1)})
             scalar_target_flags.append(True)
@@ -355,3 +396,182 @@ def emit_chunk_function(
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     src = pycode(fd, fully_qualified_modules=False)
     return with_docstring(src, doc), call_arg_names, scalar_arg_names
+
+
+def emit_shared_prepass_functions(
+    prefix: str,
+    hoisted_stmts: Sequence[Assignment],
+    var_slices: Dict[str, Tuple[str, slice]],
+    tables=(),
+    cse: bool = True,
+    scalar_params: set | None = None,
+    non_1d_params: set | None = None,
+) -> Tuple[List[str], List[Tuple[List[str], str, List[str], set]], set]:
+    """Emit budget-bounded ``@njit`` pre-pass functions for cross-chunk hoisted
+    shared expressions (``_sz_xsh_0, _sz_xsh_1, ...``).
+
+    Returns
+    -------
+    func_sources : list[str]
+        Function source strings (without ``@njit`` decorator).
+    call_specs : list[tuple[out_names, fn_name, call_arg_names, scalar_arg_names]]
+        Ordered call descriptors for the plain-Python dispatcher.
+    scalar_hoisted : set[str]
+        Names of hoisted ``_sz_xsh_*`` symbols guaranteed to evaluate to scalar
+        floats.
+    """
+    if not hoisted_stmts:
+        return [], [], set()
+
+    _, lim_chars = get_chunk_limits()
+    groups = split_by_budget(
+        hoisted_stmts, 16, lim_chars,
+        len_fn=lambda st: len(str(st.rhs)) + 30,
+    )
+
+    node_lookup = {}
+    for t in tables:
+        for nm in t.slices:
+            node_lookup[nm] = t
+    table_order = {t.buffer: i for i, t in enumerate(tables)}
+
+    func_sources: List[str] = []
+    call_specs: List[Tuple[List[str], str, List[str], set]] = []
+    scalar_hoisted: set = set()
+
+    for gi, grp in enumerate(groups):
+        fn_name = f'{prefix}_{gi}'
+        raw_rhs = [st.rhs for st in grp]
+        indexed_names = _indexed_base_names(raw_rhs)
+        array_required = set(indexed_names)
+        for e in raw_rhs:
+            if not _expr_is_scalar_safe(e, allow_ones_1=False):
+                array_required.update(symbol_names([e]))
+
+        def _sym_is_scalar_pre(nm: str) -> bool:
+            if nm in array_required:
+                return False
+            if nm in var_slices:
+                _, sl = var_slices[nm]
+                return (sl.stop - sl.start) == 1
+            if nm in node_lookup:
+                sl = node_lookup[nm].slices[nm]
+                return (sl.stop - sl.start) == 1
+            if nm in scalar_hoisted:
+                return True
+            if scalar_params is not None and nm in scalar_params:
+                return True
+            return False
+
+        # Track scalar-valued hoisted outputs in dependency order
+        for st in grp:
+            if _expr_is_scalar_safe(st.rhs, allow_ones_1=False):
+                all_sc = True
+                if isinstance(st.rhs, Basic):
+                    for s in st.rhs.free_symbols:
+                        if hasattr(s, 'name0'):
+                            if not _is_int_indexed_1d(s, non_1d_params):
+                                all_sc = False
+                                break
+                        else:
+                            nm = getattr(s, 'name', str(s))
+                            if not _sym_is_scalar_pre(nm):
+                                all_sc = False
+                                break
+                if all_sc:
+                    scalar_hoisted.add(str(st.lhs))
+
+        # Local CSE inside each pre-pass group
+        out_names = [str(st.lhs) for st in grp]
+        shared_temps: List[Assignment] = []
+        local_temps_list: List[List[Assignment]] = [[] for _ in grp]
+        red_rhs = list(raw_rhs)
+        if cse and grp:
+            if len(grp) >= 2:
+                sh, locs, reds = shared_cse_statements(raw_rhs)
+                shared_temps = list(sh)
+                local_temps_list = [list(x) for x in locs]
+                red_rhs = list(reds)
+            else:
+                locs0, red0 = cse_statements(raw_rhs[0])
+                local_temps_list[0] = list(locs0)
+                red_rhs[0] = red0
+
+        local_assigned = set(out_names)
+        local_assigned.update(str(st.lhs) for st in shared_temps)
+        for locs in local_temps_list:
+            local_assigned.update(str(st.lhs) for st in locs)
+
+        all_rhs = ([st.rhs for st in shared_temps]
+                   + [st.rhs for locs in local_temps_list for st in locs]
+                   + list(red_rhs))
+        needed_names = sorted(symbol_names(all_rhs) - local_assigned)
+
+        used_vecs: List[str] = []
+        used_vecs_set = set()
+        var_unpack_stmts: List[Assignment] = []
+        used_buffers: List[str] = []
+        used_buffers_set = set()
+        node_unpack_stmts: List[Assignment] = []
+        extra_param_names: List[str] = []
+        scalar_arg_names: set = set()
+
+        for nm in needed_names:
+            if nm in var_slices:
+                vec_name, sl = var_slices[nm]
+                if vec_name not in used_vecs_set:
+                    used_vecs_set.add(vec_name)
+                    used_vecs.append(vec_name)
+                if (sl.stop - sl.start) == 1 and nm not in array_required:
+                    var_unpack_stmts.append(
+                        Assignment(iVar(nm), iVar(vec_name, internal_use=True)[sl.start])
+                    )
+                else:
+                    var_unpack_stmts.append(
+                        Assignment(iVar(nm), iVar(vec_name, internal_use=True)[sl])
+                    )
+            elif nm in node_lookup:
+                tbl = node_lookup[nm]
+                if tbl.buffer not in used_buffers_set:
+                    used_buffers_set.add(tbl.buffer)
+                    used_buffers.append(tbl.buffer)
+                sl = tbl.slices[nm]
+                if (sl.stop - sl.start) == 1 and nm not in array_required:
+                    node_unpack_stmts.append(
+                        Assignment(Symbol(nm, real=True), iVar(tbl.buffer, internal_use=True)[sl.start])
+                    )
+                else:
+                    node_unpack_stmts.append(
+                        Assignment(Symbol(nm, real=True), tbl.ref(nm))
+                    )
+            else:
+                extra_param_names.append(nm)
+                if scalar_params is not None and nm in scalar_params and nm not in array_required:
+                    scalar_arg_names.add(nm)
+
+        used_vecs.sort(key=lambda v: (-1 if v == 'y_' else int(v.split('_', 1)[1])))
+        used_buffers.sort(key=lambda b: table_order[b])
+
+        call_arg_names = used_vecs + used_buffers + extra_param_names
+        proto_syms = [symbols(nm, real=True) for nm in call_arg_names]
+
+        body: List = []
+        body.extend(var_unpack_stmts)
+        body.extend(node_unpack_stmts)
+        body.extend(shared_temps)
+        for st, locs, r in zip(grp, local_temps_list, red_rhs):
+            body.extend(locs)
+            body.append(Assignment(st.lhs, r))
+        out_syms = [st.lhs for st in grp]
+        if len(out_syms) == 1:
+            body.append(Return(out_syms[0]))
+        else:
+            body.append(Return(SymTuple(*out_syms)))
+
+        fp = FunctionPrototype(real, fn_name, proto_syms)
+        fd = FunctionDefinition.from_FunctionPrototype(fp, body)
+        src = pycode(fd, fully_qualified_modules=False)
+        func_sources.append(with_docstring(src, f'Cross-chunk shared expressions {gi} ({len(grp)} terms)'))
+        call_specs.append((out_names, fn_name, call_arg_names, scalar_arg_names))
+
+    return func_sources, call_specs, scalar_hoisted

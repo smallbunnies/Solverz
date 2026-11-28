@@ -38,6 +38,8 @@ from Solverz.sym_algebra.functions import MatrixFunction
 CSE_PREFIX = '_sz_cse_'
 #: prefix of the temporaries the kernels of a dispatcher share, reserved too
 SHARED_PREFIX = '_sz_shared_'
+#: prefix of cross-chunk hoisted subexpressions in chunked dispatchers
+XSHARED_PREFIX = '_sz_xsh_'
 #: the seam a benchmark wraps to time the analysis
 _cse = sympy.cse
 
@@ -136,3 +138,137 @@ def shared_cse_statements(exprs):
     for i in take:
         out[i] = out[i].xreplace(rename)
     return shared, locals_, out
+
+
+def _is_ones_1_node(node) -> bool:
+    return (
+        isinstance(node, sympy.Function)
+        and node.func.__name__ == 'Ones'
+        and len(node.args) == 1
+        and node.args[0] == 1
+    )
+
+
+def _ast_weight(expr) -> int:
+    """Iterative node-count weight of a SymPy expression (leaves and indexed
+    symbols count as 1)."""
+    if not isinstance(expr, sympy.Basic) or expr.is_Atom or hasattr(expr, 'name0'):
+        return 1
+    memo = {}
+    stack = [(expr, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if nid in memo:
+            continue
+        if node.is_Atom or hasattr(node, 'name0') or not node.args:
+            memo[nid] = 1
+            continue
+        if expanded:
+            memo[nid] = 1 + sum(memo[id(a)] for a in node.args)
+        else:
+            stack.append((node, True))
+            for a in node.args:
+                if id(a) not in memo:
+                    stack.append((a, False))
+    return memo[id(expr)]
+
+
+def hoist_large_shared_subexprs(exprs, min_weight: int = 8):
+    """Linear-time cross-chunk hoister for heavy subexpressions repeated across
+    two or more expressions.
+
+    Unlike full ``sympy.cse`` over all expressions (which hoists tiny 2-op
+    products and scales superlinearly on thousands of blocks), this walks each
+    unique AST object once via ``id`` memoization, selects compound
+    subexpressions with AST weight >= ``min_weight`` appearing in >= 2 distinct
+    expressions, and hoists them in topological ``(-len(users), -weight)``
+    order as ``_sz_xsh_<k>`` temporaries.
+
+    Returns ``(hoisted_assignments, reduced_exprs)``.
+    """
+    exprs = list(exprs)
+    take = [i for i, e in enumerate(exprs) if _takes_part(e)]
+    if len(take) < 2:
+        return [], exprs
+
+    weights: dict[int, int] = {}
+    heavy_counts: dict[int, dict[Expr, int]] = {}
+    users_of: dict[Expr, set[int]] = {}
+    total_occ: dict[Expr, int] = {}
+    weight_of: dict[Expr, int] = {}
+
+    for i in take:
+        root = exprs[i]
+        stack = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            nid = id(node)
+            if nid in weights:
+                continue
+            if node.is_Atom or hasattr(node, 'name0') or not node.args:
+                weights[nid] = 1
+                heavy_counts[nid] = {}
+                continue
+            if expanded:
+                w = 1
+                counts: dict[Expr, int] = {}
+                for a in node.args:
+                    aid = id(a)
+                    w += weights[aid]
+                    for h, c in heavy_counts[aid].items():
+                        counts[h] = counts.get(h, 0) + c
+                weights[nid] = w
+                if w >= min_weight and isinstance(node, Expr) and not _is_ones_1_node(node):
+                    counts[node] = counts.get(node, 0) + 1
+                heavy_counts[nid] = counts
+            else:
+                stack.append((node, True))
+                for a in node.args:
+                    if id(a) not in weights:
+                        stack.append((a, False))
+
+        for h, c in heavy_counts[id(root)].items():
+            u = users_of.get(h)
+            if u is None:
+                users_of[h] = {i}
+                total_occ[h] = c
+                weight_of[h] = weights[id(h)]
+            else:
+                u.add(i)
+                total_occ[h] += c
+
+    cands = [h for h, u in users_of.items() if len(u) >= 2]
+    if not cands:
+        return [], exprs
+
+    # Topological & maximal order using total occurrence multiplicity:
+    # - Strict subexpression Y of X has total_occ(Y) >= total_occ(X).
+    # - If total_occ(Y) > total_occ(X), Y appears outside X (either in another
+    #   expression or multiple times within the same expression), so Y is
+    #   hoisted first and substituted into X.
+    # - If total_occ(Y) == total_occ(X), Y occurs ONLY inside X, so weight(X) >
+    #   weight(Y) hoists X first and leaves Y with 0 live occurrences.
+    cands.sort(key=lambda h: (-total_occ[h], -weight_of[h]))
+
+    out = list(exprs)
+    hoisted: list[Assignment] = []
+    subs_map: dict[Expr, sympy.Symbol] = {}
+    sym_gen = numbered_symbols(XSHARED_PREFIX, real=True)
+
+    for h in cands:
+        h_sub = h.xreplace(subs_map) if subs_map else h
+        if _ast_weight(h_sub) < min_weight:
+            continue
+        live = [i for i in users_of[h] if out[i].has(h_sub)]
+        if len(live) < 2:
+            continue
+        sym = next(sym_gen)
+        hoisted.append(Assignment(sym, h_sub))
+        subs_map[h] = sym
+        subs_map[h_sub] = sym
+        rep = {h_sub: sym}
+        for i in live:
+            out[i] = out[i].xreplace(rep)
+
+    return hoisted, out

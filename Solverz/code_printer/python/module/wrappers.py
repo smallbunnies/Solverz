@@ -81,21 +81,38 @@ def print_Hvp(eqs_type: str,
               var_addr: Address,
               PARAM: Dict[str, ParamBase],
               nstep: int = 0,
-              buffers=()):
+              buffers=(),
+              chunked: bool = False):
     """Print the ``Hvp_`` wrapper."""
     if eqn_size != var_addr.total_size:
         raise ValueError(f"Hvp matrix, with size ({eqn_size}*{var_addr.total_size}), not square")
     fp = print_Hvp_prototype(eqs_type, 'Hvp_', nstep=nstep)
     body = []
     body.extend(SharedNodes.allocations(buffers))
-    var_assignments, var_list = print_var(var_addr, nstep)
-    body.extend(var_assignments)
-    param_assignments, param_list = print_param(PARAM)
-    body.extend(param_assignments)
-    body.extend(print_trigger(PARAM))
-    args = ([symbols('_data_hvp', real=True), symbols('v_', real=True)]
-            + SharedNodes.buffer_symbols(buffers) + var_list + param_list)
-    body.extend([Assignment(iVar('data_hvp', internal_use=True), FunctionCall('inner_Hvp', args))])
+    if chunked:
+        trigger_vars = set()
+        for param in PARAM.values():
+            if getattr(param, 'triggerable', False) and param.trigger_var:
+                trigger_vars.update(param.trigger_var)
+        body.extend(_print_var_subset(var_addr, trigger_vars, nstep))
+        dyn_assigns, dyn_names = _print_chunked_dynamic_params(PARAM)
+        body.extend(dyn_assigns)
+        args = ([FunctionCall('_data_hvp.copy', []),
+                 FunctionCall('np.asarray', [symbols('v_', real=True)])]
+                + _state_vec_symbols(nstep)
+                + [symbols('p_', real=True)]
+                + SharedNodes.buffer_symbols(buffers)
+                + [symbols(nm, real=True) for nm in dyn_names])
+        body.extend([Assignment(iVar('data_hvp', internal_use=True), FunctionCall('inner_Hvp', args))])
+    else:
+        var_assignments, var_list = print_var(var_addr, nstep)
+        body.extend(var_assignments)
+        param_assignments, param_list = print_param(PARAM)
+        body.extend(param_assignments)
+        body.extend(print_trigger(PARAM))
+        args = ([symbols('_data_hvp', real=True), symbols('v_', real=True)]
+                + SharedNodes.buffer_symbols(buffers) + var_list + param_list)
+        body.extend([Assignment(iVar('data_hvp', internal_use=True), FunctionCall('inner_Hvp', args))])
     body.extend([Return(coo_2_csc_hvp(eqn_size, var_addr.total_size))])
     fd = FunctionDefinition.from_FunctionPrototype(fp, body)
     return pycode(fd, fully_qualified_modules=False)

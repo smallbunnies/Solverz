@@ -347,13 +347,17 @@ def generate_modules(eqs: SymEquations,
                                     eqs.hvp,
                                     eqs.nstep,
                                     cse=cse,
-                                    sharing=sharing)
+                                    sharing=sharing,
+                                    allow_chunking=True)
+        hvp_chunked = bool(inner_Hvp.get('chunked', False))
+        code_dict["hvp_chunked"] = hvp_chunked
         code_dict["Hvp"] = print_Hvp(eqs.__class__.__name__,
                                      eqs.eqn_size,
                                      eqs.var_address,
                                      eqs.PARAM,
                                      eqs.nstep,
-                                     buffers=inner_Hvp['hvp_buffers'])
+                                     buffers=inner_Hvp['hvp_buffers'],
+                                     chunked=hvp_chunked)
         code_dict["inner_Hvp"] = inner_Hvp['code_inner_Hvp']
         code_dict["sub_inner_Hvp"] = inner_Hvp['code_sub_inner_Hvp']
 
@@ -739,7 +743,7 @@ def print_module_code(code_dict: Dict[str, str], numba=False):
     try:
         code += code_dict['Hvp']
         code += '\n\n'
-        if numba and not chunked_node_funcs:
+        if numba and not code_dict.get('hvp_chunked') and not chunked_node_funcs:
             code += '@njit(cache=True)\n'
         code += code_dict['inner_Hvp']
         code += '\n\n'
