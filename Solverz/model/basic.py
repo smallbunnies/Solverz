@@ -16,6 +16,8 @@ from Solverz.utilities.miscellaneous import rearrange_list
 
 class Model:
 
+    _INTERNAL_DICTS = ('eqn_dict', 'var_dict', 'param_dict', 'alias_dict', 'inter_dict')
+
     def __init__(self):
         self.eqn_dict = dict()
         self.var_dict: Dict[str, Var] = dict()
@@ -189,9 +191,98 @@ class Model:
 
         return eqs, y0
 
+    def rename(self, suffix: str, *, sep: str = '_') -> 'Model':
+        """Suffix every model-element attribute of ``self`` with ``f'{sep}{suffix}'``.
+
+        Renames ``Var``, ``ParamBase`` (including ``Param``, ``IdxParam``,
+        ``TimeSeriesParam``), ``AliasVar``, ``Eqn`` (including ``Ode``,
+        ``LoopEqn``, ``LoopOde``, ``KernelEqn``, ``KernelOde``),
+        ``Intermediate``, and ``IndexSet`` attributes in place, leaving
+        internal dicts and ``_``-prefixed private attributes untouched, and
+        returns ``self``.
+
+        Note that symbolic element ``.name`` attributes and cached SymPy
+        symbols are not mutated (callers construct suffixed symbols ahead of
+        time). Already-populated internal element dictionaries are re-keyed to
+        stay consistent.
+        """
+        if not isinstance(suffix, str) or not suffix:
+            raise ValueError(f"Model.rename() requires a non-empty string suffix, got {suffix!r}")
+
+        from Solverz.equation.eqn import IndexSet
+        element_types = (Var, ParamBase, AliasVar, Eqn, Intermediate, IndexSet)
+        skip = set(self._INTERNAL_DICTS)
+
+        old_keys = [
+            k for k, v in self.__dict__.items()
+            if k not in skip and not k.startswith('_') and isinstance(v, element_types)
+        ]
+        if not old_keys:
+            return self
+
+        renamed = {f"{k}{sep}{suffix}": self.__dict__[k] for k in old_keys}
+        remaining = set(self.__dict__) - set(old_keys)
+        collisions = sorted(set(renamed) & remaining)
+        if collisions:
+            raise ValueError(
+                f"Model.rename({suffix!r}) collides with existing attribute(s): {collisions}"
+            )
+
+        for k in old_keys:
+            del self.__dict__[k]
+        self.__dict__.update(renamed)
+
+        for dname in self._INTERNAL_DICTS:
+            d = getattr(self, dname, None)
+            if isinstance(d, dict) and d:
+                setattr(self, dname, {f"{k}{sep}{suffix}": v for k, v in d.items()})
+
+        return self
+
+    def merge(self, other: 'Model', *, overwrite: bool = False) -> 'Model':
+        """Merge public attributes and intermediates of ``other`` into ``self``.
+
+        Skips the internal dictionaries (``eqn_dict``, ``var_dict``,
+        ``param_dict``, ``alias_dict``, ``inter_dict``) and ``_``-prefixed
+        private attributes on ``other`` so private stamps and internal tables
+        are never clobbered. Any already-populated entries in
+        ``other.inter_dict`` are merged into ``self.inter_dict``.
+
+        When ``overwrite`` is False (default), differing values for the same
+        attribute name raise ``ValueError`` while shared/equal objects are
+        accepted. Returns ``self``.
+        """
+        if not isinstance(other, Model):
+            raise TypeError(f"Model.merge() expects a Model, got {type(other).__name__}")
+
+        skip = set(self._INTERNAL_DICTS)
+        incoming = {
+            k: v for k, v in other.__dict__.items()
+            if k not in skip and not k.startswith('_')
+        }
+        if overwrite:
+            self.__dict__.update(incoming)
+        else:
+            self._merge_with_collision_check(incoming)
+
+        if other.inter_dict:
+            if not overwrite:
+                inter_collisions = [
+                    k for k, v in other.inter_dict.items()
+                    if k in self.inter_dict and not _values_considered_equal(self.inter_dict[k], v)
+                ]
+                if inter_collisions:
+                    raise ValueError(
+                        f"Model.merge() would overwrite intermediate(s) with differing definitions: "
+                        f"{sorted(inter_collisions)}"
+                    )
+            self.inter_dict.update(other.inter_dict)
+
+        return self
+
     def add(self, m):
         if isinstance(m, Model):
-            self._merge_with_collision_check(m.__dict__)
+            self.merge(m)
         elif isinstance(m, (Var, ParamBase, Eqn, Ode, Intermediate)):
             self._merge_with_collision_check({m.name: m})
         elif isinstance(m, dict):

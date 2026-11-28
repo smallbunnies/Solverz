@@ -39,3 +39,31 @@ def test_address():
 
     assert a != a0
     assert a == b
+
+
+def test_address_slice_and_slices():
+    import pytest
+
+    a = Address()
+    a.add('x', 3)
+    a.add('empty', 0)
+    a.add('y', 2)
+
+    assert 'x' in a and 'empty' in a and 'z' not in a
+    assert len(a) == 3
+    assert a.slice('x') == slice(0, 3)
+    assert a.slice('empty') == slice(3, 3)
+    assert a.slice('y') == slice(3, 5)
+    assert a.slices() == {'x': slice(0, 3), 'empty': slice(3, 3), 'y': slice(3, 5)}
+
+    with pytest.raises(KeyError):
+        a.slice('missing')
+
+    a.reorder(['y', 'x', 'empty'])
+    assert a.slices() == {'y': slice(0, 2), 'x': slice(2, 5), 'empty': slice(5, 5)}
+
+    # slices() returns a fresh copy
+    snap = a.slices()
+    snap['mutated'] = slice(0, 1)
+    assert 'mutated' not in a
+
