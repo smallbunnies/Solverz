@@ -1,6 +1,6 @@
-# Solverz Modeling — Claude Code Skill
+# Solverz Modeling Agent Skill
 
-This directory is a [Claude Code](https://claude.com/claude-code) skill (also usable by Codex, Cowork, Claude.ai, and other Claude Agent SDK harnesses) that teaches Claude how to use Solverz for symbolic modeling and numerical simulation. It is bundled with the Solverz source tree so the skill content stays in lockstep with the public API across releases.
+This directory is an agent skill usable by Antigravity, Codex, Claude Code, and other agent harnesses that teaches coding agents how to use Solverz for symbolic modeling and numerical simulation. It is bundled with the Solverz source tree so the skill content stays in lockstep with the public API across releases.
 
 ## What's in here
 
@@ -16,17 +16,17 @@ This directory is a [Claude Code](https://claude.com/claude-code) skill (also us
 
 ## Installing on your machine
 
-If you use Claude Code, symlink this directory into your global skill registry once per machine:
+Symlink this directory into your global skill registry once per machine:
 
 ```sh
-ln -sfn "$(pwd)/.claude/skills/solverz-modeling" ~/.claude/skills/solverz-modeling
+ln -sfn "$(pwd)/.agents/skills/solverz-modeling" ~/.agents/skills/solverz-modeling
 ```
 
-(Run from the Solverz repo root. The symlink target is the path to *this* directory.)
+Run this from the Solverz repo root so the symlink target points to this directory. If your agent harness reads `~/.claude/skills/`, symlink into `~/.claude/skills/solverz-modeling` instead.
 
-After the symlink is in place, `git pull` updates the skill content automatically — no re-install step. Verify by opening a new Claude Code session: the `solverz-modeling` skill should appear in the available-skills list, and the description should auto-trigger when you mention `Mat_Mul`, `made_numerical`, `Rodas`, `nr_method`, etc.
+After the symlink is in place, `git pull` updates the skill content automatically with no re-install step. Verify by opening a new agent session, where the `solverz-modeling` skill should appear in the available-skills list and auto-trigger when you mention `Mat_Mul`, `made_numerical`, `Rodas`, `nr_method`, etc.
 
-You can skip the symlink entirely if you only use Claude Code from inside a Solverz checkout — `<cwd>/.claude/skills/` is auto-discovered, so the skill loads automatically when you launch `claude` from any subdirectory of this repo.
+You can skip the symlink entirely if you only run your agent from inside a Solverz checkout, since `<cwd>/.agents/skills/` is auto-discovered from any subdirectory of this repo.
 
 ## Sync rule (for Solverz contributors)
 

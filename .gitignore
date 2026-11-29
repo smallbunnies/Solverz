@@ -26,10 +26,10 @@ Solverz/share
 Solverz/_version.py
 /.venv
 /review_notes/
-# claude-mem session memory file injected by Codex transcript watch
-/AGENTS.md
-# Claude Code harness per-session lock files (ScheduleWakeup, /loop)
-.claude/*.lock
+# Agent harness local files and lock files
+.agents/*.lock
+.agents/settings.local.json
+.agents/worktrees/
 
 # rendered modules a printer test leaves behind
 Solverz/code_printer/python/module/test/Solverz_test*/
