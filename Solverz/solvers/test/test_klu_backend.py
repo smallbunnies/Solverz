@@ -8,9 +8,15 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import splu
 import pytest
 
-from Solverz.solvers.klu_backend import KLU_AVAILABLE, klu_decomposition, KLUCache
+from Solverz.solvers.klu_backend import (
+    KLU_AVAILABLE,
+    KLU_Z_AVAILABLE,
+    klu_decomposition,
+    klu_z_decomposition,
+    KLUCache,
+)
 from Solverz.solvers.laesolver import (
-    lu_decomposition, sp_decomposition,
+    lu_decomposition, sp_decomposition, solve as lae_solve,
     set_linsolver, get_linsolver, linsolver, resolve_backend,
 )
 
@@ -206,3 +212,55 @@ def test_symbolic_not_reused_for_other_row_indices():
     lu_decomposition(A1, backend="klu", cache=cache)
     x = lu_decomposition(A2, backend="klu", cache=cache).solve(b)
     assert np.allclose(A2 @ x, b, atol=1e-10)
+
+
+@pytest.mark.skipif(not KLU_Z_AVAILABLE, reason="libklu complex (klu_z_*) not available")
+def test_klu_z_matches_superlu_and_shares_symbolic_with_real():
+    A, rng = _spd_like(250, 20)
+    Ac = A.astype(np.complex128)
+    Ac.data += 1j * rng.uniform(-0.5, 0.5, size=Ac.nnz)
+    b = rng.standard_normal(250) + 1j * rng.standard_normal(250)
+    B = rng.standard_normal((250, 3)) + 1j * rng.standard_normal((250, 3))
+
+    cache = KLUCache()
+    dec_r = lu_decomposition(A, backend="klu", cache=cache)
+    sym = cache.symbolic
+    assert isinstance(dec_r, klu_decomposition) and sym is not None
+
+    dec_c = lu_decomposition(Ac, backend="klu", cache=cache)
+    assert isinstance(dec_c, klu_z_decomposition)
+    assert dec_c.symbolic is sym
+    assert cache.symbolic is sym
+
+    ref = splu(Ac)
+    assert np.allclose(dec_c.solve(b), ref.solve(b), atol=1e-10)
+    assert np.allclose(dec_c.solve(B), ref.solve(B), atol=1e-10)
+
+    # solve_into parity
+    out = np.empty(250, dtype=np.complex128)
+    assert dec_c.solve_into(b, out) is out
+    assert np.allclose(out, ref.solve(b), atol=1e-10)
+
+    # solve() dispatcher
+    assert np.allclose(lae_solve(Ac, b, backend="klu", cache=cache), ref.solve(b), atol=1e-10)
+
+
+@pytest.mark.skipif(not KLU_Z_AVAILABLE, reason="libklu complex (klu_z_*) not available")
+def test_klu_z_row_matching_and_superlu_fallback(monkeypatch):
+    A, rng = _empty_diagonal_case(1200, 21)
+    Ac = A.astype(np.complex128)
+    Ac.data += 1j * 0.25
+    b = rng.standard_normal(1200) + 1j * rng.standard_normal(1200)
+
+    dec = klu_z_decomposition(Ac)
+    assert dec.symbolic.perm is not None
+    assert np.allclose(dec.solve(b), splu(Ac).solve(b), atol=1e-10)
+    out = np.empty(1200, dtype=np.complex128)
+    assert np.allclose(dec.solve_into(b, out), splu(Ac).solve(b), atol=1e-10)
+
+    # When KLU_Z_AVAILABLE is False, lu_decomposition falls back cleanly to SuperLU
+    import Solverz.solvers.laesolver as laesolver_mod
+    monkeypatch.setattr(laesolver_mod, "KLU_Z_AVAILABLE", False)
+    dec_fb = lu_decomposition(Ac, backend="klu")
+    assert isinstance(dec_fb, sp_decomposition)
+    assert np.allclose(Ac @ dec_fb.solve(b), b, atol=1e-9)

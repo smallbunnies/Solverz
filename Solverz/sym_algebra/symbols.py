@@ -5,6 +5,11 @@ from sympy import Basic, Expr, Integer, Symbol, Tuple
 from sympy.core.symbol import Str
 
 from Solverz.num_api.Array import Array
+from Solverz.sym_algebra.reserved import (
+    SOLVERZ_INTERNAL_NAMES,
+    SOLVERZ_INTERNAL_PREFIXES,
+    check_symbol_name,
+)
 
 Sympify_Mapping = {}
 
@@ -103,20 +108,9 @@ def IndexKey(index) -> Basic:
     raise TypeError(f"Unsupported idx type {type(index)}")
 
 
-Solverz_internal_name = ['y_', 'F_', 'F__' 'p_', 'J_', 'p__'
-                         'row', 'col', 'data', '_F_', 'data_', 'Hvp_', 'v_', 'row_hvp', 'col_hvp', 'data_hvp',
-                         '_data_', '_data_hvp']
-
-# Reserved *prefixes* for code-generator internal helper identifiers.
-# Any user symbol whose name starts with one of these is rejected at
-# model-build time so the code generator can emit unlimited helpers of
-# the form ``<prefix><int>`` without risk of shadowing a user symbol.
-#
-# - ``_sz_mm_`` : Mat_Mul precompute placeholders in the F_/J_ wrapper
-#                 (e.g. ``_sz_mm_0 = G @ e``).
-# - ``_sz_mb_`` : mutable-matrix Jacobian block helpers (diag inners,
-#                 row/col-scale scaling vectors, mapping arrays).
-Solverz_internal_prefixes = ['_sz_mm_', '_sz_mb_']
+# Legacy list exports backed by ``Solverz.sym_algebra.reserved``.
+Solverz_internal_name = sorted(SOLVERZ_INTERNAL_NAMES)
+Solverz_internal_prefixes = list(SOLVERZ_INTERNAL_PREFIXES)
 
 
 def ValueKey(value) -> tuple:
@@ -140,19 +134,8 @@ class SolSymBasic(Symbol):
     is_real = True
 
     def __new__(cls, name: str, value=None, dim: int = 1, internal_use=False):
-        if any([name == built_in_name for built_in_name in Solverz_internal_name]):
-            if not internal_use:
-                raise ValueError(
-                    f"Solverz built-in name {name}, cannot be used as variable name.")
         if not internal_use:
-            for prefix in Solverz_internal_prefixes:
-                if name.startswith(prefix):
-                    raise ValueError(
-                        f"Symbol name {name!r} starts with Solverz-reserved "
-                        f"internal prefix {prefix!r}. This prefix is used by "
-                        f"the code generator for Mat_Mul / mutable-matrix "
-                        f"Jacobian helper names and cannot be used for user "
-                        f"variables or parameters.")
+            check_symbol_name(name)
         # Not through Symbol.__new__, whose cache is keyed on the name alone:
         # every construction of one name would get the same instance back,
         # and the assignments below would rewrite the dim and value of an

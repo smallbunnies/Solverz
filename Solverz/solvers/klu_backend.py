@@ -32,9 +32,12 @@ since the fixed cost of the matching exceeds their whole factorization. Set
 the environment variable ``SOLVERZ_KLU_MATCHING=0`` or call
 :func:`set_klu_matching` to fall back to KLU's own transversal everywhere.
 
-Real matrices only. Complex matrices raise :class:`NotImplementedError`; the
-``lu_decomposition`` dispatcher checks for this and routes complex systems to
-scipy instead.
+Real matrices use :class:`klu_decomposition`; complex128 matrices use
+:class:`klu_z_decomposition` when ``libklu`` exports the ``klu_z_*`` symbols
+(:data:`KLU_Z_AVAILABLE`). Both classes share :class:`KLUSymbolic` so real and
+complex shifted pencils of the same sparsity pattern (as in Radau IIA(5) or
+Matrix Padé) analyze the pattern once. When ``klu_z_*`` is absent,
+``lu_decomposition`` routes complex systems to SciPy SuperLU.
 
 Set the environment variable ``SOLVERZ_LIBKLU`` to point at a specific
 ``libklu`` if automatic discovery does not find it.
@@ -51,8 +54,17 @@ from ctypes import (
 
 import numpy as np
 
-__all__ = ["KLU_AVAILABLE", "libklu_path", "klu_decomposition", "KLUSymbolic", "KLUCache",
-           "set_klu_matching", "klu_matching_enabled"]
+__all__ = [
+    "KLU_AVAILABLE",
+    "KLU_Z_AVAILABLE",
+    "libklu_path",
+    "klu_decomposition",
+    "klu_z_decomposition",
+    "KLUSymbolic",
+    "KLUCache",
+    "set_klu_matching",
+    "klu_matching_enabled",
+]
 
 # Row matching before the KLU ordering (see the module docstring). Off when
 # the environment variable is "0"; toggled at runtime by set_klu_matching.
@@ -149,6 +161,24 @@ if KLU_AVAILABLE:
     _lib.klu_defaults(byref(_c))
     if not (_c.tol == 0.001 and _c.btf == 1 and _c.ordering == 0 and _c.scale == 2):
         KLU_AVAILABLE = False
+
+KLU_Z_AVAILABLE = False
+if (KLU_AVAILABLE and hasattr(_lib, "klu_z_factor")
+        and hasattr(_lib, "klu_z_solve") and hasattr(_lib, "klu_z_free_numeric")):
+    try:
+        _lib.klu_z_factor.argtypes = [
+            POINTER(c_int32), POINTER(c_int32), POINTER(c_double), c_void_p, POINTER(_kluCommon),
+        ]
+        _lib.klu_z_factor.restype = c_void_p
+        _lib.klu_z_solve.argtypes = [
+            c_void_p, c_void_p, c_int32, c_int32, POINTER(c_double), POINTER(_kluCommon),
+        ]
+        _lib.klu_z_solve.restype = c_int
+        _lib.klu_z_free_numeric.argtypes = [POINTER(c_void_p), POINTER(_kluCommon)]
+        _lib.klu_z_free_numeric.restype = c_int
+        KLU_Z_AVAILABLE = True
+    except Exception:
+        KLU_Z_AVAILABLE = False
 
 
 def _fresh_common():
@@ -351,12 +381,151 @@ class klu_decomposition:
             raise RuntimeError(f"klu_solve failed (status {self._common.status})")
         return x
 
+    def solve_into(self, b, out):
+        """Solve ``A x = b`` into ``out`` and return ``out``.
+
+        ``klu_solve`` receives the values that :meth:`solve` hands it, so the
+        result is byte-equal to ``solve(b)``, without the copy that ``solve``
+        allocates. ``b`` and ``out`` are float64 vectors of length ``n``,
+        ``out`` C-contiguous and not sharing memory with ``b``.
+        """
+        n = self.shape[0]
+        # klu_solve writes n doubles through the raw pointer of out, and
+        # np.copyto would broadcast a short b silently.
+        if not (isinstance(out, np.ndarray) and out.dtype == np.float64 and out.shape == (n,)
+                and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be a writeable C-contiguous float64 vector of length {n}")
+        if not (isinstance(b, np.ndarray) and b.dtype == np.float64 and b.shape == (n,)):
+            raise ValueError(f"b must be a float64 vector of length {n}")
+        perm = self.symbolic.perm
+        if perm is not None:
+            # mode='clip' gathers straight into out; 'raise' would buffer it.
+            # perm is a permutation, so no index is clipped.
+            np.take(b, perm, out=out, mode='clip')
+        else:
+            np.copyto(out, b)
+        _lib.klu_solve(self.symbolic.ptr, self._num, n, 1, out.ctypes.data_as(POINTER(c_double)),
+                       byref(self._common))
+        if self._common.status != _KLU_OK:
+            raise RuntimeError(f"klu_solve failed (status {self._common.status})")
+        return out
+
     def __del__(self):
         num = getattr(self, "_num", None)
         if num and KLU_AVAILABLE:
             p = c_void_p(num)
             try:
                 _lib.klu_free_numeric(byref(p), byref(self._common))
+            except Exception:
+                pass
+            self._num = None
+
+
+def _as_int32_csc_complex(A):
+    A = A.tocsc()
+    indptr = A.indptr
+    indices = A.indices
+    if indptr.dtype != np.int32:
+        if int(indptr[-1]) >= 2 ** 31:
+            raise OverflowError("nnz exceeds int32; KLU long (klu_zl_*) API not wired")
+        indptr = indptr.astype(np.int32)
+    if indices.dtype != np.int32:
+        indices = indices.astype(np.int32)
+    data = np.ascontiguousarray(A.data, dtype=np.complex128)
+    return A.shape, indptr, indices, data
+
+
+class klu_z_decomposition:
+    """Complex128 SuiteSparse KLU factorization sharing :class:`KLUSymbolic` with real KLU.
+
+    ``np.complex128`` stores interleaved ``(re, im)`` float64 pairs, matching
+    SuiteSparse's ``double* Ax`` layout for ``klu_z_factor`` and ``klu_z_solve``.
+    """
+
+    def __init__(self, A, symbolic=None, tol=None, matching=None):
+        if not KLU_Z_AVAILABLE:
+            raise RuntimeError("libklu complex (klu_z_*) not available")
+        self._common = _fresh_common()
+        if tol is not None:
+            self._common.tol = float(tol)
+        shape, indptr, indices, data = _as_int32_csc_complex(A)
+        self._indptr, self._indices, self._data = indptr, indices, data
+        self.shape = shape
+        self.nnz = int(indptr[-1])
+        n = shape[0]
+        Ap = indptr.ctypes.data_as(POINTER(c_int32))
+
+        if symbolic is not None and symbolic.ptr and symbolic.matches(shape, self.nnz, indptr, indices):
+            self.symbolic = symbolic
+        else:
+            use_matching = (_MATCHING and n >= MATCHING_MIN_N) if matching is None else bool(matching)
+            perm = indices_p = gather = None
+            if use_matching and n > 1:
+                perm, indices_p, gather = _row_matching(n, indptr, indices, np.abs(data))
+            self._common.btf = 0 if perm is not None else 1
+            Ai_a = (indices_p if indices_p is not None else indices).ctypes.data_as(POINTER(c_int32))
+            ptr = _lib.klu_analyze(n, Ap, Ai_a, byref(self._common))
+            if not ptr:
+                raise RuntimeError(f"klu_analyze failed (status {self._common.status})")
+            self.symbolic = KLUSymbolic(
+                ptr, shape, self.nnz, indptr.copy(), indices.copy(), self._common,
+                perm=perm, indices_p=indices_p, gather=gather,
+            )
+
+        sym = self.symbolic
+        if sym.perm is not None:
+            self._common.btf = 0
+            self._indices = sym.indices_p
+            self._data = data = np.ascontiguousarray(data[sym.gather])
+        Ai = self._indices.ctypes.data_as(POINTER(c_int32))
+        Ax = data.ctypes.data_as(POINTER(c_double))
+        self._num = _lib.klu_z_factor(Ap, Ai, Ax, sym.ptr, byref(self._common))
+        if not self._num or self._common.status != _KLU_OK:
+            raise RuntimeError(f"klu_z_factor failed (status {self._common.status})")
+
+    def solve(self, b):
+        b = np.asarray(b)
+        n = self.shape[0]
+        perm = self.symbolic.perm
+        if b.ndim == 1:
+            x = np.array(b[perm] if perm is not None else b, dtype=np.complex128, copy=True)
+            nrhs = 1
+        else:
+            x = np.array(b[perm] if perm is not None else b, dtype=np.complex128, order="F", copy=True)
+            nrhs = x.shape[1]
+        Xp = x.ctypes.data_as(POINTER(c_double))
+        _lib.klu_z_solve(self.symbolic.ptr, self._num, n, nrhs, Xp, byref(self._common))
+        if self._common.status != _KLU_OK:
+            raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+        return x
+
+    def solve_into(self, b, out):
+        """Solve ``A x = b`` into ``out`` and return ``out`` (complex128 vectors)."""
+        n = self.shape[0]
+        if not (isinstance(out, np.ndarray) and out.dtype == np.complex128 and out.shape == (n,)
+                and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be a writeable C-contiguous complex128 vector of length {n}")
+        if not (isinstance(b, np.ndarray) and b.dtype == np.complex128 and b.shape == (n,)):
+            raise ValueError(f"b must be a complex128 vector of length {n}")
+        perm = self.symbolic.perm
+        if perm is not None:
+            np.take(b, perm, out=out, mode='clip')
+        else:
+            np.copyto(out, b)
+        _lib.klu_z_solve(
+            self.symbolic.ptr, self._num, n, 1,
+            out.ctypes.data_as(POINTER(c_double)), byref(self._common),
+        )
+        if self._common.status != _KLU_OK:
+            raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+        return out
+
+    def __del__(self):
+        num = getattr(self, "_num", None)
+        if num and KLU_Z_AVAILABLE:
+            p = c_void_p(num)
+            try:
+                _lib.klu_z_free_numeric(byref(p), byref(self._common))
             except Exception:
                 pass
             self._num = None

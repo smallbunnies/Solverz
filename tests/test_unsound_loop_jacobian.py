@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from scipy.sparse import csc_array
 
-import Solverz.equation.loop_jac as loop_jac
+import Solverz.equation.loop_jac_canon as loop_jac_canon
 from Solverz import LoopEqn, Model, Param, Set, Sum, Var, sin
 from Solverz.equation.loop_jac import UnsoundLoopJacobianError
 
@@ -44,8 +44,8 @@ def test_an_escaped_sum_dummy_fails_create_instance(monkeypatch):
     the dummy is then lifted out of its ``Sum``, and the build must stop.
     With the match alone switched off, the delta stays inside its ``Sum``
     as a reference to the dummy, and the canonical form is sound."""
-    monkeypatch.setattr(loop_jac, '_index_matches', lambda expr, idx: False)
-    monkeypatch.setattr(loop_jac, '_references_index', lambda expr, idx: False)
+    monkeypatch.setattr(loop_jac_canon, '_index_matches', lambda expr, idx: False)
+    monkeypatch.setattr(loop_jac_canon, '_references_index', lambda expr, idx: False)
     with pytest.raises(UnsoundLoopJacobianError, match=r'for Q_eqn w\.r\.t\. V') as info:
         _ring_model().create_instance()
     assert any('outside every Sum' in p for p in info.value.problems)

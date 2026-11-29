@@ -1,6 +1,8 @@
 from __future__ import annotations
+from dataclasses import dataclass, field
+from enum import Enum
 import numpy as np
-from typing import Dict, Union, List
+from typing import Any, Dict, Optional, Union, List
 import warnings
 
 from scipy.sparse import csc_array
@@ -9,6 +11,56 @@ from sympy import Expr, Function, Integer
 from Solverz.sym_algebra.symbols import iVar, IdxVar, Para, iAliasVar, IdxAliasVar
 from Solverz.utilities.type_checker import is_vector, is_scalar, is_integer, is_number, PyNumber, is_zero
 from Solverz.sym_algebra.functions import Diag, Ones
+
+
+class BlockKind(str, Enum):
+    """Typed classification of a :class:`JacBlock` for code generation."""
+    CONSTANT = 'constant'
+    SYMBOLIC = 'symbolic'
+    MUTABLE_MATRIX = 'mutable_matrix'
+    LOOP_KERNEL = 'loop_kernel'
+    KERNEL = 'kernel'
+
+
+@dataclass(frozen=True)
+class ConstantBlockSpec:
+    """Numeric scalar/vector or constant-matrix block baked into ``_data_``."""
+    kind: BlockKind = field(default=BlockKind.CONSTANT, init=False)
+
+
+@dataclass(frozen=True)
+class SymbolicBlockSpec:
+    """Elementwise symbolic derivative block evaluated per call."""
+    kind: BlockKind = field(default=BlockKind.SYMBOLIC, init=False)
+
+
+@dataclass(frozen=True)
+class MutableMatrixBlockSpec:
+    """Mutable matrix derivative block (e.g. ``Diag(x) @ A``) evaluated per call."""
+    kind: BlockKind = field(default=BlockKind.MUTABLE_MATRIX, init=False)
+
+
+@dataclass(frozen=True)
+class LoopBlockSpec:
+    """Phase J3 ``LoopEqn`` sparse Jacobian kernel block."""
+    loop_eqn_diff: Any
+    kind: BlockKind = field(default=BlockKind.LOOP_KERNEL, init=False)
+
+
+@dataclass(frozen=True)
+class KernelBlockSpec:
+    """User-supplied precompiled ``KernelBlock`` Jacobian block."""
+    kernel_block: Any
+    kind: BlockKind = field(default=BlockKind.KERNEL, init=False)
+
+
+BlockSpec = Union[
+    ConstantBlockSpec,
+    SymbolicBlockSpec,
+    MutableMatrixBlockSpec,
+    LoopBlockSpec,
+    KernelBlockSpec,
+]
 
 
 def is_constant_matrix_deri(deri_expr: Expr, PARAM=None) -> bool:
@@ -173,7 +225,8 @@ class JacBlock:
                  VarAddr,
                  DeriExpr: Expr,
                  Value0: np.ndarray | PyNumber,
-                 PARAM=None):
+                 PARAM=None,
+                 block_spec: Optional[BlockSpec] = None):
         """
         var_addr is the address of the non-indexed variable. Fox example, if the diff_var is x[0], then the
         var_addr is the address of x. JacBlock will parse the address of x[0]
@@ -319,6 +372,46 @@ class JacBlock:
         self.ParseSp()
         # parse dense jac blocks, the address and expression
         self.ParseDen()
+
+        # Typed block classification IR for code generation.
+        if block_spec is None:
+            if self.DeriType == 'matrix':
+                block_spec = MutableMatrixBlockSpec() if self.is_mutable_matrix else ConstantBlockSpec()
+            elif self.IsDeriNumber:
+                block_spec = ConstantBlockSpec()
+            else:
+                block_spec = SymbolicBlockSpec()
+        self.block_spec: BlockSpec = block_spec
+
+        # Backward-compatible duck-typed side-channel attributes kept during
+        # transition for printers and tests that check ``hasattr(jb, ...)``.
+        if isinstance(block_spec, KernelBlockSpec):
+            self._kernel_block = block_spec.kernel_block
+        elif isinstance(block_spec, LoopBlockSpec):
+            self._loop_eqn_diff = block_spec.loop_eqn_diff
+
+    def __setstate__(self, state):
+        """Restore pre-refactor pickled ``JacBlock`` instances without ``block_spec``."""
+        self.__dict__.update(state)
+        if 'block_spec' not in self.__dict__:
+            if '_kernel_block' in self.__dict__:
+                self.block_spec = KernelBlockSpec(self._kernel_block)
+            elif '_loop_eqn_diff' in self.__dict__:
+                self.block_spec = LoopBlockSpec(self._loop_eqn_diff)
+            elif getattr(self, 'DeriType', None) == 'matrix':
+                self.block_spec = (
+                    MutableMatrixBlockSpec()
+                    if getattr(self, 'is_mutable_matrix', False)
+                    else ConstantBlockSpec()
+                )
+            elif self.IsDeriNumber:
+                self.block_spec = ConstantBlockSpec()
+            else:
+                self.block_spec = SymbolicBlockSpec()
+
+    @property
+    def block_kind(self) -> BlockKind:
+        return self.block_spec.kind
 
     @property
     def IsDeriNumber(self):

@@ -19,7 +19,13 @@ from scipy.sparse import csc_array, csc_matrix, csr_array, csr_matrix, linalg as
 # same cache keeps superlu's column ordering, so superlu computes COLAMD once
 # per pattern instead of at every factorization (issue #182).
 
-from Solverz.solvers.klu_backend import KLU_AVAILABLE, klu_decomposition, KLUCache  # noqa: F401
+from Solverz.solvers.klu_backend import (
+    KLU_AVAILABLE,
+    KLU_Z_AVAILABLE,
+    klu_decomposition,
+    klu_z_decomposition,
+    KLUCache,
+)  # noqa: F401
 
 splu = sla.splu
 
@@ -106,19 +112,29 @@ def solve(A, b, backend=None, cache=None):
     """Single linear solve. ``cache`` (a KLUCache) reuses the KLU symbolic
     ordering, or the superlu column ordering, across calls of the same
     pattern, e.g. across Newton iterations where the Jacobian structure is
-    fixed. A complex system goes to ``spsolve`` without the cache."""
+    fixed."""
     if isinstance(A, (csc_array, csc_matrix, csr_array, csr_matrix)):
-        real = not np.iscomplexobj(A.data) and not np.iscomplexobj(b)
-        if resolve_backend(backend) == 'klu' and real:
-            try:
-                sym = cache.symbolic if cache is not None else None
-                dec = klu_decomposition(A, symbolic=sym)
-                if cache is not None:
-                    cache.symbolic = dec.symbolic
-                return dec.solve(b)
-            except (NotImplementedError, OverflowError, RuntimeError):
-                pass
-        if cache is not None and real:
+        a_complex = np.iscomplexobj(A.data)
+        b_complex = np.iscomplexobj(b)
+        if resolve_backend(backend) == 'klu':
+            sym = cache.symbolic if cache is not None else None
+            if not a_complex and not b_complex:
+                try:
+                    dec = klu_decomposition(A, symbolic=sym)
+                    if cache is not None:
+                        cache.symbolic = dec.symbolic
+                    return dec.solve(b)
+                except (NotImplementedError, OverflowError, RuntimeError):
+                    pass
+            elif a_complex and KLU_Z_AVAILABLE:
+                try:
+                    dec = klu_z_decomposition(A, symbolic=sym)
+                    if cache is not None:
+                        cache.symbolic = dec.symbolic
+                    return dec.solve(b)
+                except (NotImplementedError, OverflowError, RuntimeError):
+                    pass
+        if cache is not None and not (b_complex and not a_complex):
             return sp_decomposition(A, cache=cache).solve(b)
         return sla.spsolve(A, b)
     else:
@@ -132,8 +148,11 @@ def lu_decomposition(A: Union[np.ndarray, csc_array, csc_matrix],
 
     backend : None (default) | 'klu' | 'superlu'.
         None defers to the global selection (see set_linsolver / linsolver).
-        'klu' silently falls back to superlu when libklu is unavailable or
-        ``A`` is complex/dense.
+        'klu' uses :class:`klu_decomposition` for real matrices and
+        :class:`klu_z_decomposition` for complex matrices (when ``klu_z_*``
+        is available), sharing ``cache.symbolic`` across real and complex
+        systems of the same pattern, and silently falls back to superlu when
+        libklu is unavailable or factorization fails.
     cache : KLUCache, optional
         Holds the reusable KLU symbolic ordering, or the superlu column
         ordering, across calls of the same sparsity pattern. Owned by the
@@ -141,15 +160,24 @@ def lu_decomposition(A: Union[np.ndarray, csc_array, csc_matrix],
     """
     if isinstance(A, np.ndarray):
         return dense_decomposition(A)
-    if resolve_backend(backend) == 'klu' and not np.iscomplexobj(A.data):
+    if resolve_backend(backend) == 'klu':
         sym = cache.symbolic if cache is not None else None
-        try:
-            dec = klu_decomposition(A, symbolic=sym)
-        except (NotImplementedError, OverflowError, RuntimeError):
-            return sp_decomposition(A, cache=cache)
-        if cache is not None:
-            cache.symbolic = dec.symbolic
-        return dec
+        if not np.iscomplexobj(A.data):
+            try:
+                dec = klu_decomposition(A, symbolic=sym)
+            except (NotImplementedError, OverflowError, RuntimeError):
+                return sp_decomposition(A, cache=cache)
+            if cache is not None:
+                cache.symbolic = dec.symbolic
+            return dec
+        if KLU_Z_AVAILABLE:
+            try:
+                dec = klu_z_decomposition(A, symbolic=sym)
+            except (NotImplementedError, OverflowError, RuntimeError):
+                return sp_decomposition(A, cache=cache)
+            if cache is not None:
+                cache.symbolic = dec.symbolic
+            return dec
     return sp_decomposition(A, cache=cache)
 
 

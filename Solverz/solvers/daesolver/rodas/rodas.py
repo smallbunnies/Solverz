@@ -1,7 +1,19 @@
+import os
+import sys
 import warnings
 
 from Solverz.solvers.daesolver.utilities import *
 from Solverz.solvers.daesolver.rodas.param import Rodas_param
+
+_NOT_CALLER = (os.path.abspath(__file__), os.path.abspath(dae_io_parser.__code__.co_filename))
+
+
+def _caller_stacklevel():
+    """Stack level of the first frame outside this module and the dae_io_parser wrapper."""
+    frame, level = sys._getframe(1), 1
+    while frame is not None and os.path.abspath(frame.f_code.co_filename) in _NOT_CALLER:
+        frame, level = frame.f_back, level + 1
+    return level
 
 
 @dae_io_parser
@@ -61,6 +73,13 @@ def Rodas(dae: nDAE,
     .. [2] Steinebach, Order-reduction of ROW-methods for DAEs and method of lines applications. Preprint-Nr. 1741, FB Mathematik, TH Darmstadt, 1995
     .. [3] Steinebach, “Construction of rosenbrock-wanner method rodas5p and numerical benchmarks within the julia differential equations package,” BIT, vol. 63, no. 27, Jun 2023.
     """
+    warnings.warn("Rodas is deprecated. Use Rodas3, Rodas4, Rodasp or Rodas5P from "
+                  "Solverz.integrator, called as Rodas4()(dae, tspan, y0, opt); the class "
+                  "selects the method, not opt.scheme. Rodas4(legacy_compat=True) and the "
+                  "other three reproduce Rodas on adaptive runs without events, given the "
+                  "class that matches opt.scheme and an Opt that no earlier Rodas call has "
+                  "changed; the user guide lists the conditions.",
+                  DeprecationWarning, stacklevel=_caller_stacklevel())
 
     if opt is None:
         opt = Opt()
@@ -79,9 +98,12 @@ def Rodas(dae: nDAE,
     t = t0
     hmin = 16 * np.spacing(t0)
     uround = np.spacing(1.0)
-    T = np.zeros((10001,))
+    # Dense output may emit many requested points inside one accepted step.
+    # Reserve the full requested grid plus one terminal event before writing it.
+    output_capacity = max(10001, len(tspan) + 1)
+    T = np.zeros((output_capacity,))
     T[nt] = t0
-    Y = np.zeros((10001, vsize))
+    Y = np.zeros((output_capacity, vsize))
     y0 = DaeIc(dae, y0, t0, opt.rtol)  # check and modify initial values
     Y[0, :] = y0
 
@@ -229,7 +251,11 @@ def Rodas(dae: nDAE,
                 valueold = value
                 value, isterminal, direction = events(t, ynew)
                 value_save = value
-                ff = np.where(value * valueold < 0)[0]
+                # Include a root exactly at the accepted endpoint. A
+                # strict sign-product test loses positive -> zero -> negative.
+                # An initial zero is left alone, preserving the event API's
+                # initial-point convention.
+                ff = np.where((value * valueold < 0) | ((value == 0) & (valueold != 0)))[0]
                 if ff.size > 0:
                     for i in ff:
                         v0 = valueold[i]
@@ -280,9 +306,13 @@ def Rodas(dae: nDAE,
                                 if iterate > 100:
                                     print(f"Lost Event in interval [{told}, {t}].\n")
                                     break
-                            if np.abs(tevent - told) < opt.event_duration:
-                                # We're not going to find events closer than tol.
-                                break
+                            # The exclusion interval separates repeated reports
+                            # of the SAME event. A real crossing can occur
+                            # arbitrarily soon after an accepted step.
+                            previous = te[:nevent + 1][ie[:nevent + 1] == i]
+                            if previous.size and np.abs(tevent - previous[-1]) < opt.event_duration:
+                                value = value_save
+                                continue
                             t = tevent
                             ynew = ynext
                             nevent += 1

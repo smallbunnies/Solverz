@@ -1,8 +1,9 @@
+from numbers import Integral
 from typing import Dict, Union
 from sympy import Integer, Expr
 
 from Solverz.sym_algebra.symbols import iVar, IdxVar, Para
-from Solverz.equation.jac import Jac, JacBlock
+from Solverz.equation.jac import Jac, JacBlock, KernelBlockSpec
 from Solverz.utilities.address import Address
 from Solverz.utilities.type_checker import is_zero
 
@@ -11,8 +12,7 @@ SolVar = Union[iVar, IdxVar]
 
 class Hvp:
 
-    def __init__(self, jac: Jac) -> None:
-        self.blocks_sorted: Dict[str, Dict[SolVar, JacBlock]] = dict()
+    def __init__(self, jac: Jac, PARAM=None) -> None:
         self.jac0 = jac
         self.jac1 = Jac()
 
@@ -41,6 +41,13 @@ class Hvp:
                             case "vector":
                                 expr += jb.DeriExpr * v[den_var_addr]
                             case "matrix":
+                                if isinstance(getattr(jb, 'block_spec', None), KernelBlockSpec):
+                                    # a kernel block is opaque, see ``kernel_eqn.py``
+                                    raise NotImplementedError(
+                                        f"the Hessian-vector product (Hvp) is not available for "
+                                        f"the kernel block d({eqn_name})/d({var.name}), which "
+                                        f"is evaluated by the kernel "
+                                        f"{jb.block_spec.kernel_block.kernel_name!r}")
                                 raise NotImplementedError(
                                     "Matrix derivative not implemented in Hvp!"
                                 )
@@ -68,15 +75,25 @@ class Hvp:
                             jb.VarAddr,
                             DeriExpr,
                             jb.Value0,
+                            PARAM=PARAM,
                         ),
                     )
 
-        self.blocks_sorted = self.jac1.blocks_sorted
+    def __setstate__(self, state):
+        """Drop legacy snapshotted ``blocks_sorted`` attribute if unpickling older objects."""
+        state = dict(state)
+        state.pop('blocks_sorted', None)
+        self.__dict__.update(state)
+
+    @property
+    def blocks_sorted(self) -> Dict[str, Dict[SolVar, JacBlock]]:
+        return self.jac1.blocks_sorted
 
 
 def parse_den_var_addr(den_var_addr: slice | int):
-    if isinstance(den_var_addr, int):
-        den_var_addr = slice(den_var_addr, den_var_addr + 1)
+    if isinstance(den_var_addr, Integral):
+        idx = int(den_var_addr)
+        den_var_addr = slice(idx, idx + 1)
     if den_var_addr.stop - den_var_addr.start == 1:
         return den_var_addr.start
     else:

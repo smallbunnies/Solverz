@@ -11,7 +11,38 @@ by an older Solverz, is given the keyword here by copying.
 """
 import functools
 import inspect
-from typing import Callable, Dict
+from typing import Callable, Dict, Optional, Tuple
+
+import numpy as np
+from scipy.sparse import issparse
+
+
+def _resolve_j_data(J: Callable, J_data: Optional[Callable]) -> Callable:
+    """Return a callable returning the flat 1-D COO Jacobian data array.
+
+    Prefers an explicit ``J_data`` callable or the ``_solverz_j_data`` fast
+    path attached by Solverz's module and inline builders (which skips CSC
+    assembly and returns a fresh float64 vector aligned with ``jac_pattern``).
+    Falls back to calling ``J(*args).tocoo().data`` for hand-built sparse
+    models.
+    """
+    fn = J_data if J_data is not None else getattr(J, '_solverz_j_data', None)
+    if fn is not None:
+        return fn
+
+    def _fallback_j_data(*args):
+        mat = J(*args)
+        if issparse(mat):
+            return np.asarray(mat.tocoo().data, dtype=float)
+        raise NotImplementedError(
+            "J_data requires a sparse Jacobian or a Solverz-generated J_data callable"
+        )
+
+    return _fallback_j_data
+
+
+def _resolve_jac_pattern(J: Callable, jac_pattern) -> Optional[Tuple[np.ndarray, np.ndarray, Tuple[int, int]]]:
+    return jac_pattern if jac_pattern is not None else getattr(J, '_solverz_jac_pattern', None)
 
 
 def _accepts_out(F: Callable) -> bool:
@@ -49,10 +80,15 @@ class nAE:
     def __init__(self,
                  F: Callable,
                  J: Callable,
-                 p: Dict):
+                 p: Dict,
+                 *,
+                 J_data: Optional[Callable] = None,
+                 jac_pattern=None):
         self.F = _with_out(F)
         self.J = J
         self.p = p
+        self.J_data = _resolve_j_data(J, J_data)
+        self.jac_pattern = _resolve_jac_pattern(J, jac_pattern)
 
 
 class nFDAE:
@@ -61,11 +97,16 @@ class nFDAE:
                  F: callable,
                  J: callable,
                  p: dict,
-                 nstep: int = 0):
+                 nstep: int = 0,
+                 *,
+                 J_data: Optional[Callable] = None,
+                 jac_pattern=None):
         self.F = _with_out(F)
         self.J = J
         self.p = p
         self.nstep = nstep
+        self.J_data = _resolve_j_data(J, J_data)
+        self.jac_pattern = _resolve_jac_pattern(J, jac_pattern)
 
 
 class nDAE:
@@ -74,8 +115,13 @@ class nDAE:
                  M,
                  F: Callable,
                  J: Callable,
-                 p: Dict):
+                 p: Dict,
+                 *,
+                 J_data: Optional[Callable] = None,
+                 jac_pattern=None):
         self.M = M
         self.F = _with_out(F)
         self.J = J
         self.p = p
+        self.J_data = _resolve_j_data(J, J_data)
+        self.jac_pattern = _resolve_jac_pattern(J, jac_pattern)

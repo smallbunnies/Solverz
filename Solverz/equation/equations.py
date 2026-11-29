@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import warnings
 from numbers import Number
-from typing import Union, List, Dict, Tuple
+from typing import Union, List, Dict, Tuple, Callable
 from copy import deepcopy
 
 import numpy as np
@@ -12,14 +12,22 @@ from scipy.sparse import csc_array, coo_array, issparse
 # from cvxopt import spmatrix, matrix
 
 from Solverz.equation.eqn import Eqn, Ode, EqnDiff, LoopEqn, LoopEqnDiff
+from Solverz.equation.kernel_eqn import KernelEqn, KernelBlockDiff, argument_base
 from Solverz.equation.param import ParamBase, Param, IdxParam, TimeSeriesParam
 from Solverz.sym_algebra.symbols import iVar, idx, IdxVar, Para, iAliasVar
 from Solverz.sym_algebra.functions import Slice, Mat_Mul, Diag, SpDiag
+from Solverz.sym_algebra.intermediate import Intermediate, all_intermediates
 from Solverz.variable.variables import Vars
 from Solverz.utilities.address import Address, combine_Address
 from Solverz.utilities.type_checker import is_integer
 from Solverz.num_api.Array import Array
-from Solverz.equation.jac import Jac, JacBlock, is_constant_matrix_deri
+from Solverz.equation.jac import (
+    Jac,
+    JacBlock,
+    KernelBlockSpec,
+    LoopBlockSpec,
+    is_constant_matrix_deri,
+)
 from Solverz.utilities.miscellaneous import rearrange_list
 
 
@@ -45,6 +53,11 @@ class Equations:
         self.jac_element_address = Address()
         self.jac: Jac = Jac()
         self.nstep = 0
+        # name -> node, over every equation and every derivative added so far
+        self._intermediates: Dict[str, Intermediate] = dict()
+        # name -> (kernel, argument names), over every kernel row and
+        # kernel block added so far
+        self._kernels: Dict[str, Tuple[Callable, Tuple[str, ...]]] = dict()
 
         if isinstance(eqn, Eqn):
             eqn = [eqn]
@@ -56,14 +69,15 @@ class Equations:
         if eqn.name in self.EQNs.keys():
             raise ValueError(f"Equation {eqn.name} already defined!")
         self.EQNs.update({eqn.name: eqn})
-        self.SYMBOLS.update(eqn.SYMBOLS)
+        base_symbols = {argument_base(s).name: argument_base(s) for s in eqn.SYMBOLS.values()}
+        self.SYMBOLS.update(base_symbols)
         self.a.add(eqn.name)
         if isinstance(eqn, Eqn) and not isinstance(eqn, Ode):
-            self.g_list = self.g_list + [eqn.name]
+            self.g_list.append(eqn.name)
         elif isinstance(eqn, Ode):
-            self.f_list = self.f_list + [eqn.name]
+            self.f_list.append(eqn.name)
 
-        for symbol_ in eqn.SYMBOLS.values():
+        for symbol_ in base_symbols.values():
             if isinstance(symbol_, Para):
                 # this is not fully initialize of Parameters, please use param_initializer
                 self.PARAM[symbol_.name] = Param(symbol_.name,
@@ -79,6 +93,77 @@ class Equations:
                 self.PARAM[symbol_.name] = IdxParam(symbol_.name, value=symbol_.value)
 
         self.EQNs[eqn.name].derive_derivative()
+        self._register_intermediates(eqn)
+        self._register_kernels(eqn)
+
+    def _register_kernels(self, eqn: Eqn):
+        """Record the kernels of a kernel row and of its blocks, see
+        ``kernel_eqn.py``.
+
+        A kernel is called by its name from the printed dispatchers, once
+        per call with one argument list, so across the system one name is
+        bound to one kernel, every row and block that reads it declares the
+        same arguments in the same order, and the name is that of no
+        variable, parameter or intermediate, also one another equation
+        brought in.
+        """
+        if isinstance(eqn, KernelEqn):
+            for name, kernel, args in eqn.declarations():
+                known = self._kernels.get(name)
+                if known is None:
+                    self._kernels[name] = (kernel, args)
+                elif known[0] is not kernel:
+                    raise ValueError(
+                        f"kernel {name!r} of equation {eqn.name!r} is another function than the "
+                        f"kernel {name!r} declared earlier")
+                elif known[1] != args:
+                    raise ValueError(
+                        f"kernel {name!r} is declared by equation {eqn.name!r} with the arguments "
+                        f"{list(args)} and elsewhere with {list(known[1])}; a dispatcher calls a "
+                        f"kernel once, so every declaration names the same arguments in the same "
+                        f"order")
+        if not self._kernels:
+            return
+        clash = sorted(set(self._kernels) & (set(self.SYMBOLS) | set(self._intermediates)))
+        if clash:
+            raise ValueError(
+                f"kernel name(s) {clash} are also names of variables, parameters or "
+                f"intermediates of the system (equation {eqn.name!r})")
+
+    @property
+    def kernels(self) -> Dict[str, Callable]:
+        """The kernels of every kernel row and kernel block, by name."""
+        return {name: kernel for name, (kernel, _) in self._kernels.items()}
+
+    def _register_intermediates(self, eqn: Eqn):
+        """Record the intermediates of the equation and of its derivatives.
+
+        A name is the local variable of a kernel, and the inline ``F_``
+        prints every equation into one function, so across the system a name
+        can neither be bound to two definitions nor name a variable or
+        parameter, also one that only another equation reads.
+        """
+        nodes = all_intermediates([eqn.RHS] + [d.RHS for d in eqn.derivatives.values()])
+        for node in nodes:
+            known = self._intermediates.get(node.name)
+            if known is not None and known != node:
+                raise ValueError(
+                    f"Intermediate {node.name!r} of equation {eqn.name!r} is bound to another "
+                    f"definition by an earlier equation: {node.expr} against {known.expr}")
+            self._intermediates[node.name] = node
+        if not self._intermediates:
+            return
+        clash = sorted(set(self._intermediates) & set(self.SYMBOLS))
+        if clash:
+            raise ValueError(
+                f"Intermediate name(s) {clash} are also names of variables or parameters of "
+                f"the system (equation {eqn.name!r})")
+
+    @property
+    def intermediates(self) -> List[Intermediate]:
+        """The ``Intermediate`` nodes of every equation and every derivative,
+        each once, in dependency order."""
+        return list(self._intermediates.values())
 
     def assign_eqn_var_address(self, *args):
         pass
@@ -91,16 +176,72 @@ class Equations:
            eval_mutable_diag: bool = True) -> List[Tuple[str, str, EqnDiff, np.ndarray]]:
         pass
 
+    def _eval_var_symbol(self, var_sym, y: Vars, t=0) -> np.ndarray:
+        """Evaluate a variable symbol (``iVar`` or ``IdxVar``) directly from ``y``
+        without creating a throwaway ``Eqn`` or calling ``sympy.lambdify``."""
+        if isinstance(var_sym, iVar):
+            return Array(y[var_sym.name], dim=1)
+        if isinstance(var_sym, IdxVar):
+            base = y[var_sym.name0]
+            var_idx = var_sym.index
+            if is_integer(var_idx):
+                return Array(base[var_idx], dim=1)
+            if isinstance(var_idx, slice):
+                if not any(isinstance(a, (idx, Expr)) for a in (var_idx.start, var_idx.stop, var_idx.step)):
+                    return Array(base[var_idx], dim=1)
+            elif isinstance(var_idx, list):
+                if not any(isinstance(a, (idx, Expr)) for a in var_idx):
+                    return Array(base[var_idx], dim=1)
+            elif isinstance(var_idx, (idx, Para)):
+                idx_val = self.PARAM[var_idx.name].get_v_t(t)
+                return Array(base[idx_val], dim=1)
+            elif isinstance(var_idx, str):
+                idx_val = self.PARAM[var_idx].get_v_t(t)
+                return Array(base[idx_val], dim=1)
+        tmp = Eqn('_var_eval_' + var_sym.name, var_sym)
+        return Array(tmp.NUM_EQN(*self.obtain_eqn_args(tmp, y, t)), dim=1)
+
+    def _collect_diffs(
+        self,
+        y: Vars,
+        t,
+        eqn_list: List[str],
+        var_list: List[str],
+        eval_loop_kernels: bool = True,
+        eval_mutable_diag: bool = True,
+    ) -> List[Tuple[str, str, EqnDiff, np.ndarray]]:
+        """Collect and evaluate derivatives in ``O(B)`` time while preserving
+        exact ``eqn_list`` then ``var_list`` ordering."""
+        var_order = {name: i for i, name in enumerate(var_list)}
+        result: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
+        for eqn_name in eqn_list:
+            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
+            matched = [
+                (var_order[value.diff_var_name], key, value)
+                for key, value in eqn_diffs.items()
+                if value.diff_var_name in var_order
+            ]
+            if len(matched) > 1:
+                matched.sort(key=lambda item: item[0])
+            for _, key, value in matched:
+                temp = self._eval_diff(
+                    eqn_name, key, y, t, eval_loop_kernels, eval_mutable_diag
+                )
+                result.append((eqn_name, value.diff_var_name, value, temp))
+        return result
+
     def _eval_diff(self, eqn_name: str, key: str, y: Vars, t, eval_loop_kernels: bool,
                    eval_mutable_diag: bool = True):
         """Evaluate one derivative, or return ``None`` for a ``LoopEqnDiff``
-        when ``eval_loop_kernels`` is false, and for a derivative that holds a
-        ``Diag`` and depends on a Var when ``eval_mutable_diag`` is false.
+        or a ``KernelBlockDiff`` when ``eval_loop_kernels`` is false, and for
+        a derivative that holds a ``Diag`` and depends on a Var when
+        ``eval_mutable_diag`` is false.
 
         ``FormJac`` needs only the sparsity pattern of a ``LoopEqnDiff``
         block, which the block already holds, so it skips the kernel. The
         kernel runs here in plain Python, and on a large model it took most
-        of the time of ``render()`` (issue #180).
+        of the time of ``render()`` (issue #180). A ``KernelBlockDiff``
+        declares its pattern, so ``FormJac`` skips its kernel as well.
 
         ``Diag`` evaluates as ``np.diagflat``, a dense n-by-n matrix. For a
         derivative that depends on a Var, ``FormJac`` evaluates the block with
@@ -108,9 +249,9 @@ class Equations:
         which cost memory and time in n squared (issue #185).
         """
         diff = self.EQNs[eqn_name].derivatives[key]
-        if not eval_loop_kernels and isinstance(diff, LoopEqnDiff):
+        if not eval_loop_kernels and isinstance(diff, (LoopEqnDiff, KernelBlockDiff)):
             return None
-        if (not eval_mutable_diag and not isinstance(diff, LoopEqnDiff)
+        if (not eval_mutable_diag and not isinstance(diff, (LoopEqnDiff, KernelBlockDiff))
                 and diff.RHS.has(Diag)
                 and not is_constant_matrix_deri(diff.RHS, PARAM=self.PARAM)):
             return None
@@ -214,9 +355,44 @@ class Equations:
             DiffVar = fy[2].diff_var
             DeriExpr = fy[2].RHS
 
-            DiffVarEqn = Eqn('DiffVarEqn' + DiffVar.name, DiffVar)
-            args = self.obtain_eqn_args(DiffVarEqn, y, 0)
-            DiffVarValue = Array(DiffVarEqn.NUM_EQN(*args), dim=1)
+            DiffVarValue = self._eval_var_symbol(DiffVar, y, 0)
+
+            # A kernel block declares its pattern, see ``kernel_eqn.py``:
+            # the block is built from it with placeholder ones, in the
+            # column-major order the module stores, and no kernel runs;
+            # the generated ``J_`` writes the values at every call. The
+            # block's shape is that of the row and the variable.
+            if isinstance(fy[2], KernelBlockDiff):
+                kd = fy[2]
+                n_eqn = EqnAddr.stop - EqnAddr.start
+                n_var = VarAddr.stop - VarAddr.start
+                outside = np.flatnonzero((kd._sparsity_row >= n_eqn) | (kd._sparsity_col >= n_var))
+                if outside.size:
+                    k = outside[0]
+                    raise ValueError(
+                        f"the kernel block d({EqnName})/d({VarName}) declares the position "
+                        f"({kd._sparsity_row[k]}, {kd._sparsity_col[k]}) outside the block, "
+                        f"which has {n_eqn} rows and {n_var} columns")
+                Value0 = csc_array((np.ones(kd._nnz), (kd._sparsity_row, kd._sparsity_col)),
+                                   shape=(n_eqn, n_var))
+                jb = JacBlock(EqnName,
+                              EqnAddr,
+                              DiffVar,
+                              DiffVarValue,
+                              VarAddr,
+                              DeriExpr,
+                              Value0,
+                              PARAM=self.PARAM,
+                              block_spec=KernelBlockSpec(kd))
+                # both printers write the values in the order of the
+                # block's stored pattern, which must be the declared one
+                if not (np.array_equal(jb.CooRow, kd._sparsity_row)
+                        and np.array_equal(jb.CooCol, kd._sparsity_col)):
+                    raise RuntimeError(
+                        f"the Jacobian block d({EqnName})/d({VarName}) is stored in another "
+                        f"order than the one its kernel block declared")
+                self.jac.add_block(EqnName, DiffVar, jb)
+                continue
 
             # LoopEqn Phase J3 fast-path. The mutable-matrix re-lambdify
             # loop below substitutes ``Diag → SpDiag`` and perturbs the
@@ -249,13 +425,8 @@ class Equations:
                               VarAddr,
                               DeriExpr,
                               Value0,
-                              PARAM=self.PARAM)
-                # Side-channel reference so ``print_inner_J``
-                # (module printer) can fetch the pre-generated
-                # kernel source, its function name, and its
-                # sorted arg list without re-walking the RHS
-                # marker.
-                jb._loop_eqn_diff = fy[2]
+                              PARAM=self.PARAM,
+                              block_spec=LoopBlockSpec(fy[2]))
                 self.jac.add_block(EqnName, DiffVar, jb)
                 continue
 
@@ -318,7 +489,7 @@ class Equations:
                 rng = np.random.default_rng(seed=20260412)
                 perturbed_args = []
                 for symbol, arg in zip(sparse_eqn.SYMBOLS.values(), sparse_args):
-                    if symbol.name in y.var_list:
+                    if symbol.name in y.a:
                         perturbed_args.append(rng.random(arg.shape) + 1.0)
                     else:
                         perturbed_args.append(arg)
@@ -350,6 +521,7 @@ class Equations:
                        eqn_list: List[str] = None,
                        var_list: List[str] = None):
         _guard_loopeqn_not_supported(self, 'FormPartialJac')
+        _guard_kernel_eqn_not_supported(self, 'FormPartialJac')
 
         def is_sublist(sub, main):
             n = len(sub)
@@ -388,9 +560,7 @@ class Equations:
             DiffVar = fy[2].diff_var
             DeriExpr = fy[2].RHS
 
-            DiffVarEqn = Eqn('DiffVarEqn' + DiffVar.name, DiffVar)
-            args = self.obtain_eqn_args(DiffVarEqn, y, 0)
-            DiffVarValue = Array(DiffVarEqn.NUM_EQN(*args), dim=1)
+            DiffVarValue = self._eval_var_symbol(DiffVar, y, 0)
 
             # The value of deri can be either matrix, vector, or scalar(number). We cannot reshape it.
             if isinstance(fy[3], csc_array):
@@ -518,11 +688,19 @@ class Equations:
         """
         Obtain the args of equations
         """
+        return self.obtain_args(eqn.SYMBOLS, y, t)
 
-        self.trigger_param_updater(y)
+    def obtain_args(self, SYMBOLS: Dict[str, Symbol], y: Vars, t=0) -> List[np.ndarray]:
+        """The values of the symbols, keyed by name as ``Eqn.SYMBOLS`` keys
+        them, at ``y`` and ``t``: a parameter from ``PARAM`` at ``t``, a
+        variable from ``y``."""
+
+        if self.triggerable_quantity:
+            self.trigger_param_updater(y)
 
         args = []
-        for symbol in eqn.SYMBOLS.values():
+        for declared in SYMBOLS.values():
+            symbol = argument_base(declared)
             value_obtained = False
             if symbol.name in self.PARAM:
                 temp = self.PARAM[symbol.name].get_v_t(t)
@@ -530,12 +708,17 @@ class Equations:
                     raise TypeError(f'Parameter {symbol.name} uninitialized')
                 args.append(temp)
                 value_obtained = True
-            else:
-                if symbol.name in y.var_list:
-                    args.append(y[symbol.name])
-                    value_obtained = True
+            elif symbol.name in y.a:
+                args.append(y[symbol.name])
+                value_obtained = True
             if not value_obtained:
                 raise ValueError(f'Cannot find the values of variable {symbol.name}')
+            if symbol is not declared:
+                index = declared.index
+                if index.stop > len(args[-1]):
+                    raise ValueError(f'Kernel argument {declared.name} exceeds the length '
+                                     f'{len(args[-1])} of {symbol.name}')
+                args[-1] = args[-1][index]
         return args
 
     def eval_diffs(self, eqn_name: str, var_name: str, *args: np.ndarray) -> np.ndarray:
@@ -623,17 +806,9 @@ class AE(Equations):
         if not var_list:
             var_list = list(y.var_list)
 
-        gy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:  # f is viewed as f[k]
-                        temp = self._eval_diff(eqn_name, key, y, 0, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        gy = [*gy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return gy
+        return self._collect_diffs(
+            y, 0, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def Fy(self,
            y,
@@ -703,32 +878,22 @@ class DAE(Equations):
 
         self.state_num = 0
         self.algebra_num = 0
-        for eqn_name in self.f_list + self.g_list:
-            if eqn_name in self.f_list:
-                feval = self.f(None, y, eqn=eqn_name)
-                lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
-                if isinstance(feval, Number):
-                    rhs_size = 1
-                else:
-                    rhs_size = feval.shape[0]
-                if isinstance(lhs_eval, Number):
-                    lhs_size = 1
-                else:
-                    lhs_size = lhs_eval.shape[0]
-                eqn_size = np.max([rhs_size, lhs_size])
-                self.state_num += eqn_size
-            elif eqn_name in self.g_list:
-                geval = self.g(None, y, eqn=eqn_name)
-                if np.max(np.abs(geval)) > 1e-5:
-                    warnings.warn(
-                        f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
-                if isinstance(geval, Number):
-                    eqn_size = 1
-                else:
-                    eqn_size = geval.shape[0]
-                self.algebra_num += eqn_size
-            else:
-                raise ValueError(f'Non-existent equation: {eqn_name}')
+        for eqn_name in self.f_list:
+            feval = self.f(None, y, eqn=eqn_name)
+            lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
+            rhs_size = 1 if isinstance(feval, Number) else feval.shape[0]
+            lhs_size = 1 if isinstance(lhs_eval, Number) else lhs_eval.shape[0]
+            eqn_size = max(rhs_size, lhs_size)
+            self.state_num += eqn_size
+            self.a.update(eqn_name, eqn_size)
+            self.esize[eqn_name] = eqn_size
+        for eqn_name in self.g_list:
+            geval = self.g(None, y, eqn=eqn_name)
+            if np.max(np.abs(geval)) > 1e-5:
+                warnings.warn(
+                    f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
+            eqn_size = 1 if isinstance(geval, Number) else geval.shape[0]
+            self.algebra_num += eqn_size
             self.a.update(eqn_name, eqn_size)
             self.esize[eqn_name] = eqn_size
 
@@ -768,18 +933,14 @@ class DAE(Equations):
             if eqn in self.f_list:
                 ode = self.EQNs[eqn]
                 if isinstance(ode, Ode):
-                    lhs_eqn = Eqn('lhs_' + eqn, ode.diff_var)
-                    args = self.obtain_eqn_args(lhs_eqn, y, t)
-                    temp.append(Array(lhs_eqn.NUM_EQN(*args), dim=1))
+                    temp.append(self._eval_var_symbol(ode.diff_var, y, t))
                 else:
                     raise TypeError(f"Equation {ode.name} in f_list is not Ode!")
         else:
             for eqn in self.f_list:
                 ode = self.EQNs[eqn]
                 if isinstance(ode, Ode):
-                    lhs_eqn = Eqn('lhs_' + eqn, ode.diff_var)
-                    args = self.obtain_eqn_args(lhs_eqn, y, t)
-                    temp.append(Array(lhs_eqn.NUM_EQN(*args), dim=1))
+                    temp.append(self._eval_var_symbol(ode.diff_var, y, t))
                 else:
                     raise TypeError(f"Equation {ode.name} in f_list is not Ode!")
 
@@ -824,22 +985,15 @@ class DAE(Equations):
         if not eqn_list:
             eqn_list = list(self.f_list)
         else:
-            eqn_list = list(set(eqn_list) & set(self.f_list))
+            f_set = set(self.f_list)
+            eqn_list = [e for e in eqn_list if e in f_set]
 
         if not var_list:
             var_list = list(y.var_list)
 
-        fy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:
-                        temp = self._eval_diff(eqn_name, key, y, t, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        fy = [*fy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return fy
+        return self._collect_diffs(
+            y, t, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def gy(self,
            t,
@@ -859,22 +1013,15 @@ class DAE(Equations):
         if not eqn_list:
             eqn_list = list(self.g_list)
         else:
-            eqn_list = list(set(eqn_list) & set(self.g_list))
+            g_set = set(self.g_list)
+            eqn_list = [e for e in eqn_list if e in g_set]
 
         if not var_list:
             var_list = list(y.var_list)
 
-        gy: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
-
-        for eqn_name in eqn_list:
-            eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
-            for var_name in var_list:
-                for key, value in eqn_diffs.items():
-                    if var_name == value.diff_var_name:
-                        temp = self._eval_diff(eqn_name, key, y, t, eval_loop_kernels,
-                                               eval_mutable_diag)
-                        gy = [*gy, (eqn_name, var_name, eqn_diffs[key], temp)]
-        return gy
+        return self._collect_diffs(
+            y, t, eqn_list, var_list, eval_loop_kernels, eval_mutable_diag
+        )
 
     def Fy(self,
            y,
@@ -973,6 +1120,20 @@ def _guard_loopeqn_not_supported(eqs, caller: str) -> None:
         raise NotImplementedError(
             f"{caller} does not support LoopEqn. Offending equations: "
             f"{offenders}. LoopEqn is designed for the Numba-JIT module "
-            f"printer path; use Solverz.module_printer(..., jit=True) "
-            f"instead. See issue #132."
+            f"printer path; build with made_numerical(..., backend='module') "
+            f"or Solverz.module_printer(..., jit=True) instead. "
+            f"See issue #132."
         )
+
+
+def _guard_kernel_eqn_not_supported(eqs, caller: str) -> None:
+    """Raise when an equation system with a ``KernelEqn`` is fed into a
+    path that reads the Jacobian blocks as dense values: a
+    ``KernelBlockDiff.NUM_EQN`` returns the flat data of its block, which
+    only the sparse ``FormJac`` path understands."""
+    offenders = [n for n, e in eqs.EQNs.items() if isinstance(e, KernelEqn)]
+    if offenders:
+        raise NotImplementedError(
+            f"{caller} does not support KernelEqn. Offending equations: {offenders}. "
+            f"A kernel block prints into the sparse Jacobian of made_numerical or "
+            f"module_printer only.")

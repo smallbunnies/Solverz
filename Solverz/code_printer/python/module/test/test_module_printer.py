@@ -213,12 +213,12 @@ def test_print_J():
                          [0, 100, 200, 300])
     Pdict["G6"] = G6
     Pdict['A'] = Param('A', csc_array(np.eye(5)), sparse=True, dim=2)
-    with pytest.raises(ValueError, match=re.escape("Jac matrix, with size (20*25), not square")):
-        print_J(eqs_type,
-                20,
-                VarAddr,
-                Pdict,
-                [25, 25])
+    # a Jacobian need not be square: an under-determined system prints too
+    assert print_J(eqs_type,
+                   20,
+                   VarAddr,
+                   Pdict,
+                   [20, 25]).startswith('def J_(t, y_, p_):')
 
     assert print_J(eqs_type,
                    25,

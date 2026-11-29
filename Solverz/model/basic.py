@@ -4,21 +4,26 @@ import warnings
 import numpy as np
 from Solverz.equation.equations import AE, FDAE, DAE
 from Solverz.equation.param import ParamBase, Param
-from Solverz.equation.eqn import Eqn, Ode
+from Solverz.equation.eqn import Eqn, Ode, LoopEqn
+from Solverz.equation.kernel_eqn import KernelEqn
 from Solverz.utilities.address import Address
 from Solverz.variable.variables import Vars
 from Solverz.variable.ssymbol import Var, AliasVar
+from Solverz.sym_algebra.intermediate import Intermediate, AUTO_PREFIX, all_intermediates, extract_intermediates
 from Solverz.num_api.Array import Array
 from Solverz.utilities.miscellaneous import rearrange_list
 
 
 class Model:
 
+    _INTERNAL_DICTS = ('eqn_dict', 'var_dict', 'param_dict', 'alias_dict', 'inter_dict')
+
     def __init__(self):
         self.eqn_dict = dict()
         self.var_dict: Dict[str, Var] = dict()
         self.param_dict = dict()
         self.alias_dict = dict()
+        self.inter_dict: Dict[str, Intermediate] = dict()
 
     def init_var(self, name):
         init_func = Eqn(f'init_func_{name}', self.var_dict[name].init)
@@ -33,7 +38,50 @@ class Model:
                     args += [self.init_var(arg)]
         self.var_dict[name].value = Array(init_func.NUM_EQN(*args), dim=1)
 
-    def create_instance(self, eqn_sequence=None, var_sequence=None):
+    def extract_intermediates(self, prefix: str = AUTO_PREFIX):
+        """Name each subtree that the model's equations repeat, in one
+        equation or across several, as an ``Intermediate`` ``<prefix><n>``,
+        and replace the equations by ones that read the nodes, see
+        :func:`Solverz.sym_algebra.intermediate.extract_intermediates`.
+        The nodes the model already holds stay; a ``LoopEqn``, a
+        ``KernelEqn``, an equation holding ``Mat_Mul``, ``Diag``, an indexed
+        node or a matrix parameter, and one holding a ``Piecewise`` or a
+        relational, are left alone. Returns the new nodes. The equation attributes are replaced
+        by new ``Eqn`` or ``Ode`` objects of the same name, with the
+        provenance ``source`` copied, so a reference taken before the call
+        is stale. A second call finds nothing to name and numbers from the
+        last node of the prefix, so it changes nothing.
+        """
+        names = [k for k, v in vars(self).items()
+                 if isinstance(v, Eqn) and not isinstance(v, (LoopEqn, KernelEqn))
+                 and not v.mixed_matrix_vector]
+        eqns = [getattr(self, k) for k in names]
+        held = [n.name for n in all_intermediates([e.RHS for e in eqns]) if n.name.startswith(prefix)]
+        start = 1 + max((int(n[len(prefix):]) for n in held if n[len(prefix):].isdigit()), default=-1)
+        nodes, reduced = extract_intermediates([e.RHS for e in eqns], prefix=prefix, start=start)
+        if not nodes:
+            return []
+        for key, eqn, rhs in zip(names, eqns, reduced):
+            if rhs is eqn.RHS:
+                continue
+            new = Ode(eqn.name, rhs, eqn.diff_var) if isinstance(eqn, Ode) else Eqn(eqn.name, rhs)
+            source = getattr(eqn, 'source', None)
+            new.source = dict(source) if isinstance(source, dict) else source
+            setattr(self, key, new)
+        return nodes
+
+    def create_instance(self, eqn_sequence=None, var_sequence=None, auto_intermediates=False):
+        """The equations and the initial values of the model.
+
+        With ``auto_intermediates`` the subtrees the equations repeat are
+        named as intermediates first, see :meth:`extract_intermediates`,
+        which replaces the model's equation attributes, so that the
+        derivatives are taken on the expression graph and the printers
+        compute each once; a string names the prefix of the nodes instead
+        of ``_ai_``.
+        """
+        if auto_intermediates:
+            self.extract_intermediates(auto_intermediates if isinstance(auto_intermediates, str) else AUTO_PREFIX)
         attr_dict = vars(self)
 
         eqn_type = 'AE'
@@ -62,6 +110,8 @@ class Model:
                 nstep = 1 if nstep is None else nstep
                 self.alias_dict[key] = value
                 nstep = np.max([nstep, value.step])
+            elif isinstance(value, Intermediate):
+                self.inter_dict[key] = value
             else:
                 # IndexSet attributes carry an auxiliary 1-D int Param
                 # that the generated kernel needs whenever the body
@@ -92,6 +142,20 @@ class Model:
         for name, param in self.param_dict.items():
             if isinstance(param, ParamBase):
                 eqs.param_initializer(name, param)
+
+        # an intermediate is a local variable of the generated kernels, so
+        # its name can be that of no variable, parameter or alias, also one
+        # that no equation reads
+        taken = set()
+        for d in (self.var_dict, self.param_dict, self.alias_dict):
+            taken.update(d)
+            taken.update(getattr(v, 'name', k) for k, v in d.items())
+        taken.update(eqs.PARAM)
+        named = {n.name for n in eqs.intermediates} | {n.name for n in self.inter_dict.values()}
+        clash = sorted(named & taken)
+        if clash:
+            raise ValueError(f"Intermediate name(s) {clash} are also names of variables, "
+                             f"parameters or aliases of the model")
 
         a = Address()
         # initialize variables and assign the addresses
@@ -127,10 +191,99 @@ class Model:
 
         return eqs, y0
 
+    def rename(self, suffix: str, *, sep: str = '_') -> 'Model':
+        """Suffix every model-element attribute of ``self`` with ``f'{sep}{suffix}'``.
+
+        Renames ``Var``, ``ParamBase`` (including ``Param``, ``IdxParam``,
+        ``TimeSeriesParam``), ``AliasVar``, ``Eqn`` (including ``Ode``,
+        ``LoopEqn``, ``LoopOde``, ``KernelEqn``, ``KernelOde``),
+        ``Intermediate``, and ``IndexSet`` attributes in place, leaving
+        internal dicts and ``_``-prefixed private attributes untouched, and
+        returns ``self``.
+
+        Note that symbolic element ``.name`` attributes and cached SymPy
+        symbols are not mutated (callers construct suffixed symbols ahead of
+        time). Already-populated internal element dictionaries are re-keyed to
+        stay consistent.
+        """
+        if not isinstance(suffix, str) or not suffix:
+            raise ValueError(f"Model.rename() requires a non-empty string suffix, got {suffix!r}")
+
+        from Solverz.equation.eqn import IndexSet
+        element_types = (Var, ParamBase, AliasVar, Eqn, Intermediate, IndexSet)
+        skip = set(self._INTERNAL_DICTS)
+
+        old_keys = [
+            k for k, v in self.__dict__.items()
+            if k not in skip and not k.startswith('_') and isinstance(v, element_types)
+        ]
+        if not old_keys:
+            return self
+
+        renamed = {f"{k}{sep}{suffix}": self.__dict__[k] for k in old_keys}
+        remaining = set(self.__dict__) - set(old_keys)
+        collisions = sorted(set(renamed) & remaining)
+        if collisions:
+            raise ValueError(
+                f"Model.rename({suffix!r}) collides with existing attribute(s): {collisions}"
+            )
+
+        for k in old_keys:
+            del self.__dict__[k]
+        self.__dict__.update(renamed)
+
+        for dname in self._INTERNAL_DICTS:
+            d = getattr(self, dname, None)
+            if isinstance(d, dict) and d:
+                setattr(self, dname, {f"{k}{sep}{suffix}": v for k, v in d.items()})
+
+        return self
+
+    def merge(self, other: 'Model', *, overwrite: bool = False) -> 'Model':
+        """Merge public attributes and intermediates of ``other`` into ``self``.
+
+        Skips the internal dictionaries (``eqn_dict``, ``var_dict``,
+        ``param_dict``, ``alias_dict``, ``inter_dict``) and ``_``-prefixed
+        private attributes on ``other`` so private stamps and internal tables
+        are never clobbered. Any already-populated entries in
+        ``other.inter_dict`` are merged into ``self.inter_dict``.
+
+        When ``overwrite`` is False (default), differing values for the same
+        attribute name raise ``ValueError`` while shared/equal objects are
+        accepted. Returns ``self``.
+        """
+        if not isinstance(other, Model):
+            raise TypeError(f"Model.merge() expects a Model, got {type(other).__name__}")
+
+        skip = set(self._INTERNAL_DICTS)
+        incoming = {
+            k: v for k, v in other.__dict__.items()
+            if k not in skip and not k.startswith('_')
+        }
+        if overwrite:
+            self.__dict__.update(incoming)
+        else:
+            self._merge_with_collision_check(incoming)
+
+        if other.inter_dict:
+            if not overwrite:
+                inter_collisions = [
+                    k for k, v in other.inter_dict.items()
+                    if k in self.inter_dict and not _values_considered_equal(self.inter_dict[k], v)
+                ]
+                if inter_collisions:
+                    raise ValueError(
+                        f"Model.merge() would overwrite intermediate(s) with differing definitions: "
+                        f"{sorted(inter_collisions)}"
+                    )
+            self.inter_dict.update(other.inter_dict)
+
+        return self
+
     def add(self, m):
         if isinstance(m, Model):
-            self._merge_with_collision_check(m.__dict__)
-        elif isinstance(m, (Var, ParamBase, Eqn, Ode)):
+            self.merge(m)
+        elif isinstance(m, (Var, ParamBase, Eqn, Ode, Intermediate)):
             self._merge_with_collision_check({m.name: m})
         elif isinstance(m, dict):
             self._merge_with_collision_check(m)

@@ -99,3 +99,19 @@ def test_nr_method_keeps_the_superlu_ordering_on_the_nae():
     assert ae._klu_cache.superlu is ordering                     # the second solve reused it
     assert ae._klu_cache.symbolic is None                        # KLU did not run
     assert np.allclose(A @ sol1.y, b, atol=1e-8) and np.allclose(A @ sol2.y, b, atol=1e-8)
+
+
+def test_superlu_ordering_shared_across_real_and_complex():
+    A, b = _system(200, 13)
+    rng = np.random.default_rng(14)
+    Ac = A.astype(np.complex128)
+    Ac.data += 1j * rng.uniform(0.1, 0.5, Ac.nnz)
+    bc = b + 1j * rng.standard_normal(200)
+    cache = KLUCache()
+    dec_r = lu_decomposition(A, backend="superlu", cache=cache)
+    ordering = cache.superlu
+    assert isinstance(ordering, SuperLUOrdering)
+    dec_c = lu_decomposition(Ac, backend="superlu", cache=cache)
+    assert cache.superlu is ordering
+    assert np.allclose(A @ dec_r.solve(b), b, atol=1e-10)
+    assert np.allclose(Ac @ dec_c.solve(bc), bc, atol=1e-10)

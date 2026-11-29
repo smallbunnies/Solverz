@@ -21,7 +21,7 @@ with $v(0)=20$ and $h(0)=0$, we can just type the codes
 ```python
 import matplotlib.pyplot as plt
 import numpy as np
-from Solverz import Model, Var, Ode, Opt, made_numerical, Rodas
+from Solverz import Model, Var, Ode, Opt, made_numerical, Rodas4
 
 # Declare a simulation model
 m = Model()
@@ -33,7 +33,8 @@ m.f2 = Ode('f2', f=-9.8, diff_var=m.v)
 # Create the symbolic equation instance and the variable combination 
 bball, y0 = m.create_instance()
 # Transform symbolic equations to python numerical functions.
-nbball = made_numerical(bball, y0, sparse=True)
+# Pass backend='module' to compile with Numba and cache on disk by model structure.
+nbball = made_numerical(bball, y0)
 
 # Define events, that is,  if the apple hits the ground then the simulation will cease.
 def events(t, y):
@@ -43,10 +44,10 @@ def events(t, y):
     return value, isterminal, direction
 
 # Solve the DAE
-sol = Rodas(nbball,
-            np.linspace(0, 30, 100), 
-            y0, 
-            Opt(event=events))
+sol = Rodas4()(nbball,
+               np.linspace(0, 30, 100),
+               y0,
+               Opt(event=events))
 
 # Visualize
 plt.plot(sol.T, sol.Y['h'][:, 0])
@@ -58,7 +59,7 @@ Then we have
 
 ![image.png](/pics/res.png)
 
-The model is solved with the stiffly accurate Rosenbrock type method, but you can also write your own solvers by the 
+The model is solved with the stiffly accurate Rosenbrock method Rodas4 of the [integrator](integrator.md), but you can also write your own solvers by the 
 generated numerical interfaces. For example, the [multidimensional Newton method](https://en.wikipedia.org/wiki/Newton%27s_method) of 
 AEs is a scheme with formulae
 
@@ -80,7 +81,7 @@ while max(abs(df)) > tol:
 The numerical AE object `eqn` provides the $F(t,y,p)$ interface and its Jacobian $J(t,y,p)$, which grants
 your full flexibility. So that the implementation of the NR solver just resembles the formulae above.
 
-Sometimes you have very complex models and you dont want to re-derive them everytime. With Solverz, you can just use
+`made_numerical(..., backend='module')` keeps the compiled model on disk, so a model of the same structure is not compiled twice. If you want the module as a named package to import from your scripts, you can use
 ```python
 from Solverz import module_printer
 

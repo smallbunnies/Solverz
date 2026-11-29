@@ -1,3 +1,6 @@
+from scipy.sparse import issparse
+
+from Solverz.solvers.block_lu import BlockTriangularSolver
 from Solverz.solvers.nlaesolver.utilities import *
 
 
@@ -53,6 +56,8 @@ def nr_method(eqn: nAE,
     # pay the symbolic analysis and the row matching again. The holder lives on
     # the nAE (laesolver.model_cache); a pattern change is detected there.
     cache = model_cache(eqn)
+    const_rows = getattr(eqn, 'constant_jac_rows', None)
+    bts = None
 
     # main loop
     while np.max(np.abs(df)) > tol:
@@ -63,9 +68,21 @@ def nr_method(eqn: nAE,
 
         stats.nstep += 1
 
-        y = y - solve(eqn.J(y, p), df, backend=opt.linsolver, cache=cache)
+        J = eqn.J(y, p)
         stats.nJeval += 1
-        stats.ndecomp += 1
+        if const_rows is not None and issparse(J):
+            if bts is None:
+                bts = BlockTriangularSolver(
+                    J, const_row_mask=const_rows, backend=opt.linsolver, cache=cache
+                )
+                stats.ndecomp += 1
+            else:
+                stats.ndecomp += bts.update(J)
+            dy = bts.solve(df)
+        else:
+            dy = solve(J, df, backend=opt.linsolver, cache=cache)
+            stats.ndecomp += 1
+        y = y - dy
         stats.nsolve += 1
         df = eqn.F(y, p)
         stats.nfeval += 1
