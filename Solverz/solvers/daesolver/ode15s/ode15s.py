@@ -140,6 +140,8 @@ def ode15s(dae: nDAE,
 
     M = dae.M
     p = dae.p
+    linsolver_backend = getattr(opt, 'linsolver', None)
+    klu_cache = KLUCache()
     done = False
 
     k = 1
@@ -172,7 +174,7 @@ def ode15s(dae: nDAE,
     rscale = RowScale(Miter)
     Miter = diags_array(rscale, format='csc') @ Miter
 
-    lu = lu_decomposition(Miter)
+    lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache)
     stats.ndecomp += 1
     havrate = False
 
@@ -210,7 +212,8 @@ def ode15s(dae: nDAE,
             rscale = RowScale(Miter)
             Miter = diags_array(rscale, format='csc') @ Miter
 
-            lu = lu_decomposition(Miter)
+            lu = None
+            lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache)
             stats.ndecomp = stats.ndecomp + 1
             havrate = False
 
@@ -346,7 +349,8 @@ def ode15s(dae: nDAE,
                     rscale = RowScale(Miter)
                     Miter = diags_array(rscale, format='csc') @ Miter
 
-                    lu = lu_decomposition(Miter)
+                    lu = None
+                    lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache, force_check=True)
                     stats.ndecomp += 1
                     havrate = False
 
@@ -413,7 +417,8 @@ def ode15s(dae: nDAE,
                 rscale = RowScale(Miter)
                 Miter = diags_array(rscale, format='csc') @ Miter
 
-                lu = lu_decomposition(Miter)
+                lu = None
+                lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache, force_check=True)
                 stats.ndecomp += 1
                 havrate = False
 

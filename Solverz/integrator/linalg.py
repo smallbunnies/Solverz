@@ -109,7 +109,7 @@ class IterationMatrix:
     """
 
     __slots__ = ('backend', 'cache', 'shared', 'legacy', 'fixed_pattern', 'n', 'stats', 'rscale_to_dense',
-                 '_scaled', '_pattern')
+                 '_scaled', '_pattern', '_last_dtgamma')
 
     def __init__(self, integ):
         self.backend = integ.opts.linsolver
@@ -132,23 +132,21 @@ class IterationMatrix:
         # returns, so the factorizations of a call share it.
         self._scaled = np.empty(integ.n)
         self._pattern = None
+        self._last_dtgamma = None
 
     def reset(self):
         """Return the cache to the state from which a new call starts, after
         the model changed within the call.
 
-        The SuperLU ordering is dropped, and so is a KLU analysis that holds
-        a row matching, which depends on the values of the matrix that
-        triggered it; an analysis without a matching depends only on the
-        pattern and is kept. A run changed at ``t1`` is then byte-equal to
-        two calls split at ``t1``, on either backend. The next assembly
-        compares the patterns of ``M`` and ``J`` by value.
+        Pooled KLU numeric handles and the SuperLU ordering are dropped, and so
+        is a KLU analysis that holds a row matching, which depends on the
+        values of the matrix that triggered it; an analysis without a matching
+        depends only on the pattern and is kept. A run changed at ``t1`` is
+        then byte-equal to two calls split at ``t1``, on either backend. The
+        next assembly compares the patterns of ``M`` and ``J`` by value.
         """
-        cache = self.cache
-        cache.superlu = None
-        sym = cache.symbolic
-        if sym is not None and sym.perm is not None:
-            cache.symbolic = None
+        self.cache.reset(keep_unmatched_symbolic=True)
+        self._last_dtgamma = None
         if self._pattern is not None:
             self._pattern.m.forget()
             self._pattern.j.forget()
@@ -183,14 +181,23 @@ class IterationMatrix:
         Wm = diags_array(rscale, format='csc') @ Miter
         return Wm, rscale, dtgamma
 
-    def factorize(self, M, J, dt, gamma):
+    def factorize(self, M, J, dt, gamma, *, rejected: bool = False):
         """Assemble ``W`` and factorize it with the call's backend and cache."""
         Wm, rscale, dtgamma = self.build(M, J, dt, gamma)
+        force_check = False
+        if not self.legacy:
+            prev = self._last_dtgamma
+            cur = abs(float(dtgamma))
+            ratio_jump = False
+            if prev is not None:
+                ratio_jump = (prev == 0.0 and cur != 0.0) or (prev > 0.0 and (cur / prev > 5.0 or cur / prev < 0.2))
+            self._last_dtgamma = cur
+            force_check = bool(rejected) or ratio_jump
         try:
             if not self.legacy and isinstance(Wm, np.ndarray):
                 lu = DenseLU(Wm)
             else:
-                lu = lu_decomposition(Wm, backend=self.backend, cache=self.cache)
+                lu = lu_decomposition(Wm, backend=self.backend, cache=self.cache, force_check=force_check)
         except (RuntimeError, np.linalg.LinAlgError) as e:
             raise StepFailure(f"the factorization of W failed: {e}") from e
         shared = self.shared

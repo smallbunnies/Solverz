@@ -398,7 +398,9 @@ class Integrator:
         """The factorization of ``M - (dt*gamma) J0`` for the current attempt."""
         W = self._W_cache.get(gamma)
         if W is None:
-            W = self._W_cache[gamma] = self.linalg.factorize(self.M, self.J0(), self.dt, gamma)
+            W = self._W_cache[gamma] = self.linalg.factorize(
+                self.M, self.J0(), self.dt, gamma, rejected=(self.nconsecutive_reject > 0),
+            )
         return W
 
     def implicit(self, t, gamma, rhs, y=None, out=None, slope=False):

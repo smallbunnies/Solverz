@@ -141,9 +141,10 @@ def Rodas(dae: nDAE,
     M = dae.M
     p = dae.p
     linsolver = resolve_backend(getattr(opt, 'linsolver', None))
-    # Keeps the KLU symbolic analysis, or the SuperLU column ordering, of the
-    # iteration matrix, whose pattern the steps share.
+    # Keeps the KLU symbolic analysis and numeric handle pool, or the SuperLU
+    # column ordering, of the iteration matrix, whose pattern the steps share.
     klu_cache = KLUCache()
+    lu = None
     done = False
     reject = 0
     # Whether the row-equilibration reduction densifies (sparse iteration
@@ -205,6 +206,7 @@ def Rodas(dae: nDAE,
             row_max = row_max.toarray()
         rscale = (1.0 / np.asarray(row_max)).ravel()
         Miter = diags_array(rscale, format='csc') @ Miter
+        lu = None  # release previous handle to klu_cache before refactorizing
         try:
             lu = lu_decomposition(Miter, backend=linsolver, cache=klu_cache)
         except RuntimeError:

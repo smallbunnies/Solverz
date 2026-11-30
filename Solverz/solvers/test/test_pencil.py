@@ -132,3 +132,80 @@ def test_radau_uses_shared_klu_symbolic_and_respects_linsolver():
     sol_slu = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="superlu"))
     assert model_cache(ndae).superlu is not None
     np.testing.assert_allclose(sol_klu.Y[-1], sol_slu.Y[-1], rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.skipif(not (KLU_AVAILABLE and KLU_Z_AVAILABLE), reason="libklu complex not available")
+def test_pencil_refactor_real_and_complex_reuse_and_ablation():
+    from Solverz.solvers.klu_backend import KLU_REFACTOR_AVAILABLE, KLU_Z_REFACTOR_AVAILABLE, klu_refactor
+
+    if not (KLU_REFACTOR_AVAILABLE and KLU_Z_REFACTOR_AVAILABLE):
+        pytest.skip("klu_refactor / klu_z_refactor not available")
+
+    M, J, rng = _sample_pair(120, seed=10)
+    b_r = rng.standard_normal(120)
+    b_c = rng.standard_normal(120) + 1j * rng.standard_normal(120)
+
+    pc_on = PencilCache(backend="klu", use_refactor=True)
+    pc_off = PencilCache(backend="klu", use_refactor=False)
+
+    lu_r = lu_c = None
+    for k, (ar, ac) in enumerate([(-2.0, -(1.0 + 2.0j)), (-1.8, -(0.9 + 1.9j)), (-2.2, -(1.1 + 2.1j)), (-1.5, -(0.8 + 1.7j))]):
+        J_k = J.copy()
+        J_k.data *= 1.0 + 0.03 * k
+        lu_r = lu_c = None
+        lu_r = pc_on.factor_real(M, J_k, alpha=ar, beta=1.0)
+        lu_c = pc_on.factor_complex(M, J_k, alpha=ac, beta=1.0)
+        ref_r = pc_off.factor_real(M, J_k, alpha=ar, beta=1.0)
+        ref_c = pc_off.factor_complex(M, J_k, alpha=ac, beta=1.0)
+        np.testing.assert_allclose(lu_r.solve(b_r), ref_r.solve(b_r), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(lu_c.solve(b_c), ref_c.solve(b_c), rtol=1e-11, atol=1e-11)
+
+    assert pc_on.stats.n_analyze == 1
+    assert pc_on.stats.n_factor_real == 1 and pc_on.stats.n_factor_complex == 1
+    assert pc_on.stats.n_refactor_real == 3 and pc_on.stats.n_refactor_complex == 3
+    assert pc_off.stats.n_refactor == 0 and pc_off.stats.n_factor == 8
+
+    # Multiple live real factors from the same PencilCache do not alias
+    lu_r = lu_c = None
+    f1 = pc_on.factor_real(M, J, alpha=-1.0, beta=1.0)
+    f2 = pc_on.factor_real(M, J, alpha=-5.0, beta=1.0)
+    assert f1._num != f2._num
+    np.testing.assert_allclose((-1.0 * M + J) @ f1.solve(b_r), b_r, atol=1e-10)
+    np.testing.assert_allclose((-5.0 * M + J) @ f2.solve(b_r), b_r, atol=1e-10)
+    f1 = f2 = None
+
+    # reset() clears pooled numeric handles
+    pc_on.reset()
+    f3 = pc_on.factor_real(M, J, alpha=-2.0, beta=1.0)
+    assert pc_on.stats.n_factor_real >= 3
+    np.testing.assert_allclose((-2.0 * M + J) @ f3.solve(b_r), b_r, atol=1e-10)
+
+    # Large alpha ratio jump (> 5x) triggers force_check even when check_every=16
+    M3 = sps.csc_array(np.diag([1.0, 0.0, 0.0]))
+    J3_0 = sps.csc_array(np.array([[5.0, 1.0, 0.0], [1.0, 5.0, 1.0], [0.0, 1.0, 5.0]]))
+    J3_bad = sps.csc_array(np.array([[1e-10, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]))
+    pc_jump = PencilCache(backend="klu", rcond_check_every=16, rgrowth_check_every=16)
+    f_init = pc_jump.factor_real(M3, J3_0, alpha=1.0, beta=1.0)
+    f_init = None
+    f_jump = pc_jump.factor_real(M3, J3_bad, alpha=1e-11, beta=1.0)  # ratio << 0.2 forces check
+    assert pc_jump.stats.n_fallback >= 1
+    b3 = np.array([1.0, 2.0, 3.0])
+    np.testing.assert_allclose((1e-11 * M3 + J3_bad) @ f_jump.solve(b3), b3, atol=1e-12)
+
+    # Radau end-to-end refactor hits and parity vs use_refactor=False
+    m = Model()
+    m.x = Var('x', 1.0)
+    m.y = Var('y', 1.0)
+    m.f = Ode('f', -m.x ** 3 + 0.5 * m.y ** 2, m.x)
+    m.g = Eqn('g', m.x ** 2 + m.y ** 2 - 2.0)
+    dae, y0 = m.create_instance()
+    ndae = made_numerical(dae, y0, sparse=True)
+
+    sol_on = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
+    st_on = model_cache(ndae).stats.as_dict()
+    assert st_on["n_refactor_real"] >= 5 and st_on["n_refactor_complex"] >= 5
+
+    with klu_refactor(False):
+        sol_off = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
+    np.testing.assert_allclose(sol_on.Y[-1], sol_off.Y[-1], rtol=1e-7, atol=1e-9)
+
