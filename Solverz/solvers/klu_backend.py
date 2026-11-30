@@ -303,26 +303,41 @@ def _fresh_common():
     return c
 
 
-def _same_readonly_buf(a, ref) -> bool:
-    """O(1) buffer-identity check valid ONLY for read-only C-contiguous arrays.
+def _is_truly_immutable(a) -> bool:
+    """Return True iff ``a`` is a C-contiguous ndarray backed exclusively by
+    immutable memory (a read-only owning ndarray such as ``UnionPattern`` or
+    an immutable ``bytes`` object such as a ``dill``-deserialized buffer).
 
-    Both ``a`` and ``ref`` must have ``writeable == False``. Because ``ref`` is
-    kept alive by the cache object, its address cannot be reused by the
-    allocator, and read-only immutability guarantees in-place mutations cannot
-    silently slip past pointer equality. Also safe for ``dill``-deserialized
-    views whose ``.base`` is a ``bytes`` object rather than an ``ndarray``.
+    Walks the entire ``.base`` chain so a read-only view of a writeable base
+    array (or of a ``bytearray`` / writeable buffer) is rejected.
     """
-    if ref is None or a is None:
+    if not (isinstance(a, np.ndarray) and a.flags.c_contiguous and not a.flags.writeable):
+        return False
+    cur = a.base
+    while isinstance(cur, np.ndarray):
+        if cur.flags.writeable:
+            return False
+        cur = cur.base
+    return cur is None or isinstance(cur, bytes)
+
+
+def _same_readonly_buf(a, ref) -> bool:
+    """O(1) buffer-identity check valid ONLY for truly immutable C-contiguous arrays.
+
+    Both ``a`` and ``ref`` must satisfy :func:`_is_truly_immutable`. Because
+    ``ref`` is kept alive by the cache object, its address cannot be reused by
+    the allocator, and deep immutability guarantees no writeable base buffer
+    can silently mutate the data behind a read-only view. Also safe for
+    ``dill``-deserialized views whose ``.base`` is a ``bytes`` object.
+    """
+    if ref is None or a is None or not _is_truly_immutable(a):
         return False
     if a is ref:
-        return not a.flags.writeable
+        return True
     return (
-        not a.flags.writeable
-        and not ref.flags.writeable
+        _is_truly_immutable(ref)
         and a.dtype == ref.dtype
         and a.shape == ref.shape
-        and a.flags.c_contiguous
-        and ref.flags.c_contiguous
         and a.__array_interface__["data"][0] == ref.__array_interface__["data"][0]
     )
 
@@ -424,9 +439,7 @@ class KLUSymbolic:
         self._Ap_ptr = self.indptr.ctypes.data_as(POINTER(c_int32))
         ai_arr = self.indices_p if self.indices_p is not None else self.indices
         self._Ai_ptr = ai_arr.ctypes.data_as(POINTER(c_int32))
-        if (ro_indptr is not None and ro_indices is not None
-                and not ro_indptr.flags.writeable and not ro_indices.flags.writeable
-                and ro_indptr.flags.c_contiguous and ro_indices.flags.c_contiguous):
+        if _is_truly_immutable(ro_indptr) and _is_truly_immutable(ro_indices):
             self._ro_indptr = ro_indptr
             self._ro_indices = ro_indices
         else:
@@ -436,7 +449,7 @@ class KLUSymbolic:
     def matches(self, shape, nnz, indptr, indices):
         if shape != self.shape or nnz != self.nnz:
             return False
-        if (not indptr.flags.writeable and not indices.flags.writeable
+        if (self._ro_indptr is not None
                 and _same_readonly_buf(indptr, self._ro_indptr)
                 and _same_readonly_buf(indices, self._ro_indices)):
             return True
@@ -444,8 +457,7 @@ class KLUSymbolic:
                 and indices.shape == self.indices.shape
                 and np.array_equal(indptr, self.indptr)
                 and np.array_equal(indices, self.indices)):
-            if (not indptr.flags.writeable and not indices.flags.writeable
-                    and indptr.flags.c_contiguous and indices.flags.c_contiguous):
+            if _is_truly_immutable(indptr) and _is_truly_immutable(indices):
                 self._ro_indptr = indptr
                 self._ro_indices = indices
             return True
@@ -750,7 +762,7 @@ class KLUCache:
         if not handle.ptr or not handle.cacheable:
             handle.free()
             return
-        if not self.use_refactor or handle.symbolic is not self.symbolic:
+        if handle.symbolic is not self.symbolic:
             handle.free()
             return
         if handle.is_complex:
@@ -801,19 +813,28 @@ def _as_int32_csc(A):
         raise ValueError(f"KLU requires a square matrix, got shape {A.shape}")
     if np.iscomplexobj(A.data):
         raise NotImplementedError("KLU real backend handles real matrices only")
+    n = A.shape[0]
     indptr = A.indptr
     indices = A.indices
-    nnz = int(indptr[-1]) if indptr.size > 0 else 0
-    if nnz >= 2 ** 31 or A.shape[0] >= 2 ** 31:
+    if indptr.ndim != 1 or indptr.shape[0] != n + 1:
+        raise ValueError(f"malformed CSC indptr: expected shape ({n + 1},), got {indptr.shape}")
+    nnz = int(indptr[-1])
+    if nnz < 0:
+        raise ValueError(f"malformed CSC indptr: negative nnz {nnz}")
+    if nnz >= 2 ** 31 or n >= 2 ** 31:
         raise OverflowError("nnz or dimension exceeds int32; KLU long (klu_l_*) API not wired")
+    if indices.ndim != 1 or indices.shape[0] < nnz:
+        raise ValueError(f"malformed CSC indices: length {indices.shape[0]} < nnz {nnz}")
+    data = A.data
+    if data.ndim != 1 or data.shape[0] < nnz:
+        raise ValueError(f"malformed CSC data: length {data.shape[0]} < nnz {nnz}")
     if indptr.dtype != np.int32 or not indptr.flags.c_contiguous:
         indptr = np.ascontiguousarray(indptr, dtype=np.int32)
-    if indices.shape[0] != nnz:
+    if indices.shape[0] > nnz:
         indices = indices[:nnz]
     if indices.dtype != np.int32 or not indices.flags.c_contiguous:
         indices = np.ascontiguousarray(indices, dtype=np.int32)
-    data = A.data
-    if data.shape[0] != nnz:
+    if data.shape[0] > nnz:
         data = data[:nnz]
     if data.dtype != np.float64 or not data.flags.c_contiguous:
         data = np.ascontiguousarray(data, dtype=np.float64)
@@ -824,19 +845,28 @@ def _as_int32_csc_complex(A):
     A = A.tocsc()
     if len(A.shape) != 2 or A.shape[0] != A.shape[1]:
         raise ValueError(f"KLU requires a square matrix, got shape {A.shape}")
+    n = A.shape[0]
     indptr = A.indptr
     indices = A.indices
-    nnz = int(indptr[-1]) if indptr.size > 0 else 0
-    if nnz >= 2 ** 31 or A.shape[0] >= 2 ** 31:
+    if indptr.ndim != 1 or indptr.shape[0] != n + 1:
+        raise ValueError(f"malformed CSC indptr: expected shape ({n + 1},), got {indptr.shape}")
+    nnz = int(indptr[-1])
+    if nnz < 0:
+        raise ValueError(f"malformed CSC indptr: negative nnz {nnz}")
+    if nnz >= 2 ** 31 or n >= 2 ** 31:
         raise OverflowError("nnz or dimension exceeds int32; KLU long (klu_zl_*) API not wired")
+    if indices.ndim != 1 or indices.shape[0] < nnz:
+        raise ValueError(f"malformed CSC indices: length {indices.shape[0]} < nnz {nnz}")
+    data = A.data
+    if data.ndim != 1 or data.shape[0] < nnz:
+        raise ValueError(f"malformed CSC data: length {data.shape[0]} < nnz {nnz}")
     if indptr.dtype != np.int32 or not indptr.flags.c_contiguous:
         indptr = np.ascontiguousarray(indptr, dtype=np.int32)
-    if indices.shape[0] != nnz:
+    if indices.shape[0] > nnz:
         indices = indices[:nnz]
     if indices.dtype != np.int32 or not indices.flags.c_contiguous:
         indices = np.ascontiguousarray(indices, dtype=np.int32)
-    data = A.data
-    if data.shape[0] != nnz:
+    if data.shape[0] > nnz:
         data = data[:nnz]
     if data.dtype != np.complex128 or not data.flags.c_contiguous:
         data = np.ascontiguousarray(data, dtype=np.complex128)
@@ -897,8 +927,8 @@ def _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex: boo
             p = c_void_p(ptr)
             _lib.klu_free_symbolic(byref(p), byref(common))
         raise RuntimeError(f"klu_analyze failed (status {common.status})")
-    ro_indptr = indptr if (not indptr.flags.writeable and indptr.flags.c_contiguous) else None
-    ro_indices = indices if (not indices.flags.writeable and indices.flags.c_contiguous) else None
+    ro_indptr = indptr if _is_truly_immutable(indptr) else None
+    ro_indices = indices if _is_truly_immutable(indices) else None
     return KLUSymbolic(
         ptr, shape, nnz, indptr_priv, indices_priv, common,
         perm=perm, indices_p=indices_p, gather=gather,
@@ -1026,15 +1056,17 @@ def _factor_with_cache(
                         else:
                             cache._real_since_rcond = 0
                         rc_ok, rc_st, rc = _check_rcond(sym, handle.ptr, common, is_complex)
-                        stats.last_rcond = rc
-                        if rc_ok != 1 or rc_st != _KLU_OK or not _metric_ok(rc, cache.rcond_tol):
+                        if rc_ok != 1 or rc_st < 0:
+                            stats.n_fallback_status += 1
+                            good = False
+                        else:
+                            stats.last_rcond = rc
                             if not math.isfinite(rc):
                                 stats.n_fallback_nonfinite += 1
-                            elif rc < cache.rcond_tol:
+                                good = False
+                            elif rc_st != _KLU_OK or rc < cache.rcond_tol:
                                 stats.n_fallback_rcond += 1
-                            else:
-                                stats.n_fallback_status += 1
-                            good = False
+                                good = False
 
                     if good and do_rgrowth:
                         if is_complex:
@@ -1042,15 +1074,17 @@ def _factor_with_cache(
                         else:
                             cache._real_since_rgrowth = 0
                         rg_ok, rg_st, rg = _check_rgrowth(sym, handle.ptr, Ax, common, is_complex)
-                        stats.last_rgrowth = rg
-                        if rg_ok != 1 or rg_st != _KLU_OK or not _metric_ok(rg, cache.rgrowth_tol):
+                        if rg_ok != 1 or rg_st < 0:
+                            stats.n_fallback_status += 1
+                            good = False
+                        else:
+                            stats.last_rgrowth = rg
                             if not math.isfinite(rg):
                                 stats.n_fallback_nonfinite += 1
-                            elif rg < cache.rgrowth_tol:
+                                good = False
+                            elif rg_st != _KLU_OK or rg < cache.rgrowth_tol:
                                 stats.n_fallback_rgrowth += 1
-                            else:
-                                stats.n_fallback_status += 1
-                            good = False
+                                good = False
 
                     if good:
                         common.status = _KLU_OK

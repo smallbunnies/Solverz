@@ -590,6 +590,155 @@ def test_csc_buffer_mutation_aliasing_and_dill_readonly_views():
     A_i64 = sp.csc_array((data.copy(), indices.astype(np.int64), indptr.astype(np.int64)), shape=(3, 3))
     assert np.allclose(lae_solve(A_i64, b, backend="klu", cache=KLUCache()), np.linalg.solve(A_i64.toarray(), b), atol=1e-13)
 
+    # 4. Read-only view of a writeable base array must NOT trigger the O(1) immutable fast path
+    base_indptr = np.array([0, 2, 4, 6], dtype=np.int32)
+    base_indices = np.array([0, 1, 0, 1, 1, 2], dtype=np.int32)
+    v_indptr = base_indptr.view()
+    v_indices = base_indices.view()
+    v_indptr.flags.writeable = False
+    v_indices.flags.writeable = False
+    v_nested = v_indices[:]
+    assert not v_nested.flags.writeable
+    A_view = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), v_nested, v_indptr), shape=(3, 3))
+    c_view = KLUCache()
+    assert np.allclose(lae_solve(A_view, b, backend="klu", cache=c_view), np.linalg.solve(A_view.toarray(), b), atol=1e-13)
+    assert c_view.symbolic._ro_indptr is None and c_view.symbolic._ro_indices is None
+    # Mutate underlying writeable base in place: view reflects mutation while pointer stays identical
+    assert base_indices[4] == 1
+    base_indices[4] = 0
+    A_view.has_sorted_indices = False
+    x_mut = lae_solve(A_view, b, backend="klu", cache=c_view)
+    assert c_view.stats.n_pattern_reset == 1
+    assert np.allclose(x_mut, np.linalg.solve(A_view.toarray(), b), atol=1e-13)
+
+    # Read-only view over a mutable bytearray must also be rejected from the O(1) fast path
+    ba_indices = bytearray(np.array([0, 1, 0, 1, 1, 2], dtype=np.int32).tobytes())
+    v_ba = np.frombuffer(ba_indices, dtype=np.int32)
+    v_ba.flags.writeable = False
+    A_ba = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), v_ba, ro_indptr), shape=(3, 3))
+    c_ba = KLUCache()
+    lae_solve(A_ba, b, backend="klu", cache=c_ba)
+    assert c_ba.symbolic._ro_indices is None
+
+
+def test_malformed_csc_rejected_before_c_call():
+    from types import SimpleNamespace
+
+    class _FakeCSC:
+        def __init__(self, shape, indptr, indices, data):
+            self.shape = shape
+            self.indptr = indptr
+            self.indices = indices
+            self.data = data
+
+        def tocsc(self):
+            return self
+
+    valid_p = np.array([0, 1, 2], dtype=np.int32)
+    valid_i = np.array([0, 1], dtype=np.int32)
+    valid_d = np.array([2.0, 3.0], dtype=np.float64)
+    bad_cases = [
+        _FakeCSC((2, 2), np.array([0, 2], dtype=np.int32), valid_i, valid_d),            # short indptr
+        _FakeCSC((2, 2), np.array([0, 1, -1], dtype=np.int32), valid_i, valid_d),        # negative nnz
+        _FakeCSC((2, 2), np.array([0, 1, 5], dtype=np.int32), valid_i, valid_d),         # short indices
+        _FakeCSC((2, 2), valid_p, valid_i, np.array([2.0], dtype=np.float64)),           # short data
+        _FakeCSC((2, 3), np.array([0, 1, 2, 2], dtype=np.int32), valid_i, valid_d),      # non-square
+    ]
+    for bad in bad_cases:
+        with pytest.raises(ValueError):
+            klu_decomposition(bad)
+        if KLU_Z_AVAILABLE:
+            bad_z = _FakeCSC(bad.shape, bad.indptr, bad.indices, bad.data.astype(np.complex128))
+            with pytest.raises(ValueError):
+                klu_z_decomposition(bad_z)
+
+
+@pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
+def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
+    import Solverz.solvers.klu_backend as kb
+
+    A0 = sp.csc_array(np.array([[4.0, 1.0], [1.0, 3.0]], dtype=np.float64))
+    A1 = A0.copy()
+    A1.data *= 1.1
+    b = np.array([1.0, 2.0])
+
+    # Simulated C-level error (ok=0, status=-3 KLU_INVALID, sentinel rcond=-1.0) in _check_rcond
+    c1 = KLUCache()
+    lae_solve(A0, b, backend="klu", cache=c1)
+    prev_rc = c1.stats.last_rcond
+    orig_check_rcond = kb._check_rcond
+    called = {"n": 0}
+
+    def _fail_rcond_once(sym, num_ptr, common, is_complex):
+        if called["n"] == 0:
+            called["n"] += 1
+            return 0, -3, -1.0
+        return orig_check_rcond(sym, num_ptr, common, is_complex)
+
+    monkeypatch.setattr(kb, "_check_rcond", _fail_rcond_once)
+    x1 = lae_solve(A1, b, backend="klu", cache=c1)
+    assert np.allclose(x1, np.linalg.solve(A1.toarray(), b), atol=1e-13)
+    assert c1.stats.n_fallback_status == 1
+    assert c1.stats.n_fallback_rcond == 0
+    assert prev_rc is not None and c1.stats.last_rcond > 0.0
+
+    # Same for _check_rgrowth C-level error
+    c2 = KLUCache()
+    lae_solve(A0, b, backend="klu", cache=c2)
+    orig_check_rgrowth = kb._check_rgrowth
+    called2 = {"n": 0}
+
+    def _fail_rgrowth_once(sym, num_ptr, ax_ptr, common, is_complex):
+        if called2["n"] == 0:
+            called2["n"] += 1
+            return 0, -3, -1.0
+        return orig_check_rgrowth(sym, num_ptr, ax_ptr, common, is_complex)
+
+    monkeypatch.setattr(kb, "_check_rgrowth", _fail_rgrowth_once)
+    x2 = lae_solve(A1, b, backend="klu", cache=c2)
+    assert np.allclose(x2, np.linalg.solve(A1.toarray(), b), atol=1e-13)
+    assert c2.stats.n_fallback_status == 1
+    assert c2.stats.n_fallback_rgrowth == 0
+
+
+@pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
+def test_per_call_use_refactor_true_override_and_top_level_exports():
+    import Solverz
+
+    for sym_name in (
+        "set_klu_refactor",
+        "klu_refactor_enabled",
+        "klu_refactor",
+        "KLU_REFACTOR_AVAILABLE",
+        "KLU_Z_REFACTOR_AVAILABLE",
+    ):
+        assert sym_name in Solverz.__all__
+        assert hasattr(Solverz, sym_name)
+
+    A0, rng = _spd_like(100, 75)
+    b = rng.standard_normal(100)
+
+    # Cache disabled by default, overridden per-call with use_refactor=True
+    c_off = KLUCache(use_refactor=False)
+    for k in range(4):
+        A_k = A0.copy()
+        A_k.data *= 1.0 + 0.04 * k
+        x = lae_solve(A_k, b, backend="klu", cache=c_off, use_refactor=True)
+        assert np.allclose(x, splu(A_k).solve(b), atol=1e-10)
+    assert c_off.stats.n_factor_real == 1
+    assert c_off.stats.n_refactor_real == 3
+
+    # Global klu_refactor(False), overridden per-call with use_refactor=True
+    c_dyn = KLUCache()
+    with klu_refactor(False):
+        for k in range(4):
+            A_k = A0.copy()
+            A_k.data *= 1.0 + 0.04 * k
+            x = lae_solve(A_k, b, backend="klu", cache=c_dyn, use_refactor=True)
+            assert np.allclose(x, splu(A_k).solve(b), atol=1e-10)
+    assert c_dyn.stats.n_factor_real == 1
+    assert c_dyn.stats.n_refactor_real == 3
+
 
 @pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
 def test_live_handle_ownership_and_arbitrary_deletion_order():

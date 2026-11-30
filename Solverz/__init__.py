@@ -51,6 +51,8 @@ __all__ = [
     'Opt',
     'set_linsolver', 'get_linsolver', 'linsolver', 'KLU_AVAILABLE', 'KLU_Z_AVAILABLE',
     'set_klu_matching', 'klu_matching_enabled',
+    'set_klu_refactor', 'klu_refactor_enabled', 'klu_refactor',
+    'KLU_REFACTOR_AVAILABLE', 'KLU_Z_REFACTOR_AVAILABLE',
     # Utilities
     'save', 'load', 'save_result', 'count_time', 'derive_incidence_matrix',
 ]

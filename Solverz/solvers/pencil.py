@@ -249,24 +249,30 @@ class PencilCache:
         cache: KLUCache = None,
         *,
         use_refactor: bool = None,
-        rcond_tol: float = 1e-12,
-        rgrowth_tol: float = 1e-8,
-        rcond_check_every: int = 1,
-        rgrowth_check_every: int = 1,
+        rcond_tol: float = None,
+        rgrowth_tol: float = None,
+        rcond_check_every: int = None,
+        rgrowth_check_every: int = None,
     ):
         self.backend = backend
+        guard_kwargs = {
+            name: val for name, val in (
+                ('rcond_tol', rcond_tol),
+                ('rgrowth_tol', rgrowth_tol),
+                ('rcond_check_every', rcond_check_every),
+                ('rgrowth_check_every', rgrowth_check_every),
+            ) if val is not None
+        }
         if cache is None:
-            self.cache = KLUCache(
-                use_refactor=use_refactor,
-                rcond_tol=rcond_tol,
-                rgrowth_tol=rgrowth_tol,
-                rcond_check_every=rcond_check_every,
-                rgrowth_check_every=rgrowth_check_every,
-            )
-            self._use_refactor = None
+            self.cache = KLUCache(use_refactor=None, **guard_kwargs)
         else:
+            if guard_kwargs:
+                raise ValueError(
+                    f"cannot pass KLUCache guard arguments {sorted(guard_kwargs)} together with an external "
+                    f"cache; configure them on the KLUCache instance instead"
+                )
             self.cache = cache
-            self._use_refactor = None if use_refactor is None else bool(use_refactor)
+        self._use_refactor = None if use_refactor is None else bool(use_refactor)
         self._pattern = None
         self._last_alpha_real = None
         self._last_alpha_complex = None

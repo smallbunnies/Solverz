@@ -209,3 +209,26 @@ def test_pencil_refactor_real_and_complex_reuse_and_ablation():
         sol_off = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
     np.testing.assert_allclose(sol_on.Y[-1], sol_off.Y[-1], rtol=1e-7, atol=1e-9)
 
+    # Toggling PencilCache.use_refactor dynamically works identically with or without external cache
+    pc_tog = PencilCache(backend="klu", use_refactor=False)
+    assert not pc_tog.use_refactor
+    f_a = pc_tog.factor_real(M, J, alpha=-1.0, beta=1.0)
+    f_a = None
+    assert pc_tog.stats.n_factor_real == 1 and pc_tog.stats.n_refactor_real == 0
+    pc_tog.use_refactor = True
+    assert pc_tog.use_refactor
+    f_b = pc_tog.factor_real(M, J, alpha=-1.2, beta=1.0)
+    f_b = None
+    f_c = pc_tog.factor_real(M, J, alpha=-1.4, beta=1.0)
+    f_c = None
+    assert pc_tog.stats.n_refactor_real == 1
+    # Setting use_refactor=None restores deferral to klu_refactor_enabled()
+    pc_tog.use_refactor = None
+    assert pc_tog.use_refactor is True
+    with klu_refactor(False):
+        assert pc_tog.use_refactor is False
+
+    # Passing guard kwargs together with an external cache raises ValueError
+    with pytest.raises(ValueError, match="external cache"):
+        PencilCache(backend="klu", cache=KLUCache(), rcond_tol=1e-6)
+
