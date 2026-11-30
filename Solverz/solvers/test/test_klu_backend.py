@@ -620,6 +620,37 @@ def test_csc_buffer_mutation_aliasing_and_dill_readonly_views():
     lae_solve(A_ba, b, backend="klu", cache=c_ba)
     assert c_ba.symbolic._ro_indices is None
 
+    # 5. Pre-existing writeable view created BEFORE freezing owner must NOT bypass value check
+    owner_p = np.array([0, 2, 4, 6], dtype=np.int32)
+    owner_i = np.array([0, 1, 0, 1, 1, 2], dtype=np.int32)
+    pre_view_i = owner_i.view()  # created while owner_i is still writeable -> stays writeable!
+    owner_p.flags.writeable = False
+    owner_i.flags.writeable = False
+    assert pre_view_i.flags.writeable and pre_view_i.base is owner_i
+    A_owner = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), owner_i, owner_p), shape=(3, 3))
+    c_pre = KLUCache(use_refactor=True)
+    x_pre0 = lae_solve(A_owner, b, backend="klu", cache=c_pre)
+    assert np.allclose(x_pre0, np.linalg.solve(A_owner.toarray(), b), atol=1e-13)
+    # Mutate through the pre-existing writeable view and pass it in a new CSC matrix
+    pre_view_i[4] = 0
+    A_mut_view = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), pre_view_i, owner_p), shape=(3, 3))
+    x_pre1 = lae_solve(A_mut_view, b, backend="klu", cache=c_pre)
+    assert c_pre.stats.n_pattern_reset == 1
+    assert np.allclose(x_pre1, np.linalg.solve(A_mut_view.toarray(), b), atol=1e-13)
+
+    # 6. bytes subclass backing a read-only buffer works safely across repeated O(1) matches
+    class _MyBytes(bytes):
+        pass
+
+    sub_p = np.frombuffer(_MyBytes(indptr.tobytes()), dtype=np.int32)
+    sub_i = np.frombuffer(_MyBytes(indices.tobytes()), dtype=np.int32)
+    A_sub1 = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), sub_i, sub_p), shape=(3, 3))
+    A_sub2 = sp.csc_array((np.array([5.0, 1.2, 0.8, 4.5, 0.7, 3.5]), sub_i, sub_p), shape=(3, 3))
+    c_sub = KLUCache(use_refactor=True)
+    assert np.allclose(lae_solve(A_sub1, b, backend="klu", cache=c_sub), np.linalg.solve(A_sub1.toarray(), b), atol=1e-13)
+    assert np.allclose(lae_solve(A_sub2, b, backend="klu", cache=c_sub), np.linalg.solve(A_sub2.toarray(), b), atol=1e-13)
+    assert c_sub.stats.n_refactor_real == 1
+
 
 def test_malformed_csc_rejected_before_c_call():
     from types import SimpleNamespace
@@ -951,20 +982,46 @@ def test_refactor_min_n_threshold_and_explicit_overrides():
         assert c_low.stats.n_refactor_real == 1
         assert c_low.stats.n_factor_real == 2
 
-    # 5. Global context manager & set_klu_refactor(..., min_n=...) update and restore REFACTOR_MIN_N
+    # 5. Context manager min_n is thread-isolated & re-entrant; set_klu_refactor updates global default
+    import threading
     orig_min_n = kb.REFACTOR_MIN_N
     orig_en = klu_refactor_enabled()
     try:
-        with klu_refactor(True, min_n=10):
-            assert kb.REFACTOR_MIN_N == 10
-            c_ctx = KLUCache()
-            lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
-            lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
-            assert c_ctx.stats.n_refactor_real == 1
-        assert kb.REFACTOR_MIN_N == orig_min_n
+        cm = klu_refactor(True, min_n=10)
+        entered = threading.Event()
+        release = threading.Event()
+        other_res = {}
+
+        def _worker():
+            entered.wait(timeout=5.0)
+            other_res["min_n"] = kb.klu_refactor_min_n()
+            c_other = KLUCache()
+            lae_solve(A_s, b_s, backend="klu", cache=c_other)
+            lae_solve(A_s, b_s, backend="klu", cache=c_other)
+            other_res["n_refactor"] = c_other.stats.n_refactor_real
+            release.set()
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        with cm:
+            # Re-entering the same context manager instance must restore cleanly
+            with cm:
+                assert kb.klu_refactor_min_n() == 10
+                assert kb.REFACTOR_MIN_N == orig_min_n
+                entered.set()
+                c_ctx = KLUCache()
+                lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
+                lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
+                assert c_ctx.stats.n_refactor_real == 1
+                release.wait(timeout=5.0)
+            assert kb.klu_refactor_min_n() == 10
+        t.join(timeout=5.0)
+        assert kb.klu_refactor_min_n() == orig_min_n
+        assert other_res["min_n"] == orig_min_n
+        assert other_res["n_refactor"] == 0
 
         set_klu_refactor(True, min_n=500)
-        assert kb.REFACTOR_MIN_N == 500
+        assert kb.REFACTOR_MIN_N == 500 and kb.klu_refactor_min_n() == 500
         A_mid, rng_m = _spd_like(120, 81)
         b_mid = rng_m.standard_normal(120)
         c_hi = KLUCache()
@@ -973,7 +1030,7 @@ def test_refactor_min_n_threshold_and_explicit_overrides():
         assert c_hi.stats.n_refactor_real == 0 and c_hi.stats.n_factor_real == 2
     finally:
         set_klu_refactor(orig_en, min_n=orig_min_n)
-    assert kb.REFACTOR_MIN_N == orig_min_n
+    assert kb.REFACTOR_MIN_N == orig_min_n and kb.klu_refactor_min_n() == orig_min_n
 
 
 @pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
@@ -1007,4 +1064,25 @@ def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
     lae_solve(A0, b, backend="klu", cache=cache)
     assert cache.stats.n_factor_real == 5
     assert cache.stats.n_refactor_real == 1
+
+    # Same anti-thrashing and recovery behavior for complex _complex_verify_rgrowth
+    if KLU_Z_AVAILABLE and KLU_Z_REFACTOR_AVAILABLE:
+        Ac = A0.astype(np.complex128)
+        Ac.data += 1j * 0.25
+        bc = b + 1j * rng.standard_normal(120)
+        ccache = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-4)
+        lae_solve(Ac, bc, backend="klu", cache=ccache)
+        assert ccache.stats.n_factor_complex == 1 and ccache.stats.last_rgrowth is None
+        monkeypatch.setattr(kb, "_check_rgrowth", lambda sym, num_ptr, ax, common, is_c: (1, 0, 1e-10))
+        for _ in range(3):
+            xc = lae_solve(Ac, bc, backend="klu", cache=ccache)
+            assert np.allclose(Ac @ xc, bc, atol=1e-10)
+        assert ccache.stats.n_fallback_rgrowth == 1
+        assert ccache.stats.n_factor_complex == 4
+        assert ccache.stats.n_refactor_complex == 0
+        monkeypatch.setattr(kb, "_check_rgrowth", orig_check_rgrowth)
+        lae_solve(Ac, bc, backend="klu", cache=ccache)
+        lae_solve(Ac, bc, backend="klu", cache=ccache)
+        assert ccache.stats.n_factor_complex == 5
+        assert ccache.stats.n_refactor_complex == 1
 

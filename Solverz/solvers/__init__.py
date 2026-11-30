@@ -8,6 +8,7 @@ from Solverz.solvers.klu_backend import (
     klu_matching_enabled,
     set_klu_refactor,
     klu_refactor_enabled,
+    klu_refactor_min_n,
     klu_refactor,
     KLU_REFACTOR_AVAILABLE,
     KLU_Z_REFACTOR_AVAILABLE,

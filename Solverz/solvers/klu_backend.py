@@ -91,6 +91,7 @@ __all__ = [
     "klu_matching_enabled",
     "set_klu_refactor",
     "klu_refactor_enabled",
+    "klu_refactor_min_n",
     "klu_refactor",
 ]
 
@@ -109,11 +110,17 @@ MATCHING_MIN_N = int(os.environ.get("SOLVERZ_KLU_MATCHING_MIN_N", "1000"))
 # Below REFACTOR_MIN_N unknowns, default caches bypass klu_refactor and its
 # safety-guard / pooling machinery so tiny matrices take the direct klu_factor
 # path with zero overhead; explicit use_refactor=True overrides the threshold.
+# Context-scoped overrides from ``with klu_refactor(..., min_n=...):`` live in
+# ``_REFACTOR_MIN_N`` so they stay isolated across threads and async tasks.
 _REFACTOR = contextvars.ContextVar(
     "solverz_klu_refactor",
     default=os.environ.get("SOLVERZ_KLU_REFACTOR", "1").strip() != "0",
 )
 REFACTOR_MIN_N = max(0, int(os.environ.get("SOLVERZ_KLU_REFACTOR_MIN_N", "100")))
+_REFACTOR_MIN_N: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "solverz_klu_refactor_min_n",
+    default=None,
+)
 
 
 def set_klu_matching(enabled: bool, min_n: int = None) -> None:
@@ -131,6 +138,12 @@ def klu_matching_enabled() -> bool:
     return _MATCHING
 
 
+def klu_refactor_min_n() -> int:
+    """Return the effective minimum matrix size for automatic ``klu_refactor``."""
+    ctx_min = _REFACTOR_MIN_N.get()
+    return REFACTOR_MIN_N if ctx_min is None else ctx_min
+
+
 def set_klu_refactor(enabled: bool, min_n: int = None) -> None:
     """Enable or disable in-place ``klu_refactor`` / ``klu_z_refactor`` for
     caches that do not specify an explicit ``use_refactor`` flag, and
@@ -139,7 +152,11 @@ def set_klu_refactor(enabled: bool, min_n: int = None) -> None:
     global REFACTOR_MIN_N
     _REFACTOR.set(bool(enabled))
     if min_n is not None:
-        REFACTOR_MIN_N = max(0, int(min_n))
+        val = max(0, int(min_n))
+        if _REFACTOR_MIN_N.get() is not None:
+            _REFACTOR_MIN_N.set(val)
+        else:
+            REFACTOR_MIN_N = val
 
 
 def klu_refactor_enabled() -> bool:
@@ -149,7 +166,8 @@ def klu_refactor_enabled() -> bool:
 
 class klu_refactor:
     """Context manager scoping in-place ``klu_refactor`` enablement (and
-    optionally :data:`REFACTOR_MIN_N`)::
+    optionally the effective ``min_n`` threshold) strictly within the current
+    thread/context::
 
         with klu_refactor(False):
             sol = Rodas4()(dae, tspan, y0)
@@ -158,23 +176,19 @@ class klu_refactor:
     def __init__(self, enabled: bool, min_n: int = None):
         self.enabled = bool(enabled)
         self.min_n = None if min_n is None else max(0, int(min_n))
-        self._token = None
-        self._prev_min_n = None
+        self._tokens = []
 
     def __enter__(self):
-        global REFACTOR_MIN_N
-        self._token = _REFACTOR.set(self.enabled)
-        if self.min_n is not None:
-            self._prev_min_n = REFACTOR_MIN_N
-            REFACTOR_MIN_N = self.min_n
+        token_en = _REFACTOR.set(self.enabled)
+        token_min = _REFACTOR_MIN_N.set(self.min_n) if self.min_n is not None else None
+        self._tokens.append((token_en, token_min))
         return self
 
     def __exit__(self, *exc):
-        global REFACTOR_MIN_N
-        _REFACTOR.reset(self._token)
-        if self._prev_min_n is not None:
-            REFACTOR_MIN_N = self._prev_min_n
-            self._prev_min_n = None
+        token_en, token_min = self._tokens.pop()
+        _REFACTOR.reset(token_en)
+        if token_min is not None:
+            _REFACTOR_MIN_N.reset(token_min)
         return False
 
 
@@ -381,29 +395,30 @@ def _fast_ro_match(a, ref, owner, addr: int) -> bool:
     read-only owning ndarray (such as :class:`UnionPattern`), and
     ``dill``-deserialized ``bytes``-backed views without allocating dicts.
     """
+    flags = a.flags
+    if flags.writeable:
+        return False
     if a is ref:
-        if a.flags.writeable:
-            return False
-        return owner is a or type(owner) is bytes or not owner.flags.writeable
+        return owner is a or isinstance(owner, bytes) or not owner.flags.writeable
     base = a.base
     if base is owner:
-        if type(owner) is np.ndarray:
+        if isinstance(owner, np.ndarray):
             if (not owner.flags.writeable
                     and a.shape == ref.shape
                     and a.dtype == ref.dtype
                     and a.nbytes == owner.nbytes
-                    and a.flags.c_contiguous):
+                    and flags.c_contiguous):
                 return True
-        elif type(owner) is bytes:
+        elif isinstance(owner, bytes):
             if (a.shape == ref.shape
                     and a.dtype == ref.dtype
                     and a.nbytes == len(owner)
-                    and a.flags.c_contiguous):
+                    and flags.c_contiguous):
                 return True
     ok, _ = _immutable_root(a)
     if not ok:
         return False
-    if type(owner) is np.ndarray and owner.flags.writeable:
+    if isinstance(owner, np.ndarray) and owner.flags.writeable:
         return False
     return a.dtype == ref.dtype and a.shape == ref.shape and a.ctypes.data == addr
 
@@ -850,7 +865,7 @@ class KLUCache:
 
     @property
     def refactor_min_n(self) -> int:
-        return REFACTOR_MIN_N if self._refactor_min_n is None else self._refactor_min_n
+        return klu_refactor_min_n() if self._refactor_min_n is None else self._refactor_min_n
 
     @refactor_min_n.setter
     def refactor_min_n(self, value: int | None) -> None:
@@ -1156,6 +1171,10 @@ def _factor_with_cache(
             else:
                 cache._real_epoch += 1
                 cache._complex_epoch += 1
+                cache._real_since_rcond = 0
+                cache._real_since_rgrowth = 0
+                cache._complex_since_rcond = 0
+                cache._complex_since_rgrowth = 0
             cache._real_verify_rgrowth = False
             cache._complex_verify_rgrowth = False
             stats.n_pattern_reset += 1
@@ -1174,7 +1193,11 @@ def _factor_with_cache(
     elif cache._use_refactor is not None:
         eff_refactor = cache._use_refactor
     else:
-        eff_min_n = REFACTOR_MIN_N if cache._refactor_min_n is None else cache._refactor_min_n
+        if cache._refactor_min_n is not None:
+            eff_min_n = cache._refactor_min_n
+        else:
+            ctx_min = _REFACTOR_MIN_N.get()
+            eff_min_n = REFACTOR_MIN_N if ctx_min is None else ctx_min
         eff_refactor = bool(_REFACTOR.get()) and shape[0] >= eff_min_n
 
     refac_avail = KLU_Z_REFACTOR_AVAILABLE if is_complex else KLU_REFACTOR_AVAILABLE
