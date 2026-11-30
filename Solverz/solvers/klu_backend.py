@@ -79,6 +79,8 @@ __all__ = [
     "KLU_Z_RCOND_AVAILABLE",
     "KLU_RGROWTH_AVAILABLE",
     "KLU_Z_RGROWTH_AVAILABLE",
+    "MATCHING_MIN_N",
+    "REFACTOR_MIN_N",
     "libklu_path",
     "klu_decomposition",
     "klu_z_decomposition",
@@ -104,10 +106,14 @@ MATCHING_MIN_N = int(os.environ.get("SOLVERZ_KLU_MATCHING_MIN_N", "1000"))
 # Global/context-scoped switch for in-place klu_refactor / klu_z_refactor.
 # Default is True (overridable via SOLVERZ_KLU_REFACTOR=0, set_klu_refactor,
 # the klu_refactor context manager, or per-cache use_refactor=False).
+# Below REFACTOR_MIN_N unknowns, default caches bypass klu_refactor and its
+# safety-guard / pooling machinery so tiny matrices take the direct klu_factor
+# path with zero overhead; explicit use_refactor=True overrides the threshold.
 _REFACTOR = contextvars.ContextVar(
     "solverz_klu_refactor",
     default=os.environ.get("SOLVERZ_KLU_REFACTOR", "1").strip() != "0",
 )
+REFACTOR_MIN_N = max(0, int(os.environ.get("SOLVERZ_KLU_REFACTOR_MIN_N", "100")))
 
 
 def set_klu_matching(enabled: bool, min_n: int = None) -> None:
@@ -125,10 +131,15 @@ def klu_matching_enabled() -> bool:
     return _MATCHING
 
 
-def set_klu_refactor(enabled: bool) -> None:
+def set_klu_refactor(enabled: bool, min_n: int = None) -> None:
     """Enable or disable in-place ``klu_refactor`` / ``klu_z_refactor`` for
-    caches that do not specify an explicit ``use_refactor`` flag."""
+    caches that do not specify an explicit ``use_refactor`` flag, and
+    optionally set the smallest number of unknowns (:data:`REFACTOR_MIN_N`) it
+    applies to automatically."""
+    global REFACTOR_MIN_N
     _REFACTOR.set(bool(enabled))
+    if min_n is not None:
+        REFACTOR_MIN_N = max(0, int(min_n))
 
 
 def klu_refactor_enabled() -> bool:
@@ -137,22 +148,33 @@ def klu_refactor_enabled() -> bool:
 
 
 class klu_refactor:
-    """Context manager scoping in-place ``klu_refactor`` enablement::
+    """Context manager scoping in-place ``klu_refactor`` enablement (and
+    optionally :data:`REFACTOR_MIN_N`)::
 
         with klu_refactor(False):
             sol = Rodas4()(dae, tspan, y0)
     """
 
-    def __init__(self, enabled: bool):
+    def __init__(self, enabled: bool, min_n: int = None):
         self.enabled = bool(enabled)
+        self.min_n = None if min_n is None else max(0, int(min_n))
         self._token = None
+        self._prev_min_n = None
 
     def __enter__(self):
+        global REFACTOR_MIN_N
         self._token = _REFACTOR.set(self.enabled)
+        if self.min_n is not None:
+            self._prev_min_n = REFACTOR_MIN_N
+            REFACTOR_MIN_N = self.min_n
         return self
 
     def __exit__(self, *exc):
+        global REFACTOR_MIN_N
         _REFACTOR.reset(self._token)
+        if self._prev_min_n is not None:
+            REFACTOR_MIN_N = self._prev_min_n
+            self._prev_min_n = None
         return False
 
 
@@ -207,6 +229,13 @@ class _kluCommon(Structure):
 _KLU_OK = 0
 _KLU_SINGULAR = 1
 _DEFAULT_KLU_TOL = 0.001
+_DEFAULT_COMMON = None
+_INT32_DTYPE = np.dtype(np.int32)
+_FLOAT64_DTYPE = np.dtype(np.float64)
+_COMPLEX128_DTYPE = np.dtype(np.complex128)
+_INT32_MAX = 2 ** 31
+_P_INT32 = POINTER(c_int32)
+_P_DOUBLE = POINTER(c_double)
 
 KLU_REFACTOR_AVAILABLE = False
 KLU_RCOND_AVAILABLE = False
@@ -233,6 +262,7 @@ if KLU_AVAILABLE:
     if not (_c.tol == 0.001 and _c.btf == 1 and _c.ordering == 0 and _c.scale == 2):
         KLU_AVAILABLE = False
     else:
+        _DEFAULT_COMMON = _c
         _DEFAULT_KLU_TOL = float(_c.tol)
         if hasattr(_lib, "klu_refactor"):
             _lib.klu_refactor.argtypes = [
@@ -298,47 +328,101 @@ if (KLU_AVAILABLE and hasattr(_lib, "klu_z_factor")
 
 
 def _fresh_common():
+    if _DEFAULT_COMMON is not None:
+        return _kluCommon.from_buffer_copy(_DEFAULT_COMMON)
     c = _kluCommon()
     _lib.klu_defaults(byref(c))
     return c
 
 
-def _is_truly_immutable(a) -> bool:
-    """Return True iff ``a`` is a C-contiguous ndarray backed exclusively by
-    immutable memory (a read-only owning ndarray such as ``UnionPattern`` or
-    an immutable ``bytes`` object such as a ``dill``-deserialized buffer).
+def _immutable_root(a):
+    """Return ``(True, root_owner)`` iff ``a`` is a C-contiguous ndarray backed
+    exclusively by immutable memory (a read-only owning ndarray such as
+    ``UnionPattern`` or an immutable ``bytes`` object such as a
+    ``dill``-deserialized buffer).
 
     Walks the entire ``.base`` chain so a read-only view of a writeable base
     array (or of a ``bytearray`` / writeable buffer) is rejected.
+    ``root_owner`` is the root owning ``np.ndarray`` (with ``base is None``) or
+    ``bytes`` object.
     """
-    if not (isinstance(a, np.ndarray) and a.flags.c_contiguous and not a.flags.writeable):
-        return False
+    if type(a) is not np.ndarray and not isinstance(a, np.ndarray):
+        return False, None
+    flags = a.flags
+    if not flags.c_contiguous or flags.writeable:
+        return False, None
     cur = a.base
+    if cur is None:
+        return True, a
+    prev = a
     while isinstance(cur, np.ndarray):
         if cur.flags.writeable:
-            return False
+            return False, None
+        prev = cur
         cur = cur.base
-    return cur is None or isinstance(cur, bytes)
+    if cur is None:
+        return True, prev
+    if isinstance(cur, bytes):
+        return True, cur
+    return False, None
+
+
+def _is_truly_immutable(a) -> bool:
+    """Return True iff ``a`` is a C-contiguous ndarray backed exclusively by
+    immutable memory."""
+    return _immutable_root(a)[0]
+
+
+def _fast_ro_match(a, ref, owner, addr: int) -> bool:
+    """O(1) verification that ``a`` views the exact same immutable bytes as ``ref``.
+
+    ``ref`` and ``owner`` were verified via :func:`_immutable_root` when cached.
+    Handles exact identity, SciPy ``csc_array`` full-span slice views of a
+    read-only owning ndarray (such as :class:`UnionPattern`), and
+    ``dill``-deserialized ``bytes``-backed views without allocating dicts.
+    """
+    if a is ref:
+        if a.flags.writeable:
+            return False
+        return owner is a or type(owner) is bytes or not owner.flags.writeable
+    base = a.base
+    if base is owner:
+        if type(owner) is np.ndarray:
+            if (not owner.flags.writeable
+                    and a.shape == ref.shape
+                    and a.dtype == ref.dtype
+                    and a.nbytes == owner.nbytes
+                    and a.flags.c_contiguous):
+                return True
+        elif type(owner) is bytes:
+            if (a.shape == ref.shape
+                    and a.dtype == ref.dtype
+                    and a.nbytes == len(owner)
+                    and a.flags.c_contiguous):
+                return True
+    ok, _ = _immutable_root(a)
+    if not ok:
+        return False
+    if type(owner) is np.ndarray and owner.flags.writeable:
+        return False
+    return a.dtype == ref.dtype and a.shape == ref.shape and a.ctypes.data == addr
 
 
 def _same_readonly_buf(a, ref) -> bool:
-    """O(1) buffer-identity check valid ONLY for truly immutable C-contiguous arrays.
-
-    Both ``a`` and ``ref`` must satisfy :func:`_is_truly_immutable`. Because
-    ``ref`` is kept alive by the cache object, its address cannot be reused by
-    the allocator, and deep immutability guarantees no writeable base buffer
-    can silently mutate the data behind a read-only view. Also safe for
-    ``dill``-deserialized views whose ``.base`` is a ``bytes`` object.
-    """
-    if ref is None or a is None or not _is_truly_immutable(a):
+    """O(1) buffer-identity check valid ONLY for truly immutable C-contiguous arrays."""
+    if ref is None or a is None:
+        return False
+    ok_a, _ = _immutable_root(a)
+    if not ok_a:
         return False
     if a is ref:
         return True
+    ok_r, _ = _immutable_root(ref)
     return (
-        _is_truly_immutable(ref)
+        ok_r
         and a.dtype == ref.dtype
         and a.shape == ref.shape
-        and a.__array_interface__["data"][0] == ref.__array_interface__["data"][0]
+        and a.ctypes.data == ref.ctypes.data
     )
 
 
@@ -402,6 +486,10 @@ class KLUSymbolic:
         "_Ai_ptr",
         "_ro_indptr",
         "_ro_indices",
+        "_ro_indptr_owner",
+        "_ro_indices_owner",
+        "_ro_indptr_addr",
+        "_ro_indices_addr",
     )
 
     def __init__(
@@ -417,12 +505,21 @@ class KLUSymbolic:
         gather=None,
         ro_indptr=None,
         ro_indices=None,
+        _copy: bool = True,
+        _ro_indptr_owner=None,
+        _ro_indices_owner=None,
+        _Ap_ptr=None,
+        _Ai_ptr=None,
     ):
         self.ptr = ptr
         self.shape = shape
         self.nnz = nnz
-        indptr_c = np.array(indptr, dtype=np.int32, order="C", copy=True)
-        indices_c = np.array(indices, dtype=np.int32, order="C", copy=True)
+        if _copy:
+            indptr_c = np.array(indptr, dtype=_INT32_DTYPE, order="C", copy=True)
+            indices_c = np.array(indices, dtype=_INT32_DTYPE, order="C", copy=True)
+        else:
+            indptr_c = indptr
+            indices_c = indices
         indptr_c.flags.writeable = False
         indices_c.flags.writeable = False
         self.indptr = indptr_c
@@ -430,36 +527,66 @@ class KLUSymbolic:
         self._common = common
         self.perm = perm
         if indices_p is not None:
-            indices_pc = np.array(indices_p, dtype=np.int32, order="C", copy=True)
+            indices_pc = (
+                np.array(indices_p, dtype=_INT32_DTYPE, order="C", copy=True)
+                if _copy else indices_p
+            )
             indices_pc.flags.writeable = False
             self.indices_p = indices_pc
         else:
             self.indices_p = None
         self.gather = gather
-        self._Ap_ptr = self.indptr.ctypes.data_as(POINTER(c_int32))
-        ai_arr = self.indices_p if self.indices_p is not None else self.indices
-        self._Ai_ptr = ai_arr.ctypes.data_as(POINTER(c_int32))
-        if _is_truly_immutable(ro_indptr) and _is_truly_immutable(ro_indices):
-            self._ro_indptr = ro_indptr
-            self._ro_indices = ro_indices
+        self._Ap_ptr = _Ap_ptr if _Ap_ptr is not None else self.indptr.ctypes.data_as(_P_INT32)
+        if _Ai_ptr is not None:
+            self._Ai_ptr = _Ai_ptr
         else:
-            self._ro_indptr = None
-            self._ro_indices = None
+            ai_arr = self.indices_p if self.indices_p is not None else self.indices
+            self._Ai_ptr = ai_arr.ctypes.data_as(_P_INT32)
+        if ro_indptr is not None and ro_indices is not None:
+            if _ro_indptr_owner is not None and _ro_indices_owner is not None:
+                ok_p, owner_p = True, _ro_indptr_owner
+                ok_i, owner_i = True, _ro_indices_owner
+            else:
+                ok_p, owner_p = _immutable_root(ro_indptr)
+                ok_i, owner_i = _immutable_root(ro_indices) if ok_p else (False, None)
+            if ok_p and ok_i:
+                self._ro_indptr = ro_indptr
+                self._ro_indices = ro_indices
+                self._ro_indptr_owner = owner_p
+                self._ro_indices_owner = owner_i
+                self._ro_indptr_addr = ro_indptr.ctypes.data
+                self._ro_indices_addr = ro_indices.ctypes.data
+                return
+        self._ro_indptr = None
+        self._ro_indices = None
+        self._ro_indptr_owner = None
+        self._ro_indices_owner = None
+        self._ro_indptr_addr = 0
+        self._ro_indices_addr = 0
 
     def matches(self, shape, nnz, indptr, indices):
         if shape != self.shape or nnz != self.nnz:
             return False
-        if (self._ro_indptr is not None
-                and _same_readonly_buf(indptr, self._ro_indptr)
-                and _same_readonly_buf(indices, self._ro_indices)):
+        ro_p = self._ro_indptr
+        if (ro_p is not None
+                and _fast_ro_match(indptr, ro_p, self._ro_indptr_owner, self._ro_indptr_addr)
+                and _fast_ro_match(indices, self._ro_indices, self._ro_indices_owner, self._ro_indices_addr)):
             return True
         if (indptr.shape == self.indptr.shape
                 and indices.shape == self.indices.shape
                 and np.array_equal(indptr, self.indptr)
                 and np.array_equal(indices, self.indices)):
-            if _is_truly_immutable(indptr) and _is_truly_immutable(indices):
-                self._ro_indptr = indptr
-                self._ro_indices = indices
+            if not indptr.flags.writeable and not indices.flags.writeable:
+                ok_p, owner_p = _immutable_root(indptr)
+                if ok_p:
+                    ok_i, owner_i = _immutable_root(indices)
+                    if ok_i:
+                        self._ro_indptr = indptr
+                        self._ro_indices = indices
+                        self._ro_indptr_owner = owner_p
+                        self._ro_indices_owner = owner_i
+                        self._ro_indptr_addr = indptr.ctypes.data
+                        self._ro_indices_addr = indices.ctypes.data
             return True
         return False
 
@@ -632,7 +759,12 @@ class KLUCache:
     use_refactor : bool or None, optional
         Enable/disable in-place ``klu_refactor`` / ``klu_z_refactor`` for this
         cache. ``None`` (default) defers dynamically to
-        :func:`klu_refactor_enabled` (which defaults to ``True``).
+        :func:`klu_refactor_enabled` for matrices with ``n >= refactor_min_n``.
+        An explicit ``True`` opts in regardless of :data:`REFACTOR_MIN_N`.
+    refactor_min_n : int or None, optional
+        Minimum matrix dimension for automatic refactorization when
+        ``use_refactor`` is ``None``. ``None`` (default) defers dynamically to
+        :data:`REFACTOR_MIN_N`.
     rcond_tol : float, default 1e-12
         Minimum acceptable ``klu_rcond`` reciprocal diagonal ratio. Set ``<= 0``
         to disable the ``rcond`` guard.
@@ -654,6 +786,7 @@ class KLUCache:
         "symbolic",
         "superlu",
         "_use_refactor",
+        "_refactor_min_n",
         "rcond_tol",
         "rgrowth_tol",
         "rcond_check_every",
@@ -667,7 +800,10 @@ class KLUCache:
         "_real_since_rgrowth",
         "_complex_since_rcond",
         "_complex_since_rgrowth",
+        "_real_verify_rgrowth",
+        "_complex_verify_rgrowth",
         "stats",
+        "_self_ref",
         "__weakref__",
     )
 
@@ -675,6 +811,7 @@ class KLUCache:
         self,
         *,
         use_refactor: bool | None = None,
+        refactor_min_n: int | None = None,
         rcond_tol: float = 1e-12,
         rgrowth_tol: float = 1e-8,
         rcond_check_every: int = 1,
@@ -684,6 +821,7 @@ class KLUCache:
         self.symbolic = None
         self.superlu = None
         self._use_refactor = None if use_refactor is None else bool(use_refactor)
+        self._refactor_min_n = None if refactor_min_n is None else max(0, int(refactor_min_n))
         self.rcond_tol = float(rcond_tol)
         self.rgrowth_tol = float(rgrowth_tol)
         self.rcond_check_every = max(1, int(rcond_check_every))
@@ -697,7 +835,10 @@ class KLUCache:
         self._real_since_rgrowth = 0
         self._complex_since_rcond = 0
         self._complex_since_rgrowth = 0
+        self._real_verify_rgrowth = False
+        self._complex_verify_rgrowth = False
         self.stats = KLUCacheStats()
+        self._self_ref = weakref.ref(self)
 
     @property
     def use_refactor(self) -> bool:
@@ -706,6 +847,14 @@ class KLUCache:
     @use_refactor.setter
     def use_refactor(self, value: bool | None) -> None:
         self._use_refactor = None if value is None else bool(value)
+
+    @property
+    def refactor_min_n(self) -> int:
+        return REFACTOR_MIN_N if self._refactor_min_n is None else self._refactor_min_n
+
+    @refactor_min_n.setter
+    def refactor_min_n(self, value: int | None) -> None:
+        self._refactor_min_n = None if value is None else max(0, int(value))
 
     def reset_stats(self) -> None:
         """Zero all diagnostic counters on :attr:`stats`."""
@@ -742,6 +891,8 @@ class KLUCache:
         preserved, matching the integrator modification-protocol contract.
         """
         self.clear_numeric()
+        self._real_verify_rgrowth = False
+        self._complex_verify_rgrowth = False
         self.superlu = None
         sym = self.symbolic
         if sym is not None:
@@ -778,8 +929,8 @@ class KLUCache:
 
     def factor(self, A, tol=None, matching=None, *, use_refactor=None, force_check: bool = False):
         """Factorize real or complex sparse matrix ``A`` using this cache."""
-        A_csc = A.tocsc()
-        if np.iscomplexobj(A_csc.data):
+        A_csc = A if getattr(A, "format", None) == "csc" else A.tocsc()
+        if A_csc.data.dtype.kind == "c":
             return self._factor_complex(A_csc, tol=tol, matching=matching,
                                         use_refactor=use_refactor, force_check=force_check)
         return self._factor_real(A_csc, tol=tol, matching=matching,
@@ -808,12 +959,15 @@ class KLUCache:
 # CSC normalization + row matching + symbolic analysis helpers
 # --------------------------------------------------------------------------- #
 def _as_int32_csc(A):
-    A = A.tocsc()
-    if len(A.shape) != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"KLU requires a square matrix, got shape {A.shape}")
-    if np.iscomplexobj(A.data):
+    if getattr(A, "format", None) != "csc":
+        A = A.tocsc()
+    shape = A.shape
+    if len(shape) != 2 or shape[0] != shape[1]:
+        raise ValueError(f"KLU requires a square matrix, got shape {shape}")
+    data = A.data
+    if data.dtype.kind == "c":
         raise NotImplementedError("KLU real backend handles real matrices only")
-    n = A.shape[0]
+    n = shape[0]
     indptr = A.indptr
     indices = A.indices
     if indptr.ndim != 1 or indptr.shape[0] != n + 1:
@@ -821,31 +975,33 @@ def _as_int32_csc(A):
     nnz = int(indptr[-1])
     if nnz < 0:
         raise ValueError(f"malformed CSC indptr: negative nnz {nnz}")
-    if nnz >= 2 ** 31 or n >= 2 ** 31:
+    if nnz >= _INT32_MAX or n >= _INT32_MAX:
         raise OverflowError("nnz or dimension exceeds int32; KLU long (klu_l_*) API not wired")
     if indices.ndim != 1 or indices.shape[0] < nnz:
         raise ValueError(f"malformed CSC indices: length {indices.shape[0]} < nnz {nnz}")
-    data = A.data
     if data.ndim != 1 or data.shape[0] < nnz:
         raise ValueError(f"malformed CSC data: length {data.shape[0]} < nnz {nnz}")
-    if indptr.dtype != np.int32 or not indptr.flags.c_contiguous:
-        indptr = np.ascontiguousarray(indptr, dtype=np.int32)
+    if indptr.dtype != _INT32_DTYPE or not indptr.flags.c_contiguous:
+        indptr = np.ascontiguousarray(indptr, dtype=_INT32_DTYPE)
     if indices.shape[0] > nnz:
         indices = indices[:nnz]
-    if indices.dtype != np.int32 or not indices.flags.c_contiguous:
-        indices = np.ascontiguousarray(indices, dtype=np.int32)
+    if indices.dtype != _INT32_DTYPE or not indices.flags.c_contiguous:
+        indices = np.ascontiguousarray(indices, dtype=_INT32_DTYPE)
+    orig_data = data
     if data.shape[0] > nnz:
         data = data[:nnz]
-    if data.dtype != np.float64 or not data.flags.c_contiguous:
-        data = np.ascontiguousarray(data, dtype=np.float64)
-    return A.shape, nnz, indptr, indices, data, A.data
+    if data.dtype != _FLOAT64_DTYPE or not data.flags.c_contiguous:
+        data = np.ascontiguousarray(data, dtype=_FLOAT64_DTYPE)
+    return shape, nnz, indptr, indices, data, orig_data
 
 
 def _as_int32_csc_complex(A):
-    A = A.tocsc()
-    if len(A.shape) != 2 or A.shape[0] != A.shape[1]:
-        raise ValueError(f"KLU requires a square matrix, got shape {A.shape}")
-    n = A.shape[0]
+    if getattr(A, "format", None) != "csc":
+        A = A.tocsc()
+    shape = A.shape
+    if len(shape) != 2 or shape[0] != shape[1]:
+        raise ValueError(f"KLU requires a square matrix, got shape {shape}")
+    n = shape[0]
     indptr = A.indptr
     indices = A.indices
     if indptr.ndim != 1 or indptr.shape[0] != n + 1:
@@ -853,24 +1009,25 @@ def _as_int32_csc_complex(A):
     nnz = int(indptr[-1])
     if nnz < 0:
         raise ValueError(f"malformed CSC indptr: negative nnz {nnz}")
-    if nnz >= 2 ** 31 or n >= 2 ** 31:
+    if nnz >= _INT32_MAX or n >= _INT32_MAX:
         raise OverflowError("nnz or dimension exceeds int32; KLU long (klu_zl_*) API not wired")
     if indices.ndim != 1 or indices.shape[0] < nnz:
         raise ValueError(f"malformed CSC indices: length {indices.shape[0]} < nnz {nnz}")
     data = A.data
     if data.ndim != 1 or data.shape[0] < nnz:
         raise ValueError(f"malformed CSC data: length {data.shape[0]} < nnz {nnz}")
-    if indptr.dtype != np.int32 or not indptr.flags.c_contiguous:
-        indptr = np.ascontiguousarray(indptr, dtype=np.int32)
+    if indptr.dtype != _INT32_DTYPE or not indptr.flags.c_contiguous:
+        indptr = np.ascontiguousarray(indptr, dtype=_INT32_DTYPE)
     if indices.shape[0] > nnz:
         indices = indices[:nnz]
-    if indices.dtype != np.int32 or not indices.flags.c_contiguous:
-        indices = np.ascontiguousarray(indices, dtype=np.int32)
+    if indices.dtype != _INT32_DTYPE or not indices.flags.c_contiguous:
+        indices = np.ascontiguousarray(indices, dtype=_INT32_DTYPE)
+    orig_data = data
     if data.shape[0] > nnz:
         data = data[:nnz]
-    if data.dtype != np.complex128 or not data.flags.c_contiguous:
-        data = np.ascontiguousarray(data, dtype=np.complex128)
-    return A.shape, nnz, indptr, indices, data, A.data
+    if data.dtype != _COMPLEX128_DTYPE or not data.flags.c_contiguous:
+        data = np.ascontiguousarray(data, dtype=_COMPLEX128_DTYPE)
+    return shape, nnz, indptr, indices, data, orig_data
 
 
 def _row_matching(n, indptr, indices, data):
@@ -914,34 +1071,44 @@ def _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex: boo
     # KLU keeps the diagonal it is given only without the block triangular
     # form; with BTF on it would recompute a structural transversal and
     # discard the matching.
-    common.btf = 0 if perm is not None else 1
-    common.status = _KLU_OK
-    indptr_priv = np.array(indptr, dtype=np.int32, order="C", copy=True)
-    indices_priv = np.array(indices, dtype=np.int32, order="C", copy=True)
+    if perm is not None:
+        common.btf = 0
+    indptr_priv = indptr.copy()
+    indices_priv = indices.copy()
     ai_arr = indices_p if indices_p is not None else indices_priv
-    Ap = indptr_priv.ctypes.data_as(POINTER(c_int32))
-    Ai = ai_arr.ctypes.data_as(POINTER(c_int32))
+    Ap = indptr_priv.ctypes.data_as(_P_INT32)
+    Ai = ai_arr.ctypes.data_as(_P_INT32)
     ptr = _lib.klu_analyze(n, Ap, Ai, byref(common))
     if not ptr or common.status != _KLU_OK:
         if ptr:
             p = c_void_p(ptr)
             _lib.klu_free_symbolic(byref(p), byref(common))
         raise RuntimeError(f"klu_analyze failed (status {common.status})")
-    ro_indptr = indptr if _is_truly_immutable(indptr) else None
-    ro_indices = indices if _is_truly_immutable(indices) else None
+    ro_indptr = ro_indices = ro_p_owner = ro_i_owner = None
+    if not indptr.flags.writeable and not indices.flags.writeable:
+        ok_p, owner_p = _immutable_root(indptr)
+        if ok_p:
+            ok_i, owner_i = _immutable_root(indices)
+            if ok_i:
+                ro_indptr = indptr
+                ro_indices = indices
+                ro_p_owner = owner_p
+                ro_i_owner = owner_i
     return KLUSymbolic(
         ptr, shape, nnz, indptr_priv, indices_priv, common,
         perm=perm, indices_p=indices_p, gather=gather,
         ro_indptr=ro_indptr, ro_indices=ro_indices,
+        _copy=False, _ro_indptr_owner=ro_p_owner, _ro_indices_owner=ro_i_owner,
+        _Ap_ptr=Ap, _Ai_ptr=Ai,
     )
 
 
-def _prepare_owned_data(data, orig_data, sym: KLUSymbolic, is_complex: bool) -> np.ndarray:
+def _prepare_owned_data(data, orig_data, sym: KLUSymbolic) -> np.ndarray:
     """Return a freshly owned, writeable, contiguous data buffer for KLU."""
     if sym.perm is not None:
-        return np.ascontiguousarray(data[sym.gather])
-    if np.shares_memory(data, orig_data) or not data.flags.writeable:
-        return np.array(data, dtype=(np.complex128 if is_complex else np.float64), order="C", copy=True)
+        return data[sym.gather]
+    if data is orig_data or data.base is orig_data or not data.flags.writeable or np.shares_memory(data, orig_data):
+        return data.copy()
     return data
 
 
@@ -984,125 +1151,167 @@ def _factor_with_cache(
     sym = cache.symbolic
     if sym is None or not sym.ptr or not sym.matches(shape, nnz, indptr, indices):
         if sym is not None:
-            cache.clear_numeric()
+            if cache._real_pool or cache._complex_pool:
+                cache.clear_numeric()
+            else:
+                cache._real_epoch += 1
+                cache._complex_epoch += 1
+            cache._real_verify_rgrowth = False
+            cache._complex_verify_rgrowth = False
             stats.n_pattern_reset += 1
         sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex)
         cache.symbolic = sym
         stats.n_analyze += 1
 
-    data_p = _prepare_owned_data(data, orig_data, sym, is_complex)
-    Ax = data_p.ctypes.data_as(POINTER(c_double))
-    req_tol = _DEFAULT_KLU_TOL if tol is None else float(tol)
-    eff_refactor = cache.use_refactor if use_refactor is None else bool(use_refactor)
+    data_p = _prepare_owned_data(data, orig_data, sym)
+    Ax = data_p.ctypes.data_as(_P_DOUBLE)
+    cls = klu_z_decomposition if is_complex else klu_decomposition
+
+    # Explicit per-call or per-cache use_refactor overrides REFACTOR_MIN_N;
+    # default (None) follows klu_refactor_enabled() only for n >= refactor_min_n.
+    if use_refactor is not None:
+        eff_refactor = bool(use_refactor)
+    elif cache._use_refactor is not None:
+        eff_refactor = cache._use_refactor
+    else:
+        eff_min_n = REFACTOR_MIN_N if cache._refactor_min_n is None else cache._refactor_min_n
+        eff_refactor = bool(_REFACTOR.get()) and shape[0] >= eff_min_n
+
     refac_avail = KLU_Z_REFACTOR_AVAILABLE if is_complex else KLU_REFACTOR_AVAILABLE
+    req_tol = _DEFAULT_KLU_TOL if tol is None else float(tol)
+
+    # Fast direct klu_factor path when refactorization is off or below REFACTOR_MIN_N:
+    # zero guard/pool/weakref/_KLUNumericHandle overhead.
+    if not (eff_refactor and refac_avail):
+        common = _fresh_common()
+        if tol is not None:
+            common.tol = req_tol
+        if sym.perm is not None:
+            common.btf = 0
+        fac_fn = _lib.klu_z_factor if is_complex else _lib.klu_factor
+        num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(common))
+        if not num_ptr or common.status != _KLU_OK:
+            if num_ptr:
+                p = c_void_p(num_ptr)
+                free_fn = _lib.klu_z_free_numeric if is_complex else _lib.klu_free_numeric
+                free_fn(byref(p), byref(common))
+            fname = "klu_z_factor" if is_complex else "klu_factor"
+            raise RuntimeError(f"{fname} failed (status {common.status})")
+        if is_complex:
+            stats.n_factor_complex += 1
+        else:
+            stats.n_factor_real += 1
+        return cls._from_raw(sym, num_ptr, common, data_p)
+
     rcond_avail = KLU_Z_RCOND_AVAILABLE if is_complex else KLU_RCOND_AVAILABLE
     rgrowth_avail = KLU_Z_RGROWTH_AVAILABLE if is_complex else KLU_RGROWTH_AVAILABLE
-    cls = klu_z_decomposition if is_complex else klu_decomposition
-    cache_ref = weakref.ref(cache)
-
     data_finite = None
 
-    if eff_refactor and refac_avail:
-        handle = cache._acquire_numeric(sym, is_complex, req_tol)
-        if handle is not None:
-            data_finite = _is_data_finite(data_p, is_complex)
-            if not data_finite:
-                # Never feed NaN/Inf into klu_refactor (SuiteSparse returns KLU_OK
-                # and corrupts the numeric handle). Preserve the healthy idle handle
-                # and let full klu_factor handle this step.
-                stats.n_fallback_nonfinite += 1
-                cache._release_numeric(handle)
+    handle = cache._acquire_numeric(sym, is_complex, req_tol)
+    if handle is not None:
+        data_finite = _is_data_finite(data_p, is_complex)
+        if not data_finite:
+            # Never feed NaN/Inf into klu_refactor (SuiteSparse returns KLU_OK
+            # and corrupts the numeric handle). Preserve the healthy idle handle
+            # and let full klu_factor handle this step.
+            stats.n_fallback_nonfinite += 1
+            cache._release_numeric(handle)
+        else:
+            common = handle._common
+            common.tol = req_tol
+            common.btf = 0 if sym.perm is not None else 1
+            common.status = _KLU_OK
+            common.rcond = -1.0
+            common.rgrowth = -1.0
+            refac_fn = _lib.klu_z_refactor if is_complex else _lib.klu_refactor
+            ok = refac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, handle.ptr, byref(common))
+            if ok != 1 or common.status != _KLU_OK:
+                stats.n_fallback_status += 1
+                handle.free()
+                cache._invalidate_kind(is_complex)
             else:
-                common = handle._common
-                common.tol = req_tol
-                common.btf = 0 if sym.perm is not None else 1
-                common.status = _KLU_OK
-                common.rcond = -1.0
-                common.rgrowth = -1.0
-                refac_fn = _lib.klu_z_refactor if is_complex else _lib.klu_refactor
-                ok = refac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, handle.ptr, byref(common))
-                if ok != 1 or common.status != _KLU_OK:
-                    stats.n_fallback_status += 1
-                    handle.free()
-                    cache._invalidate_kind(is_complex)
+                if is_complex:
+                    cache._complex_since_rcond += 1
+                    cache._complex_since_rgrowth += 1
+                    do_rcond = (
+                        rcond_avail and cache.rcond_tol > 0.0
+                        and (force_check or cache._complex_since_rcond >= cache.rcond_check_every)
+                    )
+                    do_rgrowth = (
+                        rgrowth_avail and cache.rgrowth_tol > 0.0
+                        and (force_check or cache._complex_since_rgrowth >= cache.rgrowth_check_every)
+                    )
                 else:
+                    cache._real_since_rcond += 1
+                    cache._real_since_rgrowth += 1
+                    do_rcond = (
+                        rcond_avail and cache.rcond_tol > 0.0
+                        and (force_check or cache._real_since_rcond >= cache.rcond_check_every)
+                    )
+                    do_rgrowth = (
+                        rgrowth_avail and cache.rgrowth_tol > 0.0
+                        and (force_check or cache._real_since_rgrowth >= cache.rgrowth_check_every)
+                    )
+
+                good = True
+                if do_rcond:
                     if is_complex:
-                        cache._complex_since_rcond += 1
-                        cache._complex_since_rgrowth += 1
-                        do_rcond = (
-                            rcond_avail and cache.rcond_tol > 0.0
-                            and (force_check or cache._complex_since_rcond >= cache.rcond_check_every)
-                        )
-                        do_rgrowth = (
-                            rgrowth_avail and cache.rgrowth_tol > 0.0
-                            and (force_check or cache._complex_since_rgrowth >= cache.rgrowth_check_every)
-                        )
+                        cache._complex_since_rcond = 0
                     else:
-                        cache._real_since_rcond += 1
-                        cache._real_since_rgrowth += 1
-                        do_rcond = (
-                            rcond_avail and cache.rcond_tol > 0.0
-                            and (force_check or cache._real_since_rcond >= cache.rcond_check_every)
-                        )
-                        do_rgrowth = (
-                            rgrowth_avail and cache.rgrowth_tol > 0.0
-                            and (force_check or cache._real_since_rgrowth >= cache.rgrowth_check_every)
-                        )
-
-                    good = True
-                    if do_rcond:
-                        if is_complex:
-                            cache._complex_since_rcond = 0
-                        else:
-                            cache._real_since_rcond = 0
-                        rc_ok, rc_st, rc = _check_rcond(sym, handle.ptr, common, is_complex)
-                        if rc_ok != 1 or rc_st < 0:
-                            stats.n_fallback_status += 1
+                        cache._real_since_rcond = 0
+                    rc_ok, rc_st, rc = _check_rcond(sym, handle.ptr, common, is_complex)
+                    if rc_ok != 1 or rc_st < 0:
+                        stats.n_fallback_status += 1
+                        good = False
+                    else:
+                        stats.last_rcond = rc
+                        if not math.isfinite(rc):
+                            stats.n_fallback_nonfinite += 1
                             good = False
-                        else:
-                            stats.last_rcond = rc
-                            if not math.isfinite(rc):
-                                stats.n_fallback_nonfinite += 1
-                                good = False
-                            elif rc_st != _KLU_OK or rc < cache.rcond_tol:
-                                stats.n_fallback_rcond += 1
-                                good = False
-
-                    if good and do_rgrowth:
-                        if is_complex:
-                            cache._complex_since_rgrowth = 0
-                        else:
-                            cache._real_since_rgrowth = 0
-                        rg_ok, rg_st, rg = _check_rgrowth(sym, handle.ptr, Ax, common, is_complex)
-                        if rg_ok != 1 or rg_st < 0:
-                            stats.n_fallback_status += 1
+                        elif rc_st != _KLU_OK or rc < cache.rcond_tol:
+                            stats.n_fallback_rcond += 1
                             good = False
-                        else:
-                            stats.last_rgrowth = rg
-                            if not math.isfinite(rg):
-                                stats.n_fallback_nonfinite += 1
-                                good = False
-                            elif rg_st != _KLU_OK or rg < cache.rgrowth_tol:
-                                stats.n_fallback_rgrowth += 1
-                                good = False
 
-                    if good:
-                        common.status = _KLU_OK
-                        if is_complex:
-                            stats.n_refactor_complex += 1
-                        else:
-                            stats.n_refactor_real += 1
-                        return cls._from_parts(sym, handle, common, data_p, cache_ref)
+                if good and do_rgrowth:
+                    if is_complex:
+                        cache._complex_since_rgrowth = 0
+                    else:
+                        cache._real_since_rgrowth = 0
+                    rg_ok, rg_st, rg = _check_rgrowth(sym, handle.ptr, Ax, common, is_complex)
+                    if rg_ok != 1 or rg_st < 0:
+                        stats.n_fallback_status += 1
+                        good = False
+                    else:
+                        stats.last_rgrowth = rg
+                        if not math.isfinite(rg):
+                            stats.n_fallback_nonfinite += 1
+                            good = False
+                        elif rg_st != _KLU_OK or rg < cache.rgrowth_tol:
+                            stats.n_fallback_rgrowth += 1
+                            if is_complex:
+                                cache._complex_verify_rgrowth = True
+                            else:
+                                cache._real_verify_rgrowth = True
+                            good = False
 
-                    handle.free()
-                    cache._invalidate_kind(is_complex)
+                if good:
+                    common.status = _KLU_OK
+                    if is_complex:
+                        stats.n_refactor_complex += 1
+                    else:
+                        stats.n_refactor_real += 1
+                    return cls._from_parts(sym, handle, common, data_p, cache._self_ref)
 
-    # Full numeric factorization (cold start, pattern change, use_refactor=False,
-    # concurrent live handle, or automatic re-pivoting fallback).
+                handle.free()
+                cache._invalidate_kind(is_complex)
+
+    # Full numeric factorization (cold start, pattern change, concurrent live
+    # handle, or automatic re-pivoting fallback).
     common = _fresh_common()
-    common.tol = req_tol
-    common.btf = 0 if sym.perm is not None else 1
-    common.status = _KLU_OK
+    if tol is not None:
+        common.tol = req_tol
+    if sym.perm is not None:
+        common.btf = 0
     fac_fn = _lib.klu_z_factor if is_complex else _lib.klu_factor
     num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(common))
     if not num_ptr or common.status != _KLU_OK:
@@ -1113,79 +1322,76 @@ def _factor_with_cache(
         fname = "klu_z_factor" if is_complex else "klu_factor"
         raise RuntimeError(f"{fname} failed (status {common.status})")
 
-    cacheable = eff_refactor and refac_avail
-    if cacheable:
-        if data_finite is None:
-            data_finite = _is_data_finite(data_p, is_complex)
-        if not data_finite:
-            cacheable = False
-        else:
-            if rcond_avail and cache.rcond_tol > 0.0:
-                rc_ok, rc_st, rc = _check_rcond(sym, num_ptr, common, is_complex)
-                stats.last_rcond = rc
-                if rc_ok != 1 or rc_st != _KLU_OK or not _metric_ok(rc, cache.rcond_tol):
-                    cacheable = False
-            if cacheable and rgrowth_avail and cache.rgrowth_tol > 0.0:
-                rg_ok, rg_st, rg = _check_rgrowth(sym, num_ptr, Ax, common, is_complex)
-                stats.last_rgrowth = rg
-                if rg_ok != 1 or rg_st != _KLU_OK or not _metric_ok(rg, cache.rgrowth_tol):
-                    cacheable = False
-            common.status = _KLU_OK
+    cacheable = True
+    if data_finite is None:
+        data_finite = _is_data_finite(data_p, is_complex)
+    if not data_finite:
+        cacheable = False
+    else:
+        if rcond_avail and cache.rcond_tol > 0.0:
+            rc_ok, rc_st, rc = _check_rcond(sym, num_ptr, common, is_complex)
+            stats.last_rcond = rc
+            if rc_ok != 1 or rc_st != _KLU_OK or not _metric_ok(rc, cache.rcond_tol):
+                cacheable = False
+        # Fresh klu_factor already performed threshold partial pivoting, so the
+        # O(nnz) rgrowth pass is skipped unless this cache is recovering from
+        # an rgrowth fallback (preventing thrashing if even fresh pivoting yields
+        # low rgrowth).
+        verify_rg = cache._complex_verify_rgrowth if is_complex else cache._real_verify_rgrowth
+        if cacheable and verify_rg and rgrowth_avail and cache.rgrowth_tol > 0.0:
+            rg_ok, rg_st, rg = _check_rgrowth(sym, num_ptr, Ax, common, is_complex)
+            stats.last_rgrowth = rg
+            if rg_ok != 1 or rg_st != _KLU_OK or not _metric_ok(rg, cache.rgrowth_tol):
+                cacheable = False
+            elif is_complex:
+                cache._complex_verify_rgrowth = False
+            else:
+                cache._real_verify_rgrowth = False
+        common.status = _KLU_OK
 
-    epoch = cache._complex_epoch if is_complex else cache._real_epoch
-    handle = _KLUNumericHandle(num_ptr, is_complex, common, sym, req_tol, epoch, cacheable=cacheable)
     if is_complex:
         stats.n_factor_complex += 1
     else:
         stats.n_factor_real += 1
-    return cls._from_parts(sym, handle, common, data_p, cache_ref)
+
+    if not cacheable:
+        return cls._from_raw(sym, num_ptr, common, data_p)
+
+    epoch = cache._complex_epoch if is_complex else cache._real_epoch
+    handle = _KLUNumericHandle(num_ptr, is_complex, common, sym, req_tol, epoch, cacheable=True)
+    return cls._from_parts(sym, handle, common, data_p, cache._self_ref)
 
 
 # --------------------------------------------------------------------------- #
 # Solve helpers (shared between real and complex decompositions)
 # --------------------------------------------------------------------------- #
-def _solve_dispatch(dec, b, is_complex: bool):
-    b_arr = np.asarray(b)
+def _solve_2d(dec, b_arr, is_complex: bool):
     n = dec.shape[0]
-    if b_arr.ndim not in (1, 2):
+    if b_arr.ndim != 2:
         raise ValueError(f"b must be 1D or 2D, got shape {b_arr.shape}")
     if b_arr.shape[0] != n:
         raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match matrix size {n}")
-    if not is_complex and np.iscomplexobj(b_arr):
-        raise TypeError("real klu_decomposition cannot solve complex right-hand side")
-    target_dtype = np.complex128 if is_complex else np.float64
+    target_dtype = _COMPLEX128_DTYPE if is_complex else _FLOAT64_DTYPE
     if b_arr.dtype != target_dtype:
+        if not is_complex and b_arr.dtype.kind == "c":
+            raise TypeError("real klu_decomposition cannot solve complex right-hand side")
         b_arr = np.asarray(b_arr, dtype=target_dtype)
+    nrhs = b_arr.shape[1]
+    if nrhs == 0 or n == 0:
+        return np.empty((n, nrhs), dtype=target_dtype, order="F")
     perm = dec.symbolic.perm
-
-    if b_arr.ndim == 1:
-        x = np.empty(n, dtype=target_dtype)
-        if perm is not None:
-            np.take(b_arr, perm, out=x, mode="clip")
-        else:
-            np.copyto(x, b_arr)
-        nrhs = 1
+    # SuiteSparse klu_solve / klu_z_solve expects column-major (Fortran)
+    # storage of shape (n, nrhs), with complex128 stored as interleaved
+    # (re, im) float64 pairs.
+    if perm is not None:
+        x = np.asfortranarray(b_arr[perm])
     else:
-        nrhs = b_arr.shape[1]
-        # SuiteSparse klu_solve / klu_z_solve expects column-major (Fortran)
-        # storage of shape (n, nrhs), with complex128 stored as interleaved
-        # (re, im) float64 pairs.
-        x = np.empty((n, nrhs), dtype=target_dtype, order="F")
-        if nrhs == 0:
-            return x
-        if perm is not None:
-            np.take(b_arr, perm, axis=0, out=x, mode="clip")
-        else:
-            np.copyto(x, b_arr)
-
-    if n == 0:
-        return x
-
+        x = np.array(b_arr, dtype=target_dtype, order="F", copy=True)
     solve_fn = _lib.klu_z_solve if is_complex else _lib.klu_solve
     dec._common.status = _KLU_OK
     ok = solve_fn(
         dec.symbolic.ptr, dec._num, n, nrhs,
-        x.ctypes.data_as(POINTER(c_double)), byref(dec._common),
+        x.ctypes.data_as(_P_DOUBLE), byref(dec._common),
     )
     if ok != 1 or dec._common.status != _KLU_OK:
         fname = "klu_z_solve" if is_complex else "klu_solve"
@@ -1193,56 +1399,33 @@ def _solve_dispatch(dec, b, is_complex: bool):
     return x
 
 
-def _solve_into_dispatch(dec, b, out, is_complex: bool):
+def _solve_into_2d(dec, b, out, is_complex: bool):
     n = dec.shape[0]
-    target_dtype = np.complex128 if is_complex else np.float64
+    target_dtype = _COMPLEX128_DTYPE if is_complex else _FLOAT64_DTYPE
     dtype_name = "complex128" if is_complex else "float64"
-    perm = dec.symbolic.perm
-
-    if not (isinstance(out, np.ndarray) and out.dtype == target_dtype and out.flags.writeable):
-        raise ValueError(f"out must be a writeable {dtype_name} ndarray")
-
-    if out.ndim == 1:
-        if not (out.shape == (n,) and out.flags.c_contiguous):
-            raise ValueError(f"out must be a writeable C-contiguous {dtype_name} vector of length {n}")
-        if not (isinstance(b, np.ndarray) and b.dtype == target_dtype and b.shape == (n,)):
-            raise ValueError(f"b must be a {dtype_name} vector of length {n}")
-        if perm is not None and np.shares_memory(b, out):
-            raise ValueError("b and out must not share memory when row matching permutation is active")
-        if perm is not None:
-            # mode='clip' gathers straight into out; 'raise' would buffer it.
-            # perm is a permutation, so no index is clipped.
-            np.take(b, perm, out=out, mode="clip")
-        elif b is not out:
-            np.copyto(out, b)
-        nrhs = 1
-    elif out.ndim == 2:
-        if not (out.shape[0] == n and out.flags.f_contiguous):
-            raise ValueError(
-                f"2D out must be a writeable Fortran-contiguous {dtype_name} array of shape ({n}, nrhs)"
-            )
-        if not (isinstance(b, np.ndarray) and b.dtype == target_dtype and b.shape == out.shape):
-            raise ValueError(f"b must be a {dtype_name} array of shape {out.shape}")
-        if perm is not None and np.shares_memory(b, out):
-            raise ValueError("b and out must not share memory when row matching permutation is active")
-        nrhs = out.shape[1]
-        if nrhs == 0:
-            return out
-        if perm is not None:
-            np.take(b, perm, axis=0, out=out, mode="clip")
-        elif b is not out:
-            np.copyto(out, b)
-    else:
+    if out.ndim != 2:
         raise ValueError(f"out must be 1D or 2D, got shape {out.shape}")
-
-    if n == 0:
+    if not (out.shape[0] == n and out.flags.f_contiguous):
+        raise ValueError(
+            f"2D out must be a writeable Fortran-contiguous {dtype_name} array of shape ({n}, nrhs)"
+        )
+    if not (isinstance(b, np.ndarray) and b.dtype == target_dtype and b.shape == out.shape):
+        raise ValueError(f"b must be a {dtype_name} array of shape {out.shape}")
+    perm = dec.symbolic.perm
+    if perm is not None and np.shares_memory(b, out):
+        raise ValueError("b and out must not share memory when row matching permutation is active")
+    nrhs = out.shape[1]
+    if nrhs == 0 or n == 0:
         return out
-
+    if perm is not None:
+        np.take(b, perm, axis=0, out=out, mode="clip")
+    elif b is not out:
+        np.copyto(out, b)
     solve_fn = _lib.klu_z_solve if is_complex else _lib.klu_solve
     dec._common.status = _KLU_OK
     ok = solve_fn(
         dec.symbolic.ptr, dec._num, n, nrhs,
-        out.ctypes.data_as(POINTER(c_double)), byref(dec._common),
+        out.ctypes.data_as(_P_DOUBLE), byref(dec._common),
     )
     if ok != 1 or dec._common.status != _KLU_OK:
         fname = "klu_z_solve" if is_complex else "klu_solve"
@@ -1250,15 +1433,14 @@ def _solve_into_dispatch(dec, b, out, is_complex: bool):
     return out
 
 
-def _finalize_decomposition(dec):
-    handle = getattr(dec, "_num_handle", None)
+def _finalize_pooled(dec, handle: _KLUNumericHandle):
     dec._num_handle = None
-    num = getattr(dec, "_num", None)
+    num = dec._num
     dec._num = None
-    if handle is None or not handle.ptr:
+    if not handle.ptr:
         return
     try:
-        cache_ref = getattr(dec, "_cache_ref", None)
+        cache_ref = dec._cache_ref
         cache = cache_ref() if cache_ref is not None else None
         if (cache is not None and handle.cacheable and num == handle.ptr
                 and dec._common.status == _KLU_OK
@@ -1295,6 +1477,9 @@ class klu_decomposition:
 
     def __init__(self, A, symbolic=None, tol=None, matching=None, *,
                  cache: KLUCache = None, use_refactor=None, force_check: bool = False):
+        self._num_handle = None
+        self._num = None
+        self._cache_ref = None
         if cache is not None:
             if cache.symbolic is None and symbolic is not None and symbolic.ptr:
                 cache.symbolic = symbolic
@@ -1320,22 +1505,34 @@ class klu_decomposition:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=False)
 
         self.symbolic = sym
-        self._common.btf = 0 if sym.perm is not None else 1
-        self._common.status = _KLU_OK
+        if sym.perm is not None:
+            self._common.btf = 0
         self._indptr = sym.indptr
         self._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        self._data = _prepare_owned_data(data, orig_data, sym, is_complex=False)
-        Ax = self._data.ctypes.data_as(POINTER(c_double))
+        self._data = _prepare_owned_data(data, orig_data, sym)
+        Ax = self._data.ctypes.data_as(_P_DOUBLE)
         num_ptr = _lib.klu_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(self._common))
         if not num_ptr or self._common.status != _KLU_OK:
             if num_ptr:
                 p = c_void_p(num_ptr)
                 _lib.klu_free_numeric(byref(p), byref(self._common))
             raise RuntimeError(f"klu_factor failed (status {self._common.status})")
-        req_tol = _DEFAULT_KLU_TOL if tol is None else float(tol)
-        self._num_handle = _KLUNumericHandle(num_ptr, False, self._common, sym, req_tol, 0, cacheable=False)
         self._num = num_ptr
-        self._cache_ref = None
+
+    @classmethod
+    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, data_p: np.ndarray):
+        obj = cls.__new__(cls)
+        obj.symbolic = sym
+        obj.shape = sym.shape
+        obj.nnz = sym.nnz
+        obj._common = common
+        obj._indptr = sym.indptr
+        obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
+        obj._data = data_p
+        obj._num_handle = None
+        obj._num = num_ptr
+        obj._cache_ref = None
+        return obj
 
     @classmethod
     def _from_parts(cls, sym: KLUSymbolic, handle: _KLUNumericHandle, common: _kluCommon,
@@ -1370,7 +1567,28 @@ class klu_decomposition:
 
     def solve(self, b):
         """Solve ``A x = b`` for 1D ``(n,)`` or 2D ``(n, nrhs)`` real RHS."""
-        return _solve_dispatch(self, b, is_complex=False)
+        b_arr = b if type(b) is np.ndarray else np.asarray(b)
+        if b_arr.ndim == 1:
+            n = self.shape[0]
+            if b_arr.shape[0] != n:
+                raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match matrix size {n}")
+            if b_arr.dtype != _FLOAT64_DTYPE:
+                if b_arr.dtype.kind == "c":
+                    raise TypeError("real klu_decomposition cannot solve complex right-hand side")
+                b_arr = np.asarray(b_arr, dtype=_FLOAT64_DTYPE)
+            perm = self.symbolic.perm
+            x = b_arr[perm] if perm is not None else b_arr.copy()
+            if n == 0:
+                return x
+            self._common.status = _KLU_OK
+            ok = _lib.klu_solve(
+                self.symbolic.ptr, self._num, n, 1,
+                x.ctypes.data_as(_P_DOUBLE), byref(self._common),
+            )
+            if ok != 1 or self._common.status != _KLU_OK:
+                raise RuntimeError(f"klu_solve failed (status {self._common.status})")
+            return x
+        return _solve_2d(self, b_arr, is_complex=False)
 
     def solve_into(self, b, out):
         """Solve ``A x = b`` into ``out`` and return ``out``.
@@ -1378,10 +1596,50 @@ class klu_decomposition:
         Supports 1D C-contiguous ``(n,)`` and 2D Fortran-contiguous
         ``(n, nrhs)`` writeable float64 arrays.
         """
-        return _solve_into_dispatch(self, b, out, is_complex=False)
+        if not (isinstance(out, np.ndarray) and out.dtype == _FLOAT64_DTYPE and out.flags.writeable):
+            raise ValueError("out must be a writeable float64 ndarray")
+        if out.ndim == 1:
+            n = self.shape[0]
+            if not (out.shape == (n,) and out.flags.c_contiguous):
+                raise ValueError(f"out must be a writeable C-contiguous float64 vector of length {n}")
+            if not (isinstance(b, np.ndarray) and b.dtype == _FLOAT64_DTYPE and b.shape == (n,)):
+                raise ValueError(f"b must be a float64 vector of length {n}")
+            perm = self.symbolic.perm
+            if perm is not None:
+                if np.shares_memory(b, out):
+                    raise ValueError("b and out must not share memory when row matching permutation is active")
+                # mode='clip' gathers straight into out; 'raise' would buffer it.
+                # perm is a permutation, so no index is clipped.
+                np.take(b, perm, out=out, mode="clip")
+            elif b is not out:
+                np.copyto(out, b)
+            if n == 0:
+                return out
+            self._common.status = _KLU_OK
+            ok = _lib.klu_solve(
+                self.symbolic.ptr, self._num, n, 1,
+                out.ctypes.data_as(_P_DOUBLE), byref(self._common),
+            )
+            if ok != 1 or self._common.status != _KLU_OK:
+                raise RuntimeError(f"klu_solve failed (status {self._common.status})")
+            return out
+        return _solve_into_2d(self, b, out, is_complex=False)
 
     def __del__(self):
-        _finalize_decomposition(self)
+        handle = getattr(self, "_num_handle", None)
+        if handle is not None:
+            _finalize_pooled(self, handle)
+            return
+        num = getattr(self, "_num", None)
+        if num:
+            self._num = None
+            lib = _lib
+            if lib is not None and c_void_p is not None and byref is not None:
+                p = c_void_p(num)
+                try:
+                    lib.klu_free_numeric(byref(p), byref(self._common))
+                except Exception:
+                    pass
 
 
 class klu_z_decomposition:
@@ -1394,6 +1652,9 @@ class klu_z_decomposition:
 
     def __init__(self, A, symbolic=None, tol=None, matching=None, *,
                  cache: KLUCache = None, use_refactor=None, force_check: bool = False):
+        self._num_handle = None
+        self._num = None
+        self._cache_ref = None
         if cache is not None:
             if cache.symbolic is None and symbolic is not None and symbolic.ptr:
                 cache.symbolic = symbolic
@@ -1419,22 +1680,34 @@ class klu_z_decomposition:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=True)
 
         self.symbolic = sym
-        self._common.btf = 0 if sym.perm is not None else 1
-        self._common.status = _KLU_OK
+        if sym.perm is not None:
+            self._common.btf = 0
         self._indptr = sym.indptr
         self._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        self._data = _prepare_owned_data(data, orig_data, sym, is_complex=True)
-        Ax = self._data.ctypes.data_as(POINTER(c_double))
+        self._data = _prepare_owned_data(data, orig_data, sym)
+        Ax = self._data.ctypes.data_as(_P_DOUBLE)
         num_ptr = _lib.klu_z_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(self._common))
         if not num_ptr or self._common.status != _KLU_OK:
             if num_ptr:
                 p = c_void_p(num_ptr)
                 _lib.klu_z_free_numeric(byref(p), byref(self._common))
             raise RuntimeError(f"klu_z_factor failed (status {self._common.status})")
-        req_tol = _DEFAULT_KLU_TOL if tol is None else float(tol)
-        self._num_handle = _KLUNumericHandle(num_ptr, True, self._common, sym, req_tol, 0, cacheable=False)
         self._num = num_ptr
-        self._cache_ref = None
+
+    @classmethod
+    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, data_p: np.ndarray):
+        obj = cls.__new__(cls)
+        obj.symbolic = sym
+        obj.shape = sym.shape
+        obj.nnz = sym.nnz
+        obj._common = common
+        obj._indptr = sym.indptr
+        obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
+        obj._data = data_p
+        obj._num_handle = None
+        obj._num = num_ptr
+        obj._cache_ref = None
+        return obj
 
     @classmethod
     def _from_parts(cls, sym: KLUSymbolic, handle: _KLUNumericHandle, common: _kluCommon,
@@ -1469,11 +1742,68 @@ class klu_z_decomposition:
 
     def solve(self, b):
         """Solve ``A x = b`` for 1D ``(n,)`` or 2D ``(n, nrhs)`` real or complex RHS."""
-        return _solve_dispatch(self, b, is_complex=True)
+        b_arr = b if type(b) is np.ndarray else np.asarray(b)
+        if b_arr.ndim == 1:
+            n = self.shape[0]
+            if b_arr.shape[0] != n:
+                raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match matrix size {n}")
+            if b_arr.dtype != _COMPLEX128_DTYPE:
+                b_arr = np.asarray(b_arr, dtype=_COMPLEX128_DTYPE)
+            perm = self.symbolic.perm
+            x = b_arr[perm] if perm is not None else b_arr.copy()
+            if n == 0:
+                return x
+            self._common.status = _KLU_OK
+            ok = _lib.klu_z_solve(
+                self.symbolic.ptr, self._num, n, 1,
+                x.ctypes.data_as(_P_DOUBLE), byref(self._common),
+            )
+            if ok != 1 or self._common.status != _KLU_OK:
+                raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+            return x
+        return _solve_2d(self, b_arr, is_complex=True)
 
     def solve_into(self, b, out):
         """Solve ``A x = b`` into ``out`` and return ``out`` (complex128 1D C-order or 2D F-order)."""
-        return _solve_into_dispatch(self, b, out, is_complex=True)
+        if not (isinstance(out, np.ndarray) and out.dtype == _COMPLEX128_DTYPE and out.flags.writeable):
+            raise ValueError("out must be a writeable complex128 ndarray")
+        if out.ndim == 1:
+            n = self.shape[0]
+            if not (out.shape == (n,) and out.flags.c_contiguous):
+                raise ValueError(f"out must be a writeable C-contiguous complex128 vector of length {n}")
+            if not (isinstance(b, np.ndarray) and b.dtype == _COMPLEX128_DTYPE and b.shape == (n,)):
+                raise ValueError(f"b must be a complex128 vector of length {n}")
+            perm = self.symbolic.perm
+            if perm is not None:
+                if np.shares_memory(b, out):
+                    raise ValueError("b and out must not share memory when row matching permutation is active")
+                np.take(b, perm, out=out, mode="clip")
+            elif b is not out:
+                np.copyto(out, b)
+            if n == 0:
+                return out
+            self._common.status = _KLU_OK
+            ok = _lib.klu_z_solve(
+                self.symbolic.ptr, self._num, n, 1,
+                out.ctypes.data_as(_P_DOUBLE), byref(self._common),
+            )
+            if ok != 1 or self._common.status != _KLU_OK:
+                raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+            return out
+        return _solve_into_2d(self, b, out, is_complex=True)
 
     def __del__(self):
-        _finalize_decomposition(self)
+        handle = getattr(self, "_num_handle", None)
+        if handle is not None:
+            _finalize_pooled(self, handle)
+            return
+        num = getattr(self, "_num", None)
+        if num:
+            self._num = None
+            lib = _lib
+            if lib is not None and c_void_p is not None and byref is not None:
+                p = c_void_p(num)
+                try:
+                    lib.klu_z_free_numeric(byref(p), byref(self._common))
+                except Exception:
+                    pass

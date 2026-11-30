@@ -377,7 +377,7 @@ def test_klu_refactor_fallback_on_zero_pivot_real_and_complex():
     A2 = sp.csc_array((np.array([0.0, 3.5, 2.5, 5.0]), indices.copy(), indptr.copy()), shape=(2, 2))
     b = np.array([1.0, 2.0])
 
-    cache = KLUCache()
+    cache = KLUCache(use_refactor=True)
     dec = lu_decomposition(A0, backend="klu", cache=cache)
     assert np.allclose(dec.solve(b), np.linalg.solve(A0.toarray(), b), atol=1e-13)
     dec = None
@@ -397,7 +397,7 @@ def test_klu_refactor_fallback_on_zero_pivot_real_and_complex():
         Ac0 = sp.csc_array((np.array([2.0 + 1j, 1.0, 1.0, 2.0 - 1j]), indices.copy(), indptr.copy()), shape=(2, 2))
         Ac1 = sp.csc_array((np.array([0.0 + 0j, 3.0 + 1j, 2.0 - 1j, 4.0]), indices.copy(), indptr.copy()), shape=(2, 2))
         bc = np.array([1.0 + 2j, 3.0 - 1j])
-        ccache = KLUCache()
+        ccache = KLUCache(use_refactor=True)
         assert np.allclose(lae_solve(Ac0, bc, backend="klu", cache=ccache), np.linalg.solve(Ac0.toarray(), bc), atol=1e-13)
         assert np.allclose(lae_solve(Ac1, bc, backend="klu", cache=ccache), np.linalg.solve(Ac1.toarray(), bc), atol=1e-13)
         assert ccache.stats.n_fallback_status == 1
@@ -421,7 +421,7 @@ def test_klu_refactor_fallback_on_rcond_and_rgrowth():
 
     # 1. Isolate rcond fallback (rgrowth disabled)
     A_rc = _tri3(1e-10)
-    c_rc = KLUCache(rcond_tol=1e-12, rgrowth_tol=0.0)
+    c_rc = KLUCache(use_refactor=True, rcond_tol=1e-12, rgrowth_tol=0.0)
     lae_solve(A0, b, backend="klu", cache=c_rc)
     x_rc = lae_solve(A_rc, b, backend="klu", cache=c_rc)
     assert c_rc.stats.n_fallback_rcond == 1
@@ -430,7 +430,7 @@ def test_klu_refactor_fallback_on_rcond_and_rgrowth():
 
     # 2. Pivot-growth fallback when rcond STILL passes (rcond = 1e-10 >= 1e-12, rgrowth = 1e-5 < 1e-4)
     A_rg = _tri3(1e-5)
-    c_rg = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-4)
+    c_rg = KLUCache(use_refactor=True, rcond_tol=1e-12, rgrowth_tol=1e-4)
     lae_solve(A0, b, backend="klu", cache=c_rg)
     x_rg = lae_solve(A_rg, b, backend="klu", cache=c_rg)
     assert c_rg.stats.n_fallback_rcond == 0
@@ -439,7 +439,7 @@ def test_klu_refactor_fallback_on_rcond_and_rgrowth():
     assert np.allclose(x_rg, np.linalg.solve(A_rg.toarray(), b), atol=1e-13)
 
     # 3. Periodic check + force_check=True forces check on refactor #1
-    c_per = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-8, rcond_check_every=16, rgrowth_check_every=16)
+    c_per = KLUCache(use_refactor=True, rcond_tol=1e-12, rgrowth_tol=1e-8, rcond_check_every=16, rgrowth_check_every=16)
     lae_solve(A0, b, backend="klu", cache=c_per)
     x_fc = lae_solve(A_rc, b, backend="klu", cache=c_per, force_check=True)
     assert c_per.stats.n_fallback >= 1
@@ -451,7 +451,7 @@ def test_klu_refactor_fallback_on_rcond_and_rgrowth():
         A0c.data += 0.2j
         A_rcc = A_rc.astype(np.complex128)
         bc = b + 1j * np.array([0.5, -1.0, 2.0])
-        c_zc = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-8)
+        c_zc = KLUCache(use_refactor=True, rcond_tol=1e-12, rgrowth_tol=1e-8)
         lae_solve(A0c, bc, backend="klu", cache=c_zc)
         xz = lae_solve(A_rcc, bc, backend="klu", cache=c_zc)
         assert c_zc.stats.n_fallback >= 1
@@ -468,7 +468,7 @@ def test_klu_refactor_guards_nonfinite_data_without_poisoning_cache(bad_val):
     A_ok.data *= 1.25
     b = np.array([1.0, 2.0])
 
-    cache = KLUCache()
+    cache = KLUCache(use_refactor=True)
     assert np.allclose(lae_solve(A0, b, backend="klu", cache=cache), np.linalg.solve(A0.toarray(), b), atol=1e-13)
     # Non-finite input bypasses klu_refactor (recording nonfinite fallback) without corrupting idle handle
     _ = lae_solve(A_bad, b, backend="klu", cache=cache)
@@ -486,7 +486,7 @@ def test_klu_refactor_guards_nonfinite_data_without_poisoning_cache(bad_val):
         Ac_ok = Ac0.copy()
         Ac_ok.data *= 1.1
         bc = b + 1j * np.array([0.5, -0.5])
-        ccache = KLUCache()
+        ccache = KLUCache(use_refactor=True)
         assert np.allclose(lae_solve(Ac0, bc, backend="klu", cache=ccache), np.linalg.solve(Ac0.toarray(), bc), atol=1e-13)
         _ = lae_solve(Ac_bad, bc, backend="klu", cache=ccache)
         assert ccache.stats.n_fallback_nonfinite == 1
@@ -501,7 +501,7 @@ def test_klu_refactor_no_thrash_on_intrinsically_ill_conditioned_and_singular_ra
     # subsequent calls go straight to klu_factor without thrashing.
     A_ill = sp.csc_array(np.array([[1.0, 1.0], [1.0, 1.0 + 1e-14]], dtype=np.float64))
     b = np.array([2.0, 2.0 + 1e-14])
-    cache = KLUCache(rcond_tol=1e-12)
+    cache = KLUCache(use_refactor=True, rcond_tol=1e-12)
     for _ in range(4):
         x = lae_solve(A_ill, b, backend="klu", cache=cache)
         assert np.allclose(A_ill @ x, b, atol=1e-12)
@@ -512,7 +512,7 @@ def test_klu_refactor_no_thrash_on_intrinsically_ill_conditioned_and_singular_ra
     # Truly singular matrix after a valid factor falls back to klu_factor and then raises via SuperLU
     A_ok = sp.csc_array(np.array([[2.0, 1.0], [1.0, 2.0]]))
     A_sing = sp.csc_array(np.array([[1.0, 1.0], [1.0, 1.0]]))
-    cs = KLUCache()
+    cs = KLUCache(use_refactor=True)
     dec = lu_decomposition(A_ok, backend="klu", cache=cs)
     dec = None
     with pytest.raises(RuntimeError):
@@ -581,7 +581,7 @@ def test_csc_buffer_mutation_aliasing_and_dill_readonly_views():
     assert not ro_indptr.flags.writeable and isinstance(ro_indptr.base, bytes)
     A_ro1 = sp.csc_array((np.array([4.0, 1.0, 1.0, 4.0, 0.5, 3.0]), ro_indices, ro_indptr), shape=(3, 3))
     A_ro2 = sp.csc_array((np.array([5.0, 1.2, 0.8, 4.5, 0.7, 3.5]), ro_indices, ro_indptr), shape=(3, 3))
-    c_ro = KLUCache()
+    c_ro = KLUCache(use_refactor=True)
     assert np.allclose(lae_solve(A_ro1, b, backend="klu", cache=c_ro), np.linalg.solve(A_ro1.toarray(), b), atol=1e-13)
     assert np.allclose(lae_solve(A_ro2, b, backend="klu", cache=c_ro), np.linalg.solve(A_ro2.toarray(), b), atol=1e-13)
     assert c_ro.stats.n_refactor_real == 1
@@ -663,7 +663,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
     b = np.array([1.0, 2.0])
 
     # Simulated C-level error (ok=0, status=-3 KLU_INVALID, sentinel rcond=-1.0) in _check_rcond
-    c1 = KLUCache()
+    c1 = KLUCache(use_refactor=True)
     lae_solve(A0, b, backend="klu", cache=c1)
     prev_rc = c1.stats.last_rcond
     orig_check_rcond = kb._check_rcond
@@ -683,7 +683,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
     assert prev_rc is not None and c1.stats.last_rcond > 0.0
 
     # Same for _check_rgrowth C-level error
-    c2 = KLUCache()
+    c2 = KLUCache(use_refactor=True)
     lae_solve(A0, b, backend="klu", cache=c2)
     orig_check_rgrowth = kb._check_rgrowth
     called2 = {"n": 0}
@@ -897,4 +897,114 @@ def test_use_refactor_ablation_and_tol_separation():
     d_piv2 = klu_decomposition(A0, tol=1.0, cache=c_tol)
     assert c_tol.stats.n_refactor_real == 1
     assert np.allclose(d_piv2.solve(b), splu(A0).solve(b), atol=1e-11)
+
+
+@pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
+def test_refactor_min_n_threshold_and_explicit_overrides():
+    import Solverz.solvers.klu_backend as kb
+
+    n_small = 30
+    assert n_small < kb.REFACTOR_MIN_N
+    A_s, rng = _spd_like(n_small, 80)
+    b_s = rng.standard_normal(n_small)
+
+    # 1. Default KLUCache skips klu_refactor below REFACTOR_MIN_N (direct klu_factor, empty pool)
+    c_def = KLUCache()
+    for k in range(4):
+        A_k = A_s.copy()
+        A_k.data *= 1.0 + 0.03 * k
+        x = lae_solve(A_k, b_s, backend="klu", cache=c_def)
+        assert np.allclose(x, splu(A_k).solve(b_s), atol=1e-10)
+    assert c_def.stats.n_analyze == 1
+    assert c_def.stats.n_factor_real == 4
+    assert c_def.stats.n_refactor_real == 0
+    assert len(c_def._real_pool) == 0
+
+    # 2. Explicit KLUCache(use_refactor=True) opts in even below REFACTOR_MIN_N
+    c_opt = KLUCache(use_refactor=True)
+    for k in range(4):
+        A_k = A_s.copy()
+        A_k.data *= 1.0 + 0.03 * k
+        assert np.allclose(lae_solve(A_k, b_s, backend="klu", cache=c_opt), splu(A_k).solve(b_s), atol=1e-10)
+    assert c_opt.stats.n_factor_real == 1
+    assert c_opt.stats.n_refactor_real == 3
+
+    # 3. Explicit per-call use_refactor=True on lu_decomposition / lae_solve opts in below REFACTOR_MIN_N
+    c_call = KLUCache()
+    for k in range(4):
+        A_k = A_s.copy()
+        A_k.data *= 1.0 + 0.03 * k
+        dec = lu_decomposition(A_k, backend="klu", cache=c_call, use_refactor=True)
+        assert np.allclose(dec.solve(b_s), splu(A_k).solve(b_s), atol=1e-10)
+        dec = None
+    assert c_call.stats.n_factor_real == 1
+    assert c_call.stats.n_refactor_real == 3
+
+    # 4. Per-cache refactor_min_n lowers/raises threshold without overriding klu_refactor(False)
+    c_low = KLUCache(refactor_min_n=0)
+    assert c_low.refactor_min_n == 0
+    lae_solve(A_s, b_s, backend="klu", cache=c_low)
+    lae_solve(A_s, b_s, backend="klu", cache=c_low)
+    assert c_low.stats.n_refactor_real == 1
+    with klu_refactor(False):
+        lae_solve(A_s, b_s, backend="klu", cache=c_low)
+        assert c_low.stats.n_refactor_real == 1
+        assert c_low.stats.n_factor_real == 2
+
+    # 5. Global context manager & set_klu_refactor(..., min_n=...) update and restore REFACTOR_MIN_N
+    orig_min_n = kb.REFACTOR_MIN_N
+    orig_en = klu_refactor_enabled()
+    try:
+        with klu_refactor(True, min_n=10):
+            assert kb.REFACTOR_MIN_N == 10
+            c_ctx = KLUCache()
+            lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
+            lae_solve(A_s, b_s, backend="klu", cache=c_ctx)
+            assert c_ctx.stats.n_refactor_real == 1
+        assert kb.REFACTOR_MIN_N == orig_min_n
+
+        set_klu_refactor(True, min_n=500)
+        assert kb.REFACTOR_MIN_N == 500
+        A_mid, rng_m = _spd_like(120, 81)
+        b_mid = rng_m.standard_normal(120)
+        c_hi = KLUCache()
+        lae_solve(A_mid, b_mid, backend="klu", cache=c_hi)
+        lae_solve(A_mid, b_mid, backend="klu", cache=c_hi)
+        assert c_hi.stats.n_refactor_real == 0 and c_hi.stats.n_factor_real == 2
+    finally:
+        set_klu_refactor(orig_en, min_n=orig_min_n)
+    assert kb.REFACTOR_MIN_N == orig_min_n
+
+
+@pytest.mark.skipif(not KLU_REFACTOR_AVAILABLE, reason="klu_refactor not exported by libklu")
+def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
+    import Solverz.solvers.klu_backend as kb
+
+    A0, rng = _spd_like(120, 82)
+    b = rng.standard_normal(120)
+    cache = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-4)
+
+    # First factor succeeds and is pooled without running rgrowth on cold start
+    lae_solve(A0, b, backend="klu", cache=cache)
+    assert cache.stats.n_factor_real == 1
+    assert cache.stats.last_rgrowth is None
+
+    # Simulate a matrix where even fresh klu_factor yields low rgrowth:
+    # next call fails rgrowth on refactor, re-checks rgrowth on fresh klu_factor,
+    # marks handle non-cacheable, so subsequent calls do not thrash.
+    orig_check_rgrowth = kb._check_rgrowth
+    monkeypatch.setattr(kb, "_check_rgrowth", lambda sym, num_ptr, ax, common, is_c: (1, 0, 1e-10))
+    for _ in range(3):
+        x = lae_solve(A0, b, backend="klu", cache=cache)
+        assert np.allclose(A0 @ x, b, atol=1e-10)
+    assert cache.stats.n_fallback_rgrowth == 1
+    assert cache.stats.n_factor_real == 4
+    assert cache.stats.n_refactor_real == 0
+
+    # Once fresh klu_factor passes rgrowth again, the cache resumes pooling & refactoring.
+    monkeypatch.setattr(kb, "_check_rgrowth", orig_check_rgrowth)
+    lae_solve(A0, b, backend="klu", cache=cache)
+    lae_solve(A0, b, backend="klu", cache=cache)
+    assert cache.stats.n_factor_real == 5
+    assert cache.stats.n_refactor_real == 1
 

@@ -184,7 +184,7 @@ def test_pencil_refactor_real_and_complex_reuse_and_ablation():
     M3 = sps.csc_array(np.diag([1.0, 0.0, 0.0]))
     J3_0 = sps.csc_array(np.array([[5.0, 1.0, 0.0], [1.0, 5.0, 1.0], [0.0, 1.0, 5.0]]))
     J3_bad = sps.csc_array(np.array([[1e-10, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]))
-    pc_jump = PencilCache(backend="klu", rcond_check_every=16, rgrowth_check_every=16)
+    pc_jump = PencilCache(backend="klu", use_refactor=True, rcond_check_every=16, rgrowth_check_every=16)
     f_init = pc_jump.factor_real(M3, J3_0, alpha=1.0, beta=1.0)
     f_init = None
     f_jump = pc_jump.factor_real(M3, J3_bad, alpha=1e-11, beta=1.0)  # ratio << 0.2 forces check
@@ -192,7 +192,22 @@ def test_pencil_refactor_real_and_complex_reuse_and_ablation():
     b3 = np.array([1.0, 2.0, 3.0])
     np.testing.assert_allclose((1e-11 * M3 + J3_bad) @ f_jump.solve(b3), b3, atol=1e-12)
 
-    # Radau end-to-end refactor hits and parity vs use_refactor=False
+    # Default PencilCache skips klu_refactor below REFACTOR_MIN_N; explicit use_refactor=True opts in
+    pc_tiny_def = PencilCache(backend="klu")
+    f_t1 = pc_tiny_def.factor_real(M3, J3_0, alpha=1.0, beta=1.0)
+    f_t1 = None
+    f_t2 = pc_tiny_def.factor_real(M3, J3_0, alpha=1.1, beta=1.0)
+    f_t2 = None
+    assert pc_tiny_def.stats.n_factor_real == 2 and pc_tiny_def.stats.n_refactor_real == 0
+
+    pc_tiny_opt = PencilCache(backend="klu", use_refactor=True)
+    f_o1 = pc_tiny_opt.factor_real(M3, J3_0, alpha=1.0, beta=1.0)
+    f_o1 = None
+    f_o2 = pc_tiny_opt.factor_real(M3, J3_0, alpha=1.1, beta=1.0)
+    f_o2 = None
+    assert pc_tiny_opt.stats.n_factor_real == 1 and pc_tiny_opt.stats.n_refactor_real == 1
+
+    # Radau end-to-end refactor hits (with min_n=0 for 2-var model) and default threshold behavior
     m = Model()
     m.x = Var('x', 1.0)
     m.y = Var('y', 1.0)
@@ -201,13 +216,21 @@ def test_pencil_refactor_real_and_complex_reuse_and_ablation():
     dae, y0 = m.create_instance()
     ndae = made_numerical(dae, y0, sparse=True)
 
-    sol_on = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
+    # Default REFACTOR_MIN_N bypasses refactor on n=2
+    sol_def = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
+    assert model_cache(ndae).stats.n_refactor == 0 and model_cache(ndae).stats.n_factor >= 10
+
+    # Lowering min_n=0 engages both real and complex refactorization with exact parity
+    model_cache(ndae).reset_stats()
+    with klu_refactor(True, min_n=0):
+        sol_on = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
     st_on = model_cache(ndae).stats.as_dict()
     assert st_on["n_refactor_real"] >= 5 and st_on["n_refactor_complex"] >= 5
 
     with klu_refactor(False):
         sol_off = Radau(ndae, [0.0, 10.0], y0, Opt(rtol=1e-6, atol=1e-9, hinit=0.1, linsolver="klu"))
     np.testing.assert_allclose(sol_on.Y[-1], sol_off.Y[-1], rtol=1e-7, atol=1e-9)
+    np.testing.assert_allclose(sol_def.Y[-1], sol_off.Y[-1], rtol=1e-7, atol=1e-9)
 
     # Toggling PencilCache.use_refactor dynamically works identically with or without external cache
     pc_tog = PencilCache(backend="klu", use_refactor=False)

@@ -249,6 +249,7 @@ class PencilCache:
         cache: KLUCache = None,
         *,
         use_refactor: bool = None,
+        refactor_min_n: int = None,
         rcond_tol: float = None,
         rgrowth_tol: float = None,
         rcond_check_every: int = None,
@@ -257,6 +258,7 @@ class PencilCache:
         self.backend = backend
         guard_kwargs = {
             name: val for name, val in (
+                ('refactor_min_n', refactor_min_n),
                 ('rcond_tol', rcond_tol),
                 ('rgrowth_tol', rgrowth_tol),
                 ('rcond_check_every', rcond_check_every),

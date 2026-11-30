@@ -25,6 +25,7 @@ from Solverz.solvers.klu_backend import (
     klu_decomposition,
     klu_z_decomposition,
     KLUCache,
+    _factor_with_cache,
 )  # noqa: F401
 
 splu = sla.splu
@@ -115,13 +116,16 @@ def solve(A, b, backend=None, cache=None, *, use_refactor=None, force_check: boo
     same pattern, e.g. across Newton iterations where the Jacobian structure
     is fixed."""
     if isinstance(A, (csc_array, csc_matrix, csr_array, csr_matrix)):
-        a_complex = np.iscomplexobj(A.data)
-        b_complex = np.iscomplexobj(b)
+        a_complex = A.data.dtype.kind == 'c'
+        b_complex = (b.dtype.kind == 'c') if type(b) is np.ndarray else np.iscomplexobj(b)
         if resolve_backend(backend) == 'klu':
             if not a_complex and not b_complex:
                 try:
                     if cache is not None:
-                        dec = cache._factor_real(A, use_refactor=use_refactor, force_check=force_check)
+                        dec = _factor_with_cache(
+                            A, cache, is_complex=False,
+                            use_refactor=use_refactor, force_check=force_check,
+                        )
                     else:
                         dec = klu_decomposition(A)
                     return dec.solve(b)
@@ -130,7 +134,10 @@ def solve(A, b, backend=None, cache=None, *, use_refactor=None, force_check: boo
             elif a_complex and KLU_Z_AVAILABLE:
                 try:
                     if cache is not None:
-                        dec = cache._factor_complex(A, use_refactor=use_refactor, force_check=force_check)
+                        dec = _factor_with_cache(
+                            A, cache, is_complex=True,
+                            use_refactor=use_refactor, force_check=force_check,
+                        )
                     else:
                         dec = klu_z_decomposition(A)
                     return dec.solve(b)
@@ -174,17 +181,23 @@ def lu_decomposition(A: Union[np.ndarray, csc_array, csc_matrix],
     if isinstance(A, np.ndarray):
         return dense_decomposition(A)
     if resolve_backend(backend) == 'klu':
-        if not np.iscomplexobj(A.data):
+        if A.data.dtype.kind != 'c':
             try:
                 if cache is not None:
-                    return cache._factor_real(A, use_refactor=use_refactor, force_check=force_check)
+                    return _factor_with_cache(
+                        A, cache, is_complex=False,
+                        use_refactor=use_refactor, force_check=force_check,
+                    )
                 return klu_decomposition(A)
             except (NotImplementedError, OverflowError, RuntimeError):
                 return sp_decomposition(A, cache=cache)
         if KLU_Z_AVAILABLE:
             try:
                 if cache is not None:
-                    return cache._factor_complex(A, use_refactor=use_refactor, force_check=force_check)
+                    return _factor_with_cache(
+                        A, cache, is_complex=True,
+                        use_refactor=use_refactor, force_check=force_check,
+                    )
                 return klu_z_decomposition(A)
             except (NotImplementedError, OverflowError, RuntimeError):
                 return sp_decomposition(A, cache=cache)
