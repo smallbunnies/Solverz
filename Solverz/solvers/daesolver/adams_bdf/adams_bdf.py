@@ -139,6 +139,8 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
     J_cached = _eval_J(dae, t, y0, vsize, getattr(opt, 'numJac', False))
     stats.nJeval += 1
     Jcurrent = True
+    klu_cache = KLUCache()
+    linsolver_backend = getattr(opt, 'linsolver', None)
     lu = rscale = None
     cached_h = cached_order = None
 
@@ -195,7 +197,9 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
 
         if (cached_h is None or abs(cached_h - h) > 1e-12 * max(h, 1.0)
                 or cached_order != K):
-            lu, rscale = _build_lu(M, h, J_cached, l1, DiffEqn)
+            lu = None
+            lu, rscale = _build_lu(M, h, J_cached, l1, DiffEqn,
+                                   backend=linsolver_backend, cache=klu_cache)
             stats.ndecomp += 1
             cached_h, cached_order = h, K
 
@@ -432,7 +436,7 @@ def _eval_J(dae, t, y, vsize, eval_numjac=False):
     return dae.J(t, y, dae.p)
 
 
-def _build_lu(M, h, J, l1, DiffEqn):
+def _build_lu(M, h, J, l1, DiffEqn, backend=None, cache=None):
     M_csc = M if issparse(M) else csc_matrix(M)
     J_csc = J if issparse(J) else csc_matrix(J)
     row_scale_J = np.where(DiffEqn, h, 1.0)
@@ -440,7 +444,7 @@ def _build_lu(M, h, J, l1, DiffEqn):
     row_max = np.max(np.abs(W), axis=1).toarray().ravel()
     rscale = 1.0 / np.maximum(row_max, 1e-30)
     W = diags_array(rscale, format='csc') @ W
-    return lu_decomposition(W), rscale
+    return lu_decomposition(W, backend=backend, cache=cache), rscale
 
 
 def _yp(F_val, diff_rows, diff_cols, diff_vals):

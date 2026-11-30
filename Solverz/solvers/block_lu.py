@@ -220,11 +220,14 @@ class BlockTriangularSolver:
                     and np.array_equal(A_csc.indices, self._indices)):
                 self._W32 = self._build_sub(A_csc.data, self._w32_spec)
                 W33 = self._build_sub(A_csc.data, self._w33_spec)
+                self.lu33 = None
                 self.lu33 = lu_decomposition(W33, backend=self.backend, cache=self._cache33)
                 return 1
             self.mode = "full"
+            self.lu_full = None
             self.lu_full = lu_decomposition(A_csc, backend=self.backend, cache=self.cache)
             return 1
+        self.lu_full = None
         self.lu_full = lu_decomposition(A_csc, backend=self.backend, cache=self.cache)
         return 1
 

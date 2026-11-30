@@ -275,6 +275,9 @@ def Radau(dae: nDAE,
     FLOOR_STRIKES_MAX = 20
 
     done = False
+    LU1 = None
+    LU2 = None
+    prev_rejected = False
     while not done:
         if t + 1.1 * h >= tend:
             h = tend - t
@@ -304,14 +307,17 @@ def Radau(dae: nDAE,
         gamma_dt = GAMMA / h
         alpha_dt = ALPHA / h
         beta_dt = BETA / h
+        LU1 = None
+        LU2 = None
         try:
-            LU1 = pencil.factor_real(M, J_cache, alpha=-gamma_dt, beta=1.0)
+            LU1 = pencil.factor_real(M, J_cache, alpha=-gamma_dt, beta=1.0, force_check=prev_rejected)
             cscale = alpha_dt + 1j * beta_dt
-            LU2 = pencil.factor_complex(M, J_cache, alpha=-cscale, beta=1.0)
+            LU2 = pencil.factor_complex(M, J_cache, alpha=-cscale, beta=1.0, force_check=prev_rejected)
             stats.ndecomp += 2
         except Exception:
             h *= 0.25
             done = False
+            prev_rejected = True
             stats.nreject += 1
             continue
 
@@ -407,6 +413,7 @@ def Radau(dae: nDAE,
         if fail_convergence:
             h *= 0.5
             stats.nreject += 1
+            prev_rejected = True
             done = False
             continue
 
@@ -434,6 +441,7 @@ def Radau(dae: nDAE,
             EEst = np.linalg.norm(utilde / scale) / np.sqrt(vsize)
 
         if EEst <= 1.0:
+            prev_rejected = False
             # Accept. Old-state aliases for the dense interpolant and
             # event-time bisection.
             t_old = t
@@ -576,6 +584,7 @@ def Radau(dae: nDAE,
             h = h / q_acc
         else:
             stats.nreject += 1
+            prev_rejected = True
             # On rejection SciML also uses the Predictive controller's
             # result: reject uses the same q from stepsize_controller!.
             niter = k + 1

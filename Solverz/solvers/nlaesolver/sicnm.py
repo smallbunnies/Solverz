@@ -129,6 +129,7 @@ def sicnm(ae: nAE,
                   shape=(2 * vsize, 2 * vsize))
     done = False
     reject = 0
+    lu = None
     while not done:
         # step size too small
         # pass
@@ -183,6 +184,7 @@ def sicnm(ae: nAE,
                 # full decomposition
                 tilde_J = block_array([[ZERO, EYE], [Hvp + J, J]])
                 tilde_E = M - dt * rparam.gamma * tilde_J
+                lu = None
                 lu = lu_decomposition(tilde_E, cache=model_cache(ae))
         except RuntimeError:
             stats.succeed = False

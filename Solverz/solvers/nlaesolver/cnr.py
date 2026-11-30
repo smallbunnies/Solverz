@@ -46,8 +46,10 @@ def continuous_nr(eqn: nAE,
     hmax = 1.7
     tol = opt.ite_tol
 
+    cache = model_cache(eqn)
+
     def f(y_, p_) -> np.ndarray:
-        return -solve(eqn.J(y_, p_), eqn.F(y_, p_))
+        return -solve(eqn.J(y_, p_), eqn.F(y_, p_), backend=opt.linsolver, cache=cache)
 
     Pow = 1 / 5
     # c2, c3, c4, c5 = 1 / 5, 3 / 10, 4 / 5, 8 / 9 for non-autonomous equations

@@ -225,25 +225,78 @@ class PencilCache:
     :class:`KLUCache`:
     1. Per-step pencil assembly skips SciPy sparse addition and canonicalization.
     2. Real KLU and complex KLU (``klu_z_decomposition``) share a single cached
-       ``KLUSymbolic`` ordering, and SuperLU shares a single ``SuperLUOrdering``.
-    3. Every assembled ``W`` owns a fresh ``data`` buffer so multiple live
+       ``KLUSymbolic`` ordering and pool separate real/complex ``klu_numeric*``
+       handles for guarded in-place ``klu_refactor`` / ``klu_z_refactor``;
+       SuperLU shares a single ``SuperLUOrdering``.
+    3. Every assembled ``W`` owns a fresh ``data`` buffer and every live KLU
+       factor owns its own ``klu_numeric*`` handle so multiple live
        factorizations (e.g., Radau's real + complex stages or Padé's multiple
        poles) never overwrite each other.
     """
 
-    __slots__ = ('backend', 'cache', '_pattern')
+    __slots__ = (
+        'backend',
+        'cache',
+        '_pattern',
+        '_use_refactor',
+        '_last_alpha_real',
+        '_last_alpha_complex',
+    )
 
-    def __init__(self, backend=None, cache: KLUCache = None):
+    def __init__(
+        self,
+        backend=None,
+        cache: KLUCache = None,
+        *,
+        use_refactor: bool = None,
+        refactor_min_n: int = None,
+        rcond_tol: float = None,
+        rgrowth_tol: float = None,
+        rcond_check_every: int = None,
+        rgrowth_check_every: int = None,
+    ):
         self.backend = backend
-        self.cache = cache if cache is not None else KLUCache()
+        guard_kwargs = {
+            name: val for name, val in (
+                ('refactor_min_n', refactor_min_n),
+                ('rcond_tol', rcond_tol),
+                ('rgrowth_tol', rgrowth_tol),
+                ('rcond_check_every', rcond_check_every),
+                ('rgrowth_check_every', rgrowth_check_every),
+            ) if val is not None
+        }
+        if cache is None:
+            self.cache = KLUCache(use_refactor=None, **guard_kwargs)
+        else:
+            if guard_kwargs:
+                raise ValueError(
+                    f"cannot pass KLUCache guard arguments {sorted(guard_kwargs)} together with an external "
+                    f"cache; configure them on the KLUCache instance instead"
+                )
+            self.cache = cache
+        self._use_refactor = None if use_refactor is None else bool(use_refactor)
         self._pattern = None
+        self._last_alpha_real = None
+        self._last_alpha_complex = None
+
+    @property
+    def use_refactor(self) -> bool:
+        return self.cache.use_refactor if self._use_refactor is None else self._use_refactor
+
+    @use_refactor.setter
+    def use_refactor(self, value: bool | None) -> None:
+        self._use_refactor = None if value is None else bool(value)
+
+    @property
+    def stats(self):
+        return self.cache.stats
 
     def reset(self):
-        """Drop value-dependent cached orderings and force pattern re-check by value."""
-        self.cache.superlu = None
-        sym = self.cache.symbolic
-        if sym is not None and sym.perm is not None:
-            self.cache.symbolic = None
+        """Drop pooled numeric handles, value-dependent cached orderings, and
+        force pattern re-check by value."""
+        self.cache.reset(keep_unmatched_symbolic=True)
+        self._last_alpha_real = None
+        self._last_alpha_complex = None
         if self._pattern is not None:
             self._pattern.m.forget()
             self._pattern.j.forget()
@@ -291,12 +344,34 @@ class PencilCache:
         W = complex(alpha) * Mc + complex(beta) * Jc
         return W.tocsc() if hasattr(W, 'tocsc') else W
 
-    def factor_real(self, M, J, alpha: float = 1.0, beta: float = 1.0):
+    def factor_real(self, M, J, alpha: float = 1.0, beta: float = 1.0, *, force_check: bool = False):
         """Assemble and factorize real ``W = alpha * M + beta * J``."""
-        W = self.build_real(M, J, alpha=alpha, beta=beta)
-        return lu_decomposition(W, backend=self.backend, cache=self.cache)
+        a = float(alpha)
+        prev = self._last_alpha_real
+        ratio_jump = False
+        if prev is not None:
+            ap = abs(prev)
+            aa = abs(a)
+            ratio_jump = (ap == 0.0 and aa != 0.0) or (ap > 0.0 and (aa / ap > 5.0 or aa / ap < 0.2))
+        self._last_alpha_real = a
+        W = self.build_real(M, J, alpha=a, beta=beta)
+        return lu_decomposition(
+            W, backend=self.backend, cache=self.cache,
+            use_refactor=self._use_refactor, force_check=(force_check or ratio_jump),
+        )
 
-    def factor_complex(self, M, J, alpha: complex = 1.0, beta: complex = 1.0):
+    def factor_complex(self, M, J, alpha: complex = 1.0, beta: complex = 1.0, *, force_check: bool = False):
         """Assemble and factorize complex128 ``W = alpha * M + beta * J``."""
-        W = self.build_complex(M, J, alpha=alpha, beta=beta)
-        return lu_decomposition(W, backend=self.backend, cache=self.cache)
+        a = complex(alpha)
+        prev = self._last_alpha_complex
+        ratio_jump = False
+        if prev is not None:
+            ap = abs(prev)
+            aa = abs(a)
+            ratio_jump = (ap == 0.0 and aa != 0.0) or (ap > 0.0 and (aa / ap > 5.0 or aa / ap < 0.2))
+        self._last_alpha_complex = a
+        W = self.build_complex(M, J, alpha=a, beta=beta)
+        return lu_decomposition(
+            W, backend=self.backend, cache=self.cache,
+            use_refactor=self._use_refactor, force_check=(force_check or ratio_jump),
+        )

@@ -201,13 +201,16 @@ def PE(dae: nDAE,
 
     # --- held algebraic Jacobian factorization (VDHN) --------------------
     alg_state = {'lu': None}
+    alg_cache = KLUCache()
+    linsolver_backend = getattr(opt, 'linsolver', None)
 
     def refresh_alg_lu(t, y):
         J = dae.J(t, y, dae.p)
         stats.nJeval += 1
         J = (J if issparse(J) else csc_matrix(J)).tocsc()
         Jaa = J[alg_eqn_rows][:, alg_var_cols].tocsc()
-        alg_state['lu'] = lu_decomposition(Jaa)
+        alg_state['lu'] = None
+        alg_state['lu'] = lu_decomposition(Jaa, backend=linsolver_backend, cache=alg_cache)
         stats.ndecomp += 1
 
     def solve_alg(t, y_with_diff_fixed):
