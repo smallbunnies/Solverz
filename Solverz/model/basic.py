@@ -25,6 +25,12 @@ class Model:
         self.alias_dict = dict()
         self.inter_dict: Dict[str, Intermediate] = dict()
 
+    def __setstate__(self, state):
+        """Restore pickled ``Model`` instances saved before ``inter_dict``."""
+        self.__dict__.update(state)
+        if 'inter_dict' not in self.__dict__:
+            self.inter_dict = {}
+
     def init_var(self, name):
         init_func = Eqn(f'init_func_{name}', self.var_dict[name].init)
         args = []

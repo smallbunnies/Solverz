@@ -65,6 +65,14 @@ class Equations:
         for eqn_ in eqn:
             self.add_eqn(eqn_)
 
+    def __setstate__(self, state):
+        """Restore pickled ``Equations`` instances saved before ``_intermediates`` or ``_kernels``."""
+        self.__dict__.update(state)
+        if '_intermediates' not in self.__dict__:
+            self._intermediates = {}
+        if '_kernels' not in self.__dict__:
+            self._kernels = {}
+
     def add_eqn(self, eqn: Eqn):
         if eqn.name in self.EQNs.keys():
             raise ValueError(f"Equation {eqn.name} already defined!")
