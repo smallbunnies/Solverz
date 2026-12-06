@@ -34,7 +34,38 @@ jobs:
         uv pip install git+https://github.com/smallbunnies/myfunc.git@main
 
     - run: |
-        uv run pytest
+        uv run pytest -rs
+
+  built_in_tests_klu:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install SuiteSparse (libklu)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libsuitesparse-dev
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57
+      with:
+        enable-cache: true
+        python-version: "3.12"
+
+    - name: Install the project
+      run: |
+        uv venv
+        uv pip install -e .
+        uv pip install git+https://github.com/smallbunnies/myfunc.git@main
+
+    - name: Assert KLU backend capabilities
+      run: |
+        uv run python -c "from Solverz.solvers import klu_backend as k; caps = {n: getattr(k, n) for n in ('KLU_AVAILABLE', 'KLU_Z_AVAILABLE', 'KLU_REFACTOR_AVAILABLE', 'KLU_Z_REFACTOR_AVAILABLE', 'KLU_RCOND_AVAILABLE', 'KLU_Z_RCOND_AVAILABLE', 'KLU_RGROWTH_AVAILABLE', 'KLU_Z_RGROWTH_AVAILABLE')}; print('libklu:', k.libklu_path, caps); assert all(caps.values()), caps"
+
+    - name: Run tests with KLU enabled
+      run: |
+        uv run pytest -rs
 
   tests_in_museum:
     runs-on: ${{ matrix.os }}
@@ -162,6 +193,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs:
       - built_in_tests
+      - built_in_tests_klu
       - tests_in_museum
       - tests_in_cookbook
     runs-on: ubuntu-latest
