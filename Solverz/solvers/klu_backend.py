@@ -945,8 +945,7 @@ def _factor_with_cache(
         if cache._refactor_min_n is not None:
             eff_min_n = cache._refactor_min_n
         else:
-            ctx_min = _REFACTOR_MIN_N.get()
-            eff_min_n = REFACTOR_MIN_N if ctx_min is None else ctx_min
+            eff_min_n = refactor_min_n()
         eff_refactor = bool(_REFACTOR.get()) and shape[0] >= eff_min_n
 
     refac_avail = KLU_Z_REFACTOR_AVAILABLE if is_complex else KLU_REFACTOR_AVAILABLE
@@ -1468,82 +1467,6 @@ class klu_decomposition:
                     fn(byref(p), self._common_addr)
                 except Exception:
                     pass
-
-
-# --------------------------------------------------------------------------- #
-# LinearSolverBackend adapter & default 'klu' registration
-# --------------------------------------------------------------------------- #
-class KLUBackend:
-    """SuiteSparse KLU sparse-LU backend implementing :class:`LinearSolverBackend`."""
-
-    name = "klu"
-    preferred_format = "csc"
-    _lae_mod = None
-
-    def is_available(self) -> bool:
-        if not KLU_AVAILABLE:
-            return False
-        lae = self._lae_mod
-        return True if lae is None else bool(getattr(lae, "KLU_AVAILABLE", True))
-
-    @property
-    def supports_complex(self) -> bool:
-        if not KLU_Z_AVAILABLE:
-            return False
-        lae = self._lae_mod
-        return True if lae is None else bool(getattr(lae, "KLU_Z_AVAILABLE", True))
-
-    @property
-    def supports_refactor(self) -> bool:
-        return bool(KLU_REFACTOR_AVAILABLE)
-
-    def create_cache(self, **opts) -> LinearSolverCache:
-        return LinearSolverCache(**opts)
-
-    def init_cache_state(self, cache: LinearSolverCache) -> _KLUCacheState:
-        state = cache._backend_states.get("klu")
-        if state is None:
-            state = _KLUCacheState(cache._max_pool)
-            cache._backend_states["klu"] = state
-        return state
-
-    def seed_cache(self, target_cache: LinearSolverCache, shared_cache: LinearSolverCache, n: int) -> None:
-        sym = shared_cache.symbolic
-        if (sym is not None and not sym._matched
-                and not (_MATCHING and n >= MATCHING_MIN_N)):
-            target_cache.symbolic = sym
-
-    def publish_cache(self, source_cache: LinearSolverCache, shared_cache: LinearSolverCache, factor) -> None:
-        if isinstance(factor, (klu_decomposition, klu_z_decomposition)):
-            sym = factor.symbolic
-            if sym is not None and not sym._matched:
-                shared_cache.symbolic = sym
-
-    def factor(
-        self,
-        A,
-        cache: LinearSolverCache = None,
-        *,
-        use_refactor=None,
-        force_check: bool = False,
-        tol=None,
-        matching=None,
-    ):
-        is_complex = A.data.dtype.kind == "c"
-        if is_complex and not self.supports_complex:
-            raise NotImplementedError("libklu complex (klu_z_*) not available")
-        if cache is not None:
-            return _factor_with_cache(
-                A, cache, is_complex=is_complex, tol=tol, matching=matching,
-                use_refactor=use_refactor, force_check=force_check,
-            )
-        if is_complex:
-            return klu_z_decomposition(A, tol=tol, matching=matching)
-        return klu_decomposition(A, tol=tol, matching=matching)
-
-
-_KLU_BACKEND = KLUBackend()
-register_linsolver(_KLU_BACKEND, overwrite=True)
 
 
 class klu_z_decomposition:

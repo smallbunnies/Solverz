@@ -929,9 +929,147 @@ def test_edge_cases_solve_failure_fallback_real_only_radau_and_validation(temp_b
         CscToCsrMap((2, 2), np.array([0, 1], dtype=np.int32), np.array([0], dtype=np.int32))
     with pytest.raises(ValueError):
         CscToCsrMap((2, 2), np.array([0, 1, 1], dtype=np.int32), np.array([5], dtype=np.int32))
+    with pytest.raises(ValueError, match="indptr\\[0\\]"):
+        CscToCsrMap((2, 1), np.array([1, 3], dtype=np.int32), np.array([0, 1, 0], dtype=np.int32))
+    with pytest.raises(ValueError, match="non-decreasing"):
+        CscToCsrMap((2, 2), np.array([0, 2, 1], dtype=np.int32), np.array([0, 1], dtype=np.int32))
     with pytest.raises(ValueError):
         CSCPattern((2, 2), -1, np.array([0, 0, 0], dtype=np.int32), np.array([], dtype=np.int32))
     cmap = CscToCsrMap(A.shape, A.indptr, A.indices)
     with pytest.raises(ValueError):
         cmap.values(np.zeros(1))
+
+
+def test_audit_regressions_refactor_sync_matching_bounds_cache_state_and_pencil(temp_backend):
+    import Solverz.solvers.klu_backend as kb
+    from Solverz.solvers.linalg_backend import refactor_enabled, refactor_min_n, set_default_refactor
+
+    # 1. Single KLUBackend registration
+    assert get_linsolver_backend("klu") is kb._KLU_BACKEND
+
+    # 2. set_default_refactor(True, min_n=17) keeps _factor_with_cache in sync with refactor_min_n()
+    if KLU_AVAILABLE and kb.KLU_REFACTOR_AVAILABLE:
+        orig_en = refactor_enabled()
+        orig_min = refactor_min_n()
+        try:
+            set_default_refactor(True, min_n=17)
+            c_sync = LinearSolverCache()
+            assert c_sync.refactor_min_n == 17 and kb.klu_refactor_min_n() == 17
+            A30, rng = _sample_csc(30, seed=60)
+            b30 = rng.standard_normal(30)
+            lae_solve(A30, b30, backend="klu", cache=c_sync)
+            lae_solve(A30, b30, backend="klu", cache=c_sync)
+            assert c_sync.stats.n_factor_real == 1 and c_sync.stats.n_refactor_real == 1
+        finally:
+            kb.set_klu_refactor(orig_en, min_n=orig_min)
+
+    # 3. RowMatching.apply_values & apply_rhs validate aliasing, shapes, writeability, and dtypes
+    A3 = sp.csc_array(
+        np.array([[1.0, 10.0, 0.0], [10.0, 1.0, 0.0], [0.0, 1.0, 10.0]], dtype=np.float64)
+    )
+    A3.sum_duplicates()
+    A3.sort_indices()
+    m3 = compute_row_matching(3, A3.indptr, A3.indices, A3.data)
+    assert m3.perm is not None and m3.gather is not None
+
+    # Aliasing (exact & overlapping view), wrong length, read-only, unsafe cast in apply_values
+    d_work = A3.data.copy()
+    with pytest.raises(ValueError, match="share memory"):
+        m3.apply_values(d_work, out=d_work)
+    big = np.concatenate([d_work, np.zeros(2)])
+    with pytest.raises(ValueError, match="share memory"):
+        m3.apply_values(big[:d_work.size], out=big[:d_work.size])
+    with pytest.raises(ValueError):
+        m3.apply_values(d_work[:2])
+    with pytest.raises(ValueError):
+        m3.apply_values(d_work, out=np.empty(d_work.size + 2))
+    ro_vals = np.empty_like(d_work)
+    ro_vals.flags.writeable = False
+    with pytest.raises(ValueError):
+        m3.apply_values(d_work, out=ro_vals)
+    with pytest.raises(TypeError, match="safely cast"):
+        m3.apply_values(d_work.astype(np.complex128), out=np.empty(d_work.size, dtype=np.float64))
+
+    # Aliasing, wrong length/shape, read-only, unsafe cast in apply_rhs (1D and 2D)
+    b3 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="share memory"):
+        m3.apply_rhs(b3, out=b3)
+    with pytest.raises(ValueError, match="leading dimension"):
+        m3.apply_rhs(np.ones(2))
+    with pytest.raises(ValueError):
+        m3.apply_rhs(b3, out=np.empty(5))
+    ro_b = np.empty(3, dtype=np.float64)
+    ro_b.flags.writeable = False
+    with pytest.raises(ValueError):
+        m3.apply_rhs(b3, out=ro_b)
+    with pytest.raises(TypeError, match="safely cast"):
+        m3.apply_rhs(b3.astype(np.complex128), out=np.empty(3, dtype=np.float64))
+    B32 = np.asfortranarray(np.ones((3, 2), dtype=np.float64))
+    with pytest.raises(ValueError):
+        m3.apply_rhs(B32, out=np.empty((4, 2), dtype=np.float64, order="F"))
+    ro_B = np.empty((3, 2), dtype=np.float64, order="F")
+    ro_B.flags.writeable = False
+    with pytest.raises(ValueError):
+        m3.apply_rhs(B32, out=ro_B)
+
+    # Identity/no-op matching still validates out shape and writeability
+    m_empty = RowMatching()
+    assert m_empty.apply_values(d_work, out=d_work) is d_work
+    with pytest.raises(ValueError):
+        m_empty.apply_values(d_work, out=ro_vals)
+    with pytest.raises(ValueError):
+        m_empty.apply_rhs(b3, out=ro_b)
+
+    # 4. LinearSolverCache.factor(A, tol=..., backend="klu") preserves tol and rejects non-KLU tol/matching
+    if KLU_AVAILABLE:
+        c_tol = LinearSolverCache()
+        dec_tol = c_tol.factor(A3, tol=0.25, backend="klu")
+        assert dec_tol._common.tol == 0.25
+        dec_tol_up = c_tol.factor(A3, tol=0.5, backend="KLU")
+        assert dec_tol_up._common.tol == 0.5
+    with pytest.raises(TypeError, match="KLU-specific"):
+        LinearSolverCache().factor(A3, tol=0.25, backend="superlu")
+    with pytest.raises(TypeError, match="KLU-specific"):
+        LinearSolverCache().factor(A3, matching=False, backend="superlu")
+
+    # 5. cache.symbolic setter updates cache.pattern & clears stale matching; set_state clears replaced state
+    if KLU_AVAILABLE:
+        A_p1 = sp.csc_array(np.diag([2.0, 3.0]))
+        A_p2 = sp.csc_array(np.array([[2.0, 1.0], [1.0, 3.0]]))
+        c_sym = LinearSolverCache()
+        d1 = klu_decomposition(A_p1)
+        d2 = klu_decomposition(A_p2)
+        c_sym.symbolic = d1.symbolic
+        c_sym.get_row_matching(A_p1)
+        assert c_sym.pattern is d1.symbolic.pattern and c_sym.pattern.nnz == 2
+        assert c_sym._matching is not None
+        c_sym.symbolic = d2.symbolic
+        assert c_sym.pattern is d2.symbolic.pattern and c_sym.pattern.nnz == 4
+        assert c_sym._matching is None
+
+    c_st = LinearSolverCache()
+    st1 = _MockCSCState()
+    st2 = _MockCSCState()
+    c_st.set_state("slot", st1)
+    c_st.set_state("slot", st1)  # same object -> no redundant clear
+    assert st1.numeric_cleared == 0
+    c_st.set_state("slot", st2)  # replacing with new object clears old numeric handles
+    assert st1.numeric_cleared == 1 and c_st.get_state("slot") is st2
+
+    # 6. PencilCache(backend=None) invokes active backend's create_cache() under with linsolver(...)
+    created = []
+
+    class _TrackingCacheBackend(_MockCSCBackend):
+        def create_cache(self, **opts):
+            c = super().create_cache(**opts)
+            created.append((opts, c))
+            return c
+
+    temp_backend(_TrackingCacheBackend("track_be"))
+    with linsolver("track_be"):
+        pc = PencilCache()
+    assert len(created) == 1
+    assert created[0][1] is pc.cache
+    assert created[0][0]["rgrowth_check_every"] == 5
+
 

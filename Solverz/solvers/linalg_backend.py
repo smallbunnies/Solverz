@@ -231,7 +231,13 @@ class CscToCsrMap:
         self.shape = (m, n)
         if indptr.ndim != 1 or indptr.shape[0] != n + 1:
             raise ValueError(f"malformed CSC indptr: expected shape ({n + 1},), got {indptr.shape}")
-        csc_nnz = int(indptr[-1])
+        indptr_i = np.asarray(indptr, dtype=np.int64)
+        if int(indptr_i[0]) != 0:
+            raise ValueError(f"malformed CSC indptr: indptr[0] must be 0, got {int(indptr_i[0])}")
+        col_nnz = np.diff(indptr_i)
+        if col_nnz.size and int(col_nnz.min()) < 0:
+            raise ValueError("malformed CSC indptr: pointers must be non-decreasing")
+        csc_nnz = int(indptr_i[-1])
         if csc_nnz < 0:
             raise ValueError(f"malformed CSC indptr: negative nnz {csc_nnz}")
         if indices.ndim != 1 or indices.shape[0] < csc_nnz:
@@ -254,14 +260,13 @@ class CscToCsrMap:
             self.nnz = 0
             return
 
-        indptr_i = np.asarray(indptr, dtype=np.int64)
         rows = np.asarray(indices[:csc_nnz], dtype=idx_dtype)
         if int(rows.min()) < 0 or int(rows.max()) >= m:
             raise ValueError(f"CSC row indices out of bounds for {m} rows")
         # Entries in CSC appear in non-decreasing column order. A stable sort
         # by row index therefore orders entries by ascending row and ascending
         # column within each row, even when CSC columns are unsorted.
-        cols = np.repeat(np.arange(n, dtype=idx_dtype), np.diff(indptr_i))
+        cols = np.repeat(np.arange(n, dtype=idx_dtype), col_nnz)
         order = np.argsort(rows, kind="stable")
         rows_s = rows[order]
         cols_s = cols[order]
@@ -590,15 +595,35 @@ class RowMatching:
 
     def apply_values(self, data: np.ndarray, out: np.ndarray = None) -> np.ndarray:
         """Apply the matching value gather (zero-copy when ``gather is None``)."""
+        data = data if type(data) is np.ndarray else np.asarray(data)
+        if data.ndim != 1:
+            raise ValueError(f"data must be a 1D array, got shape {data.shape}")
         gather = self.gather
         if gather is None:
             if out is None:
                 return data
-            np.copyto(out, data)
+            if not (isinstance(out, np.ndarray) and out.shape == data.shape and out.flags.writeable):
+                raise ValueError(f"out must be a writeable ndarray of shape {data.shape}")
+            if not np.can_cast(data.dtype, out.dtype, casting="safe"):
+                raise TypeError(f"cannot safely cast data of dtype {data.dtype} into out dtype {out.dtype}")
+            if out is not data:
+                np.copyto(out, data)
             return out
         nnz = gather.shape[0]
+        if data.shape[0] < nnz:
+            raise ValueError(f"data length {data.shape[0]} is smaller than matching nnz {nnz}")
+        if data.shape[0] > nnz:
+            data = data[:nnz]
         if out is None:
             out = np.empty(nnz, dtype=data.dtype)
+        else:
+            if not (isinstance(out, np.ndarray) and out.ndim == 1
+                    and out.shape[0] == nnz and out.flags.writeable):
+                raise ValueError(f"out must be a writeable 1D ndarray of length {nnz}")
+            if not np.can_cast(data.dtype, out.dtype, casting="safe"):
+                raise TypeError(f"cannot safely cast data of dtype {data.dtype} into out dtype {out.dtype}")
+            if out is data or np.shares_memory(out, data):
+                raise ValueError("data and out must not share memory when row matching is active")
         if nnz == 0:
             return out
         g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
@@ -613,19 +638,33 @@ class RowMatching:
     def apply_rhs(self, b: np.ndarray, out: np.ndarray = None) -> np.ndarray:
         """Permute a 1D ``(n,)`` or 2D ``(n, nrhs)`` RHS vector by ``perm``."""
         b_arr = b if type(b) is np.ndarray else np.asarray(b)
+        if b_arr.ndim not in (1, 2):
+            raise ValueError(f"b must be 1D or 2D, got shape {b_arr.shape}")
         perm = self.perm
         if perm is None:
             if out is None:
                 return b_arr.copy()
+            if not (isinstance(out, np.ndarray) and out.shape == b_arr.shape and out.flags.writeable):
+                raise ValueError(f"out must be a writeable ndarray of shape {b_arr.shape}")
+            if not np.can_cast(b_arr.dtype, out.dtype, casting="safe"):
+                raise TypeError(f"cannot safely cast b of dtype {b_arr.dtype} into out dtype {out.dtype}")
             if b_arr is not out:
                 np.copyto(out, b_arr)
             return out
-        if b_arr.ndim == 1:
-            if out is None:
-                out = np.empty(b_arr.shape[0], dtype=b_arr.dtype)
-            elif out is b_arr or np.shares_memory(out, b_arr):
+        n = perm.shape[0]
+        if b_arr.shape[0] != n:
+            raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match permutation length {n}")
+        if out is None:
+            out = np.empty(b_arr.shape, dtype=b_arr.dtype, order="F" if b_arr.ndim == 2 else "C")
+        else:
+            if not (isinstance(out, np.ndarray) and out.shape == b_arr.shape and out.flags.writeable):
+                raise ValueError(f"out must be a writeable ndarray of shape {b_arr.shape}")
+            if not np.can_cast(b_arr.dtype, out.dtype, casting="safe"):
+                raise TypeError(f"cannot safely cast b of dtype {b_arr.dtype} into out dtype {out.dtype}")
+            if out is b_arr or np.shares_memory(out, b_arr):
                 raise ValueError("b and out must not share memory when row matching is active")
-            if b_arr.shape[0] == 0:
+        if b_arr.ndim == 1:
+            if n == 0:
                 return out
             g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
             if (g1d is not None and b_arr.dtype == out.dtype
@@ -634,21 +673,15 @@ class RowMatching:
             else:
                 out[:] = b_arr[perm]
             return out
-        if b_arr.ndim == 2:
-            if out is None:
-                out = np.empty(b_arr.shape, dtype=b_arr.dtype, order="F")
-            elif out is b_arr or np.shares_memory(out, b_arr):
-                raise ValueError("b and out must not share memory when row matching is active")
-            if b_arr.shape[0] == 0 or b_arr.shape[1] == 0:
-                return out
-            g2d = _GATHER_2D_F if _GATHER_LOADED else _load_gather_kernels()[1]
-            if (g2d is not None and out.flags.f_contiguous and b_arr.dtype == out.dtype
-                    and (b_arr.dtype == _FLOAT64_DTYPE or b_arr.dtype == _COMPLEX128_DTYPE)):
-                g2d(b_arr, perm, out)
-            else:
-                out[:] = b_arr[perm, :]
+        if n == 0 or b_arr.shape[1] == 0:
             return out
-        raise ValueError(f"b must be 1D or 2D, got shape {b_arr.shape}")
+        g2d = _GATHER_2D_F if _GATHER_LOADED else _load_gather_kernels()[1]
+        if (g2d is not None and out.flags.f_contiguous and b_arr.dtype == out.dtype
+                and (b_arr.dtype == _FLOAT64_DTYPE or b_arr.dtype == _COMPLEX128_DTYPE)):
+            g2d(b_arr, perm, out)
+        else:
+            out[:] = b_arr[perm, :]
+        return out
 
 
 _EMPTY_MATCHING = RowMatching()
@@ -1075,6 +1108,11 @@ class LinearSolverCache:
                 if callable(clr):
                     clr()
         else:
+            old = self._backend_states.get(name)
+            if old is not None and old is not state:
+                clr = getattr(old, "clear_numeric", None)
+                if callable(clr):
+                    clr()
             self._backend_states[name] = state
 
     def get_or_create_state(self, name: str, factory: Callable[[], Any]) -> Any:
@@ -1163,7 +1201,11 @@ class LinearSolverCache:
         force_check: bool = False,
     ):
         """Factorize sparse matrix ``A`` using this cache."""
-        if backend is None and (tol is not None or matching is not None):
+        if tol is not None or matching is not None:
+            if backend is not None and str(backend).strip().lower() != "klu":
+                raise TypeError(
+                    f"KLU-specific arguments 'tol'/'matching' are not supported for backend {backend!r}"
+                )
             return get_linsolver_backend("klu").factor(
                 A, cache=self, tol=tol, matching=matching,
                 use_refactor=use_refactor, force_check=force_check,
@@ -1205,8 +1247,9 @@ class LinearSolverCache:
             st = be.init_cache_state(self)
         st.symbolic = value
         pat = getattr(value, "pattern", None)
-        if isinstance(pat, CSCPattern) and self._pattern is None:
+        if isinstance(pat, CSCPattern) and self._pattern is not pat:
             self._pattern = pat
+            self._matching = None
 
     @property
     def _real_pool(self):

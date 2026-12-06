@@ -338,11 +338,8 @@ class PencilCache:
             # on rejections/jumps while keeping rcond_check_every=1, so periodic
             # O(nnz) rgrowth checks every 5 refactors avoid redundant scans.
             guard_kwargs.setdefault('rgrowth_check_every', 5)
-            if backend is not None:
-                be = get_linsolver_backend(resolve_backend(backend))
-                self.cache = be.create_cache(use_refactor=None, **guard_kwargs)
-            else:
-                self.cache = LinearSolverCache(use_refactor=None, **guard_kwargs)
+            be = get_linsolver_backend(resolve_backend(backend))
+            self.cache = be.create_cache(use_refactor=None, **guard_kwargs)
         else:
             if guard_kwargs:
                 raise ValueError(
