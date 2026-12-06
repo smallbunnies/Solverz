@@ -133,7 +133,7 @@ class BlockTriangularSolver:
     def _build_sub(a_data, spec):
         indptr, indices, gather, shape = spec
         mat = sps.csc_array(
-            (np.ascontiguousarray(a_data[gather], dtype=float), indices, indptr),
+            (np.ascontiguousarray(a_data[gather]), indices, indptr),
             shape=shape,
         )
         mat.has_canonical_format = True
@@ -235,11 +235,13 @@ class BlockTriangularSolver:
         """Solve ``A x = rhs``."""
         if self.mode != "block":
             return self.lu_full.solve(rhs)
-        rhs = np.asarray(rhs, dtype=float)
+        rhs = np.asarray(rhs)
+        if rhs.ndim == 0 or rhs.shape[0] != self.n:
+            raise ValueError(f"rhs leading dimension must be {self.n}, got shape {rhs.shape}")
         x2 = self.lu22.solve(rhs[self.R2])
         rhs3 = rhs[self.R3] - self._W32 @ x2
         x3 = self.lu33.solve(rhs3)
-        out = np.empty(self.n, dtype=float)
+        out = np.empty((self.n,) + rhs.shape[1:], dtype=np.result_type(x2, x3))
         out[self.C2] = x2
         out[self.C3] = x3
         return out
