@@ -174,19 +174,33 @@ def _is_hit(location, key):
 
 def _write(root, dirname, key, sources, auxiliary):
     """Write the module next to its fingerprint, atomically: into a temporary
-    directory first, moved into place when complete."""
+    directory first, moved into place when complete. An existing valid module
+    for ``key`` is never replaced, so concurrent cold builds keep the winner
+    and its Numba cache intact."""
     location = os.path.join(root, dirname)
     tmp_parent = tempfile.mkdtemp(prefix=dirname + '-', dir=root)
     try:
         init_code, module_code, dependency_code = sources
         create_python_module(dirname, init_code, module_code, dependency_code,
                              auxiliary, directory=tmp_parent)
-        with open(os.path.join(tmp_parent, dirname, _FINGERPRINT_FILE), 'w',
+        staged = os.path.join(tmp_parent, dirname)
+        with open(os.path.join(staged, _FINGERPRINT_FILE), 'w',
                   encoding='utf-8', newline='\n') as f:
             f.write(key + '\n')
-        if os.path.exists(location):
-            shutil.rmtree(location)
-        os.replace(os.path.join(tmp_parent, dirname), location)
+        try:
+            os.rename(staged, location)
+        except OSError:
+            if not _is_hit(location, key):
+                # Stale, incomplete, or prefix-colliding entry: move aside and publish once.
+                try:
+                    os.rename(location, os.path.join(tmp_parent, 'stale'))
+                except OSError:
+                    pass
+                try:
+                    os.rename(staged, location)
+                except OSError:
+                    if not _is_hit(location, key):
+                        raise
     finally:
         shutil.rmtree(tmp_parent, ignore_errors=True)
     return location

@@ -9,10 +9,13 @@ generated ``J_`` never rewrites those Jacobian entries.
 """
 import glob
 import inspect
+import multiprocessing as mp
 import os
+import queue
 import subprocess
 import sys
 import textwrap
+import time
 
 import numpy as np
 import pytest
@@ -20,7 +23,7 @@ import sympy as sp
 
 from Solverz import (Model, Var, Param, Ode, Eqn, LoopEqn, Idx, Mat_Mul, sin,
                      made_numerical, module_printer, backend, set_backend, get_backend)
-from Solverz.code_printer.build import module_name
+from Solverz.code_printer.build import _FINGERPRINT_FILE, _is_hit, _write, module_name
 
 
 def decay(k, x0=(1.0, 2.0)):
@@ -182,3 +185,108 @@ def test_module_names_are_identifiers():
     assert module_name('my model-2') == 'my_model_2'
     assert module_name('9 bus') == 'm_9_bus'
     assert module_name(None) == 'model'
+
+
+def _concurrent_build_worker(root, barrier, results, idx):
+    try:
+        import Solverz.code_printer.build as build
+        orig = build.create_python_module
+
+        def synchronized(*args, **kwargs):
+            orig(*args, **kwargs)
+            barrier.wait(timeout=30)
+
+        build.create_python_module = synchronized
+        m = Model()
+        m.x = Var('x', [2.0])
+        m.f = Eqn('f', m.x**2 - 1)
+        n = made_numerical(*m.create_instance(), backend='module', jit=False, directory=root)
+        val = n.F(np.array([2.0]), n.p).tolist()
+        results.put((idx, 'ok', val, os.path.dirname(n.module.__file__)))
+    except Exception as exc:
+        results.put((idx, 'failed', f'{type(exc).__name__}: {exc}', None))
+
+
+def test_concurrent_cold_builds_share_winner_without_deleting_it(tmp_path):
+    root = str(tmp_path)
+    n_workers = 6
+    ctx = mp.get_context('spawn')
+    barrier = ctx.Barrier(n_workers)
+    results = ctx.Queue()
+    procs = [ctx.Process(target=_concurrent_build_worker, args=(root, barrier, results, i))
+             for i in range(n_workers)]
+    for p in procs:
+        p.start()
+    observed = []
+    deadline = time.monotonic() + 60
+    try:
+        while len(observed) < n_workers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                observed.append(results.get(timeout=remaining))
+            except queue.Empty:
+                break
+    finally:
+        for p in procs:
+            p.join(timeout=2)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=2)
+
+    assert len(observed) == n_workers
+    failures = [r for r in observed if r[1] != 'ok']
+    assert not failures, f'concurrent cold builds failed: {failures}'
+    for _, _, val, _ in observed:
+        np.testing.assert_allclose(val, [3.0])
+
+    published = dirs(root)
+    assert len(published) == 1, f'expected one published module dir and no leftover temps, got {published}'
+    location = os.path.join(root, published[0])
+    assert {r[3] for r in observed} == {location}
+
+    before = stamps(location)
+    m = Model()
+    m.x = Var('x', [2.0])
+    m.f = Eqn('f', m.x**2 - 1)
+    warm = made_numerical(*m.create_instance(), backend='module', jit=False, directory=root)
+    np.testing.assert_allclose(warm.F(np.array([2.0]), warm.p), [3.0])
+    assert stamps(location) == before, 'warm reuse after concurrent cold build must not rewrite files'
+
+
+def test_write_keeps_existing_valid_module_and_replaces_stale_entry(tmp_path):
+    valid_root = str(tmp_path / 'valid')
+    a = made_numerical(*decay(0.5), backend='module', jit=False, directory=valid_root)
+    location = os.path.dirname(a.module.__file__)
+    dirname = os.path.basename(location)
+    with open(os.path.join(location, _FINGERPRINT_FILE), encoding='utf-8') as f:
+        key = f.read().strip()
+
+    marker = os.path.join(location, '.winner')
+    with open(marker, 'w', encoding='utf-8') as f:
+        f.write('keep\n')
+    before = stamps(location)
+
+    # Simulate a racing writer whose _is_hit check missed before the winner published.
+    out = _write(valid_root, dirname, key, ('', '', ''), {})
+    assert out == location
+    assert os.path.exists(marker), 'an already-published valid module must never be deleted or replaced'
+    assert stamps(location) == before
+    assert dirs(valid_root) == [dirname]
+
+    # A stale / corrupt directory at location (wrong fingerprint) is replaced cleanly.
+    stale_root = str(tmp_path / 'stale')
+    stale_loc = os.path.join(stale_root, dirname)
+    os.makedirs(stale_loc)
+    with open(os.path.join(stale_loc, _FINGERPRINT_FILE), 'w', encoding='utf-8') as f:
+        f.write('stale-fingerprint\n')
+    with open(os.path.join(stale_loc, 'junk.txt'), 'w', encoding='utf-8') as f:
+        f.write('old\n')
+
+    b = made_numerical(*decay(0.5), backend='module', jit=False, directory=stale_root)
+    assert _is_hit(stale_loc, key)
+    assert not os.path.exists(os.path.join(stale_loc, 'junk.txt'))
+    assert dirs(stale_root) == [dirname]
+    y = np.array([1.0, 2.0])
+    np.testing.assert_allclose(b.F(0.0, y, b.p), -0.5 * y + np.sin(y))
