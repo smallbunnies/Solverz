@@ -34,7 +34,42 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-__all__ = ["max_product_matching"]
+__all__ = [
+    "max_product_matching",
+    "gather_1d",
+    "gather_2d_f",
+    "is_strictly_sorted_csc",
+]
+
+
+@njit(cache=True)
+def gather_1d(src, idx, dst):
+    """Zero-allocation 1D gather ``dst[i] = src[idx[i]]`` (real or complex)."""
+    n = idx.shape[0]
+    for i in range(n):
+        dst[i] = src[idx[i]]
+
+
+@njit(cache=True)
+def gather_2d_f(src, idx, dst):
+    """Zero-allocation 2D gather ``dst[i, j] = src[idx[i], j]`` into F-order ``dst``."""
+    n = idx.shape[0]
+    nrhs = dst.shape[1]
+    for j in range(nrhs):
+        for i in range(n):
+            dst[i, j] = src[idx[i], j]
+
+
+@njit(cache=True)
+def is_strictly_sorted_csc(n, indptr, indices):
+    """Return True iff every CSC column has strictly ascending row indices."""
+    for j in range(n):
+        start = indptr[j]
+        end = indptr[j + 1]
+        for k in range(start + 1, end):
+            if indices[k] <= indices[k - 1]:
+                return False
+    return True
 
 _INF = np.inf
 

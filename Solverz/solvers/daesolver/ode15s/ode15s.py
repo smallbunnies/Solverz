@@ -1,7 +1,14 @@
 import warnings
 
 import numpy as np
+from scipy.sparse import csc_array
 from Solverz.solvers.daesolver.utilities import *
+from Solverz.solvers.pencil import (
+    _UnionPattern,
+    _assemble_w,
+    _csc_float64,
+    _freeze_csc_indices,
+)
 from .ntrp15s import ntrp15s
 
 
@@ -139,9 +146,42 @@ def ode15s(dae: nDAE,
     dt = absh
 
     M = dae.M
+    M_ro = _freeze_csc_indices(M) if _csc_float64(M, vsize) else M
     p = dae.p
     linsolver_backend = getattr(opt, 'linsolver', None)
-    klu_cache = KLUCache()
+    klu_cache = KLUCache(rgrowth_check_every=5)
+    miter_pat = None
+    last_hinvGak = None
+
+    def _build_miter(dfdy_cur, hinvGak_cur):
+        nonlocal miter_pat
+        M_cur = M_ro if dae.M is M else dae.M
+        if _csc_float64(M_cur, vsize) and _csc_float64(dfdy_cur, vsize):
+            pat = miter_pat
+            if pat is None or not (pat.m.holds(M_cur) and pat.j.holds(dfdy_cur)):
+                pat = miter_pat = _UnionPattern(M_cur, dfdy_cur, vsize)
+            w = np.empty(pat.indices.shape[0], dtype=np.float64)
+            rs = np.empty(vsize, dtype=np.float64)
+            _assemble_w(pat.m_slot, M_cur.data, pat.j_slot, dfdy_cur.data,
+                        float(hinvGak_cur), pat.indices, pat.j_dup, pat.j_sum, w, rs)
+            Miter_cur = csc_array((w, pat.indices, pat.indptr), shape=(vsize, vsize))
+            Miter_cur.has_canonical_format = True
+            return Miter_cur, rs
+        Miter_cur = M_cur - hinvGak_cur * dfdy_cur
+        rs = RowScale(Miter_cur)
+        Miter_cur = diags_array(rs, format='csc') @ Miter_cur
+        return Miter_cur, rs
+
+    def _need_force_check(hinvGak_cur, explicit_force=False):
+        nonlocal last_hinvGak
+        cur = abs(float(hinvGak_cur))
+        prev = last_hinvGak
+        ratio_jump = False
+        if prev is not None:
+            ratio_jump = (prev == 0.0 and cur != 0.0) or (prev > 0.0 and (cur / prev > 5.0 or cur / prev < 0.2))
+        last_hinvGak = cur
+        return explicit_force or ratio_jump
+
     done = False
 
     k = 1
@@ -169,12 +209,12 @@ def ode15s(dae: nDAE,
     else:
         dfdy = dae.J(t, y0, p)
     stats.nJeval += 1
-    Miter = dae.M - hinvGak * dfdy
+    Miter, rscale = _build_miter(dfdy, hinvGak)
 
-    rscale = RowScale(Miter)
-    Miter = diags_array(rscale, format='csc') @ Miter
-
-    lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache)
+    lu = lu_decomposition(
+        Miter, backend=linsolver_backend, cache=klu_cache,
+        force_check=_need_force_check(hinvGak),
+    )
     stats.ndecomp += 1
     havrate = False
 
@@ -206,14 +246,13 @@ def ode15s(dae: nDAE,
 
             hinvGak = dt * invGa[k - 1]
             nconhk = 0
-            Miter = dae.M - hinvGak * dfdy
-
-            # Row scaling
-            rscale = RowScale(Miter)
-            Miter = diags_array(rscale, format='csc') @ Miter
+            Miter, rscale = _build_miter(dfdy, hinvGak)
 
             lu = None
-            lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache)
+            lu = lu_decomposition(
+                Miter, backend=linsolver_backend, cache=klu_cache,
+                force_check=_need_force_check(hinvGak),
+            )
             stats.ndecomp = stats.ndecomp + 1
             havrate = False
 
@@ -344,13 +383,13 @@ def ode15s(dae: nDAE,
 
                         hinvGak = dt * invGa[k - 1]
                         nconhk = 0
-                    Miter = dae.M - hinvGak * dfdy
-
-                    rscale = RowScale(Miter)
-                    Miter = diags_array(rscale, format='csc') @ Miter
+                    Miter, rscale = _build_miter(dfdy, hinvGak)
 
                     lu = None
-                    lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache, force_check=True)
+                    lu = lu_decomposition(
+                        Miter, backend=linsolver_backend, cache=klu_cache,
+                        force_check=_need_force_check(hinvGak, explicit_force=True),
+                    )
                     stats.ndecomp += 1
                     havrate = False
 
@@ -412,13 +451,13 @@ def ode15s(dae: nDAE,
 
                 hinvGak = dt * invGa[k - 1]
                 nconhk = 0
-                Miter = dae.M - hinvGak * dfdy
-
-                rscale = RowScale(Miter)
-                Miter = diags_array(rscale, format='csc') @ Miter
+                Miter, rscale = _build_miter(dfdy, hinvGak)
 
                 lu = None
-                lu = lu_decomposition(Miter, backend=linsolver_backend, cache=klu_cache, force_check=True)
+                lu = lu_decomposition(
+                    Miter, backend=linsolver_backend, cache=klu_cache,
+                    force_check=_need_force_check(hinvGak, explicit_force=True),
+                )
                 stats.ndecomp += 1
                 havrate = False
 

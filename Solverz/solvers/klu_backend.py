@@ -64,7 +64,7 @@ import math
 import os
 import weakref
 from ctypes import (
-    Structure, POINTER, byref,
+    Structure, POINTER, addressof, byref,
     c_double, c_int, c_int32, c_size_t, c_void_p,
 )
 
@@ -255,46 +255,63 @@ KLU_REFACTOR_AVAILABLE = False
 KLU_RCOND_AVAILABLE = False
 KLU_RGROWTH_AVAILABLE = False
 
+_c_klu_defaults = None
+_c_klu_analyze = None
+_c_klu_factor = None
+_c_klu_refactor = None
+_c_klu_solve = None
+_c_klu_rcond = None
+_c_klu_rgrowth = None
+_c_klu_free_symbolic = None
+_c_klu_free_numeric = None
+
 if KLU_AVAILABLE:
-    _lib.klu_defaults.argtypes = [POINTER(_kluCommon)]
+    _lib.klu_defaults.argtypes = [c_void_p]
     _lib.klu_defaults.restype = c_int
-    _lib.klu_analyze.argtypes = [c_int32, POINTER(c_int32), POINTER(c_int32), POINTER(_kluCommon)]
+    _lib.klu_analyze.argtypes = [c_int32, c_void_p, c_void_p, c_void_p]
     _lib.klu_analyze.restype = c_void_p
-    _lib.klu_factor.argtypes = [POINTER(c_int32), POINTER(c_int32), POINTER(c_double), c_void_p, POINTER(_kluCommon)]
+    _lib.klu_factor.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p]
     _lib.klu_factor.restype = c_void_p
-    _lib.klu_solve.argtypes = [c_void_p, c_void_p, c_int32, c_int32, POINTER(c_double), POINTER(_kluCommon)]
+    _lib.klu_solve.argtypes = [c_void_p, c_void_p, c_int32, c_int32, c_void_p, c_void_p]
     _lib.klu_solve.restype = c_int
-    _lib.klu_free_symbolic.argtypes = [POINTER(c_void_p), POINTER(_kluCommon)]
+    _lib.klu_free_symbolic.argtypes = [c_void_p, c_void_p]
     _lib.klu_free_symbolic.restype = c_int
-    _lib.klu_free_numeric.argtypes = [POINTER(c_void_p), POINTER(_kluCommon)]
+    _lib.klu_free_numeric.argtypes = [c_void_p, c_void_p]
     _lib.klu_free_numeric.restype = c_int
 
     # Validate the struct layout once: klu_defaults must return KLU's documented
     # defaults. A mismatch means our ABI mirror is wrong for this build -> disable.
     _c = _kluCommon()
-    _lib.klu_defaults(byref(_c))
+    _lib.klu_defaults(addressof(_c))
     if not (_c.tol == 0.001 and _c.btf == 1 and _c.ordering == 0 and _c.scale == 2):
         KLU_AVAILABLE = False
     else:
         _DEFAULT_COMMON = _c
         _DEFAULT_KLU_TOL = float(_c.tol)
+        _c_klu_defaults = _lib.klu_defaults
+        _c_klu_analyze = _lib.klu_analyze
+        _c_klu_factor = _lib.klu_factor
+        _c_klu_solve = _lib.klu_solve
+        _c_klu_free_symbolic = _lib.klu_free_symbolic
+        _c_klu_free_numeric = _lib.klu_free_numeric
         if hasattr(_lib, "klu_refactor"):
             _lib.klu_refactor.argtypes = [
-                POINTER(c_int32), POINTER(c_int32), POINTER(c_double),
-                c_void_p, c_void_p, POINTER(_kluCommon),
+                c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
             ]
             _lib.klu_refactor.restype = c_int
+            _c_klu_refactor = _lib.klu_refactor
             KLU_REFACTOR_AVAILABLE = True
         if hasattr(_lib, "klu_rcond"):
-            _lib.klu_rcond.argtypes = [c_void_p, c_void_p, POINTER(_kluCommon)]
+            _lib.klu_rcond.argtypes = [c_void_p, c_void_p, c_void_p]
             _lib.klu_rcond.restype = c_int
+            _c_klu_rcond = _lib.klu_rcond
             KLU_RCOND_AVAILABLE = True
         if hasattr(_lib, "klu_rgrowth"):
             _lib.klu_rgrowth.argtypes = [
-                POINTER(c_int32), POINTER(c_int32), POINTER(c_double),
-                c_void_p, c_void_p, POINTER(_kluCommon),
+                c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
             ]
             _lib.klu_rgrowth.restype = c_int
+            _c_klu_rgrowth = _lib.klu_rgrowth
             KLU_RGROWTH_AVAILABLE = True
 
 KLU_Z_AVAILABLE = False
@@ -302,50 +319,84 @@ KLU_Z_REFACTOR_AVAILABLE = False
 KLU_Z_RCOND_AVAILABLE = False
 KLU_Z_RGROWTH_AVAILABLE = False
 
+_c_klu_z_factor = None
+_c_klu_z_refactor = None
+_c_klu_z_solve = None
+_c_klu_z_rcond = None
+_c_klu_z_rgrowth = None
+_c_klu_z_free_numeric = None
+
 if (KLU_AVAILABLE and hasattr(_lib, "klu_z_factor")
         and hasattr(_lib, "klu_z_solve") and hasattr(_lib, "klu_z_free_numeric")):
     try:
-        _lib.klu_z_factor.argtypes = [
-            POINTER(c_int32), POINTER(c_int32), POINTER(c_double), c_void_p, POINTER(_kluCommon),
-        ]
+        _lib.klu_z_factor.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p]
         _lib.klu_z_factor.restype = c_void_p
-        _lib.klu_z_solve.argtypes = [
-            c_void_p, c_void_p, c_int32, c_int32, POINTER(c_double), POINTER(_kluCommon),
-        ]
+        _lib.klu_z_solve.argtypes = [c_void_p, c_void_p, c_int32, c_int32, c_void_p, c_void_p]
         _lib.klu_z_solve.restype = c_int
-        _lib.klu_z_free_numeric.argtypes = [POINTER(c_void_p), POINTER(_kluCommon)]
+        _lib.klu_z_free_numeric.argtypes = [c_void_p, c_void_p]
         _lib.klu_z_free_numeric.restype = c_int
+        _c_klu_z_factor = _lib.klu_z_factor
+        _c_klu_z_solve = _lib.klu_z_solve
+        _c_klu_z_free_numeric = _lib.klu_z_free_numeric
         KLU_Z_AVAILABLE = True
         if hasattr(_lib, "klu_z_refactor"):
             _lib.klu_z_refactor.argtypes = [
-                POINTER(c_int32), POINTER(c_int32), POINTER(c_double),
-                c_void_p, c_void_p, POINTER(_kluCommon),
+                c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
             ]
             _lib.klu_z_refactor.restype = c_int
+            _c_klu_z_refactor = _lib.klu_z_refactor
             KLU_Z_REFACTOR_AVAILABLE = True
         if hasattr(_lib, "klu_z_rcond"):
-            _lib.klu_z_rcond.argtypes = [c_void_p, c_void_p, POINTER(_kluCommon)]
+            _lib.klu_z_rcond.argtypes = [c_void_p, c_void_p, c_void_p]
             _lib.klu_z_rcond.restype = c_int
+            _c_klu_z_rcond = _lib.klu_z_rcond
             KLU_Z_RCOND_AVAILABLE = True
         if hasattr(_lib, "klu_z_rgrowth"):
             _lib.klu_z_rgrowth.argtypes = [
-                POINTER(c_int32), POINTER(c_int32), POINTER(c_double),
-                c_void_p, c_void_p, POINTER(_kluCommon),
+                c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p,
             ]
             _lib.klu_z_rgrowth.restype = c_int
+            _c_klu_z_rgrowth = _lib.klu_z_rgrowth
             KLU_Z_RGROWTH_AVAILABLE = True
     except Exception:
         KLU_Z_AVAILABLE = False
         KLU_Z_REFACTOR_AVAILABLE = False
         KLU_Z_RCOND_AVAILABLE = False
         KLU_Z_RGROWTH_AVAILABLE = False
+        _c_klu_z_factor = None
+        _c_klu_z_refactor = None
+        _c_klu_z_solve = None
+        _c_klu_z_rcond = None
+        _c_klu_z_rgrowth = None
+        _c_klu_z_free_numeric = None
+
+
+# Lazily imported zero-allocation Numba gather kernels (loaded only when row
+# matching is active so ``import Solverz`` never pays Numba import overhead).
+_GATHER_LOADED = False
+_GATHER_1D = None
+_GATHER_2D_F = None
+
+
+def _load_gather_kernels():
+    global _GATHER_LOADED, _GATHER_1D, _GATHER_2D_F
+    if not _GATHER_LOADED:
+        _GATHER_LOADED = True
+        try:
+            from Solverz.solvers.matching import gather_1d, gather_2d_f
+            _GATHER_1D = gather_1d
+            _GATHER_2D_F = gather_2d_f
+        except Exception:
+            _GATHER_1D = None
+            _GATHER_2D_F = None
+    return _GATHER_1D, _GATHER_2D_F
 
 
 def _fresh_common():
     if _DEFAULT_COMMON is not None:
         return _kluCommon.from_buffer_copy(_DEFAULT_COMMON)
     c = _kluCommon()
-    _lib.klu_defaults(byref(c))
+    _c_klu_defaults(addressof(c))
     return c
 
 
@@ -494,6 +545,9 @@ class KLUSymbolic:
         "indptr",
         "indices",
         "_common",
+        "_common_addr",
+        "_btf",
+        "_matched",
         "perm",
         "indices_p",
         "gather",
@@ -525,6 +579,7 @@ class KLUSymbolic:
         _ro_indices_owner=None,
         _Ap_ptr=None,
         _Ai_ptr=None,
+        _matched: bool = False,
     ):
         self.ptr = ptr
         self.shape = shape
@@ -540,6 +595,9 @@ class KLUSymbolic:
         self.indptr = indptr_c
         self.indices = indices_c
         self._common = common
+        self._common_addr = addressof(common)
+        self._btf = int(common.btf)
+        self._matched = bool(_matched) or (perm is not None)
         self.perm = perm
         if indices_p is not None:
             indices_pc = (
@@ -551,12 +609,12 @@ class KLUSymbolic:
         else:
             self.indices_p = None
         self.gather = gather
-        self._Ap_ptr = _Ap_ptr if _Ap_ptr is not None else self.indptr.ctypes.data_as(_P_INT32)
+        self._Ap_ptr = _Ap_ptr if _Ap_ptr is not None else int(self.indptr.ctypes.data)
         if _Ai_ptr is not None:
             self._Ai_ptr = _Ai_ptr
         else:
             ai_arr = self.indices_p if self.indices_p is not None else self.indices
-            self._Ai_ptr = ai_arr.ctypes.data_as(_P_INT32)
+            self._Ai_ptr = int(ai_arr.ctypes.data)
         if ro_indptr is not None and ro_indices is not None:
             if _ro_indptr_owner is not None and _ro_indices_owner is not None:
                 ok_p, owner_p = True, _ro_indptr_owner
@@ -607,10 +665,10 @@ class KLUSymbolic:
 
     def __del__(self):
         ptr = getattr(self, "ptr", None)
-        if ptr and KLU_AVAILABLE and _lib is not None:
+        if ptr and KLU_AVAILABLE and _c_klu_free_symbolic is not None and c_void_p is not None and byref is not None:
             p = c_void_p(ptr)
             try:
-                _lib.klu_free_symbolic(byref(p), byref(self._common))
+                _c_klu_free_symbolic(byref(p), self._common_addr)
             except Exception:
                 pass
             self.ptr = None
@@ -627,13 +685,14 @@ class _KLUNumericHandle:
     :class:`klu_z_decomposition` from idle handles pooled in :class:`KLUCache`.
     """
 
-    __slots__ = ("ptr", "is_complex", "_common", "symbolic", "tol", "epoch", "cacheable")
+    __slots__ = ("ptr", "is_complex", "_common", "_common_addr", "symbolic", "tol", "epoch", "cacheable")
 
     def __init__(self, ptr, is_complex: bool, common: _kluCommon, symbolic: KLUSymbolic,
-                 tol: float, epoch: int, cacheable: bool = True):
+                 tol: float, epoch: int, cacheable: bool = True, common_addr: int = 0):
         self.ptr = ptr
         self.is_complex = bool(is_complex)
         self._common = common
+        self._common_addr = common_addr if common_addr else addressof(common)
         self.symbolic = symbolic
         self.tol = float(tol)
         self.epoch = int(epoch)
@@ -644,12 +703,11 @@ class _KLUNumericHandle:
         if ptr:
             self.ptr = None
             self.symbolic = None
-            lib = _lib
-            if lib is not None and c_void_p is not None and byref is not None:
+            fn = _c_klu_z_free_numeric if self.is_complex else _c_klu_free_numeric
+            if fn is not None and c_void_p is not None and byref is not None:
                 p = c_void_p(ptr)
-                fn = lib.klu_z_free_numeric if self.is_complex else lib.klu_free_numeric
                 try:
-                    fn(byref(p), byref(self._common))
+                    fn(byref(p), self._common_addr)
                 except Exception:
                     pass
 
@@ -809,6 +867,8 @@ class KLUCache:
         "_max_pool",
         "_real_pool",
         "_complex_pool",
+        "_real_gather_buf",
+        "_complex_gather_buf",
         "_real_epoch",
         "_complex_epoch",
         "_real_since_rcond",
@@ -844,6 +904,8 @@ class KLUCache:
         self._max_pool = max(1, int(max_pool))
         self._real_pool: list[_KLUNumericHandle] = []
         self._complex_pool: list[_KLUNumericHandle] = []
+        self._real_gather_buf: np.ndarray | None = None
+        self._complex_gather_buf: np.ndarray | None = None
         self._real_epoch = 0
         self._complex_epoch = 0
         self._real_since_rcond = 0
@@ -889,6 +951,19 @@ class KLUCache:
         while pool:
             pool.pop().free()
 
+    def _get_gather_buf(self, nnz: int, is_complex: bool) -> np.ndarray:
+        if is_complex:
+            buf = self._complex_gather_buf
+            if buf is None or buf.shape[0] != nnz:
+                buf = np.empty(nnz, dtype=_COMPLEX128_DTYPE)
+                self._complex_gather_buf = buf
+            return buf
+        buf = self._real_gather_buf
+        if buf is None or buf.shape[0] != nnz:
+            buf = np.empty(nnz, dtype=_FLOAT64_DTYPE)
+            self._real_gather_buf = buf
+        return buf
+
     def clear_numeric(self) -> None:
         """Free all pooled ``klu_numeric*`` handles and invalidate in-flight epochs.
 
@@ -906,12 +981,14 @@ class KLUCache:
         preserved, matching the integrator modification-protocol contract.
         """
         self.clear_numeric()
+        self._real_gather_buf = None
+        self._complex_gather_buf = None
         self._real_verify_rgrowth = False
         self._complex_verify_rgrowth = False
         self.superlu = None
         sym = self.symbolic
         if sym is not None:
-            if not keep_unmatched_symbolic or sym.perm is not None:
+            if not keep_unmatched_symbolic or sym._matched:
                 self.symbolic = None
 
     def _acquire_numeric(self, sym: KLUSymbolic, is_complex: bool, req_tol: float):
@@ -1002,12 +1079,11 @@ def _as_int32_csc(A):
         indices = indices[:nnz]
     if indices.dtype != _INT32_DTYPE or not indices.flags.c_contiguous:
         indices = np.ascontiguousarray(indices, dtype=_INT32_DTYPE)
-    orig_data = data
     if data.shape[0] > nnz:
         data = data[:nnz]
     if data.dtype != _FLOAT64_DTYPE or not data.flags.c_contiguous:
         data = np.ascontiguousarray(data, dtype=_FLOAT64_DTYPE)
-    return shape, nnz, indptr, indices, data, orig_data
+    return shape, nnz, indptr, indices, data
 
 
 def _as_int32_csc_complex(A):
@@ -1037,31 +1113,40 @@ def _as_int32_csc_complex(A):
         indices = indices[:nnz]
     if indices.dtype != _INT32_DTYPE or not indices.flags.c_contiguous:
         indices = np.ascontiguousarray(indices, dtype=_INT32_DTYPE)
-    orig_data = data
     if data.shape[0] > nnz:
         data = data[:nnz]
     if data.dtype != _COMPLEX128_DTYPE or not data.flags.c_contiguous:
         data = np.ascontiguousarray(data, dtype=_COMPLEX128_DTYPE)
-    return shape, nnz, indptr, indices, data, orig_data
+    return shape, nnz, indptr, indices, data
 
 
 def _row_matching(n, indptr, indices, data):
     """Maximum-product row permutation of the CSC matrix and the arrays that
     apply it to the pattern once and to the data at every factorization.
 
-    Returns ``(perm, indices_p, gather)`` or ``(None, None, None)`` when the
-    matching is unavailable. ``A[perm]`` has the matched entries on its
-    diagonal; ``gather`` reorders the entries of ``A.data`` so that
-    ``(data[gather], indices_p, indptr)`` is the CSC form of ``A[perm]`` with
-    sorted row indices, which ``klu_analyze`` and ``klu_factor`` expect.
+    Returns ``(perm, indices_p, gather, disable_btf)``. When the matching is
+    unavailable, returns ``(None, None, None, False)``. When the optimal
+    matching is the identity permutation, short-circuits to
+    ``(None, None, None, disable_btf)`` so factor/refactor skips value
+    gathering and solve skips RHS permutation:
+    - If every CSC column has strictly ascending row indices, SuiteSparse
+      ``btf_maxtrans`` Phase 1 is guaranteed by induction on column ``j`` to
+      select the identity transversal ``j -> j``, so ``disable_btf`` is
+      ``False`` (preserving both the optimal diagonal and BTF decomposition).
+    - If columns are unsorted, ``disable_btf`` is ``True`` so ``btf_maxtrans``
+      cannot pick a smaller off-diagonal entry appearing ahead of ``(j, j)``.
     """
     try:
-        from Solverz.solvers.matching import max_product_matching
+        from Solverz.solvers.matching import is_strictly_sorted_csc, max_product_matching
+        _load_gather_kernels()
         perm = max_product_matching(indptr, indices, data, n)
     except Exception:
-        return None, None, None
+        return None, None, None, False
     if perm is None:
-        return None, None, None
+        return None, None, None, False
+    if np.array_equal(perm, np.arange(n, dtype=perm.dtype)):
+        keep_btf = bool(is_strictly_sorted_csc(n, indptr, indices))
+        return None, None, None, not keep_btf
     inv = np.empty(n, dtype=np.int64)
     inv[perm] = np.arange(n)
     new_rows = inv[np.asarray(indices, dtype=np.int64)]
@@ -1070,7 +1155,7 @@ def _row_matching(n, indptr, indices, data):
     key = np.repeat(np.arange(n, dtype=np.int64), np.diff(indptr)) * n + new_rows
     gather = np.argsort(key, kind='stable')
     indices_p = np.ascontiguousarray(new_rows[gather], dtype=np.int32)
-    return perm, indices_p, gather
+    return perm, indices_p, gather, True
 
 
 def _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex: bool) -> KLUSymbolic:
@@ -1080,24 +1165,27 @@ def _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex: boo
     # an explicit True or False overrides both.
     use_matching = (_MATCHING and n >= MATCHING_MIN_N) if matching is None else bool(matching)
     perm = indices_p = gather = None
-    if use_matching and n > 1:
+    disable_btf = False
+    matched_attempted = bool(use_matching and n > 1)
+    if matched_attempted:
         match_data = np.abs(data) if is_complex else data
-        perm, indices_p, gather = _row_matching(n, indptr, indices, match_data)
+        perm, indices_p, gather, disable_btf = _row_matching(n, indptr, indices, match_data)
     # KLU keeps the diagonal it is given only without the block triangular
     # form; with BTF on it would recompute a structural transversal and
-    # discard the matching.
-    if perm is not None:
+    # discard a non-identity matching (or an identity matching on unsorted cols).
+    if disable_btf:
         common.btf = 0
     indptr_priv = indptr.copy()
     indices_priv = indices.copy()
     ai_arr = indices_p if indices_p is not None else indices_priv
-    Ap = indptr_priv.ctypes.data_as(_P_INT32)
-    Ai = ai_arr.ctypes.data_as(_P_INT32)
-    ptr = _lib.klu_analyze(n, Ap, Ai, byref(common))
+    Ap = int(indptr_priv.ctypes.data)
+    Ai = int(ai_arr.ctypes.data)
+    common_addr = addressof(common)
+    ptr = _c_klu_analyze(n, Ap, Ai, common_addr)
     if not ptr or common.status != _KLU_OK:
         if ptr:
             p = c_void_p(ptr)
-            _lib.klu_free_symbolic(byref(p), byref(common))
+            _c_klu_free_symbolic(byref(p), common_addr)
         raise RuntimeError(f"klu_analyze failed (status {common.status})")
     ro_indptr = ro_indices = ro_p_owner = ro_i_owner = None
     if not indptr.flags.writeable and not indices.flags.writeable:
@@ -1114,32 +1202,55 @@ def _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex: boo
         perm=perm, indices_p=indices_p, gather=gather,
         ro_indptr=ro_indptr, ro_indices=ro_indices,
         _copy=False, _ro_indptr_owner=ro_p_owner, _ro_indices_owner=ro_i_owner,
-        _Ap_ptr=Ap, _Ai_ptr=Ai,
+        _Ap_ptr=Ap, _Ai_ptr=Ai, _matched=matched_attempted,
     )
 
 
-def _prepare_owned_data(data, orig_data, sym: KLUSymbolic) -> np.ndarray:
-    """Return a freshly owned, writeable, contiguous data buffer for KLU."""
-    if sym.perm is not None:
-        return data[sym.gather]
-    if data is orig_data or data.base is orig_data or not data.flags.writeable or np.shares_memory(data, orig_data):
-        return data.copy()
-    return data
+def _prepare_data_for_klu(
+    data: np.ndarray,
+    sym: KLUSymbolic,
+    cache: KLUCache | None = None,
+    is_complex: bool = False,
+) -> np.ndarray:
+    """Return a C-contiguous ``Ax`` buffer ordered for ``sym``.
+
+    KLU's ``klu_factor``, ``klu_refactor``, and ``klu_rgrowth`` consume ``Ax``
+    synchronously and copy numeric values into KLU's own C-allocated numeric
+    object (``klu_solve`` never accesses ``Ax``). When no row matching is
+    active, ``data`` is passed directly with zero copy; when row matching is
+    active, values are gathered via the zero-allocation Numba kernel into a
+    reusable scratch array on ``cache`` (or a temporary array if uncached).
+    """
+    gather = sym.gather
+    if gather is None:
+        return data
+    if cache is not None:
+        buf = cache._get_gather_buf(sym.nnz, is_complex)
+    else:
+        buf = np.empty(sym.nnz, dtype=_COMPLEX128_DTYPE if is_complex else _FLOAT64_DTYPE)
+    if sym.nnz == 0:
+        return buf
+    g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
+    if g1d is not None:
+        g1d(data, gather, buf)
+    else:
+        buf[:] = data[gather]
+    return buf
 
 
 def _check_rcond(sym: KLUSymbolic, num_ptr, common: _kluCommon, is_complex: bool):
     """Run ``klu_rcond`` / ``klu_z_rcond`` and return ``(ok_flag, status, rcond)``."""
-    fn = _lib.klu_z_rcond if is_complex else _lib.klu_rcond
+    fn = _c_klu_z_rcond if is_complex else _c_klu_rcond
     common.status = _KLU_OK
-    ok = fn(sym.ptr, num_ptr, byref(common))
+    ok = fn(sym.ptr, num_ptr, addressof(common))
     return ok, int(common.status), float(common.rcond)
 
 
 def _check_rgrowth(sym: KLUSymbolic, num_ptr, Ax_ptr, common: _kluCommon, is_complex: bool):
     """Run ``klu_rgrowth`` / ``klu_z_rgrowth`` and return ``(ok_flag, status, rgrowth)``."""
-    fn = _lib.klu_z_rgrowth if is_complex else _lib.klu_rgrowth
+    fn = _c_klu_z_rgrowth if is_complex else _c_klu_rgrowth
     common.status = _KLU_OK
-    ok = fn(sym._Ap_ptr, sym._Ai_ptr, Ax_ptr, sym.ptr, num_ptr, byref(common))
+    ok = fn(sym._Ap_ptr, sym._Ai_ptr, Ax_ptr, sym.ptr, num_ptr, addressof(common))
     return ok, int(common.status), float(common.rgrowth)
 
 
@@ -1156,11 +1267,11 @@ def _factor_with_cache(
     if is_complex:
         if not KLU_Z_AVAILABLE:
             raise RuntimeError("libklu complex (klu_z_*) not available")
-        shape, nnz, indptr, indices, data, orig_data = _as_int32_csc_complex(A)
+        shape, nnz, indptr, indices, data = _as_int32_csc_complex(A)
     else:
         if not KLU_AVAILABLE:
             raise RuntimeError("libklu not available")
-        shape, nnz, indptr, indices, data, orig_data = _as_int32_csc(A)
+        shape, nnz, indptr, indices, data = _as_int32_csc(A)
 
     stats = cache.stats
     sym = cache.symbolic
@@ -1175,6 +1286,8 @@ def _factor_with_cache(
                 cache._real_since_rgrowth = 0
                 cache._complex_since_rcond = 0
                 cache._complex_since_rgrowth = 0
+            cache._real_gather_buf = None
+            cache._complex_gather_buf = None
             cache._real_verify_rgrowth = False
             cache._complex_verify_rgrowth = False
             stats.n_pattern_reset += 1
@@ -1182,8 +1295,8 @@ def _factor_with_cache(
         cache.symbolic = sym
         stats.n_analyze += 1
 
-    data_p = _prepare_owned_data(data, orig_data, sym)
-    Ax = data_p.ctypes.data_as(_P_DOUBLE)
+    data_p = _prepare_data_for_klu(data, sym, cache=cache, is_complex=is_complex)
+    Ax = data_p.ctypes.data
     cls = klu_z_decomposition if is_complex else klu_decomposition
 
     # Explicit per-call or per-cache use_refactor overrides REFACTOR_MIN_N;
@@ -1209,22 +1322,23 @@ def _factor_with_cache(
         common = _fresh_common()
         if tol is not None:
             common.tol = req_tol
-        if sym.perm is not None:
+        if sym._btf == 0:
             common.btf = 0
-        fac_fn = _lib.klu_z_factor if is_complex else _lib.klu_factor
-        num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(common))
+        common_addr = addressof(common)
+        fac_fn = _c_klu_z_factor if is_complex else _c_klu_factor
+        num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, common_addr)
         if not num_ptr or common.status != _KLU_OK:
             if num_ptr:
                 p = c_void_p(num_ptr)
-                free_fn = _lib.klu_z_free_numeric if is_complex else _lib.klu_free_numeric
-                free_fn(byref(p), byref(common))
+                free_fn = _c_klu_z_free_numeric if is_complex else _c_klu_free_numeric
+                free_fn(byref(p), common_addr)
             fname = "klu_z_factor" if is_complex else "klu_factor"
             raise RuntimeError(f"{fname} failed (status {common.status})")
         if is_complex:
             stats.n_factor_complex += 1
         else:
             stats.n_factor_real += 1
-        return cls._from_raw(sym, num_ptr, common, data_p)
+        return cls._from_raw(sym, num_ptr, common, common_addr)
 
     rcond_avail = KLU_Z_RCOND_AVAILABLE if is_complex else KLU_RCOND_AVAILABLE
     rgrowth_avail = KLU_Z_RGROWTH_AVAILABLE if is_complex else KLU_RGROWTH_AVAILABLE
@@ -1241,13 +1355,14 @@ def _factor_with_cache(
             cache._release_numeric(handle)
         else:
             common = handle._common
+            common_addr = handle._common_addr
             common.tol = req_tol
-            common.btf = 0 if sym.perm is not None else 1
+            common.btf = sym._btf
             common.status = _KLU_OK
             common.rcond = -1.0
             common.rgrowth = -1.0
-            refac_fn = _lib.klu_z_refactor if is_complex else _lib.klu_refactor
-            ok = refac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, handle.ptr, byref(common))
+            refac_fn = _c_klu_z_refactor if is_complex else _c_klu_refactor
+            ok = refac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, handle.ptr, common_addr)
             if ok != 1 or common.status != _KLU_OK:
                 stats.n_fallback_status += 1
                 handle.free()
@@ -1323,7 +1438,7 @@ def _factor_with_cache(
                         stats.n_refactor_complex += 1
                     else:
                         stats.n_refactor_real += 1
-                    return cls._from_parts(sym, handle, common, data_p, cache._self_ref)
+                    return cls._from_parts(sym, handle, common, common_addr, cache._self_ref)
 
                 handle.free()
                 cache._invalidate_kind(is_complex)
@@ -1333,15 +1448,16 @@ def _factor_with_cache(
     common = _fresh_common()
     if tol is not None:
         common.tol = req_tol
-    if sym.perm is not None:
+    if sym._btf == 0:
         common.btf = 0
-    fac_fn = _lib.klu_z_factor if is_complex else _lib.klu_factor
-    num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(common))
+    common_addr = addressof(common)
+    fac_fn = _c_klu_z_factor if is_complex else _c_klu_factor
+    num_ptr = fac_fn(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, common_addr)
     if not num_ptr or common.status != _KLU_OK:
         if num_ptr:
             p = c_void_p(num_ptr)
-            free_fn = _lib.klu_z_free_numeric if is_complex else _lib.klu_free_numeric
-            free_fn(byref(p), byref(common))
+            free_fn = _c_klu_z_free_numeric if is_complex else _c_klu_free_numeric
+            free_fn(byref(p), common_addr)
         fname = "klu_z_factor" if is_complex else "klu_factor"
         raise RuntimeError(f"{fname} failed (status {common.status})")
 
@@ -1378,18 +1494,21 @@ def _factor_with_cache(
         stats.n_factor_real += 1
 
     if not cacheable:
-        return cls._from_raw(sym, num_ptr, common, data_p)
+        return cls._from_raw(sym, num_ptr, common, common_addr)
 
     epoch = cache._complex_epoch if is_complex else cache._real_epoch
-    handle = _KLUNumericHandle(num_ptr, is_complex, common, sym, req_tol, epoch, cacheable=True)
-    return cls._from_parts(sym, handle, common, data_p, cache._self_ref)
+    handle = _KLUNumericHandle(
+        num_ptr, is_complex, common, sym, req_tol, epoch,
+        cacheable=True, common_addr=common_addr,
+    )
+    return cls._from_parts(sym, handle, common, common_addr, cache._self_ref)
 
 
 # --------------------------------------------------------------------------- #
 # Solve helpers (shared between real and complex decompositions)
 # --------------------------------------------------------------------------- #
 def _solve_2d(dec, b_arr, is_complex: bool):
-    n = dec.shape[0]
+    n = dec._n
     if b_arr.ndim != 2:
         raise ValueError(f"b must be 1D or 2D, got shape {b_arr.shape}")
     if b_arr.shape[0] != n:
@@ -1402,20 +1521,22 @@ def _solve_2d(dec, b_arr, is_complex: bool):
     nrhs = b_arr.shape[1]
     if nrhs == 0 or n == 0:
         return np.empty((n, nrhs), dtype=target_dtype, order="F")
-    perm = dec.symbolic.perm
+    perm = dec._perm
     # SuiteSparse klu_solve / klu_z_solve expects column-major (Fortran)
     # storage of shape (n, nrhs), with complex128 stored as interleaved
     # (re, im) float64 pairs.
     if perm is not None:
-        x = np.asfortranarray(b_arr[perm])
+        x = np.empty((n, nrhs), dtype=target_dtype, order="F")
+        g2d = _GATHER_2D_F if _GATHER_LOADED else _load_gather_kernels()[1]
+        if g2d is not None:
+            g2d(b_arr, perm, x)
+        else:
+            x[:] = b_arr[perm, :]
     else:
         x = np.array(b_arr, dtype=target_dtype, order="F", copy=True)
-    solve_fn = _lib.klu_z_solve if is_complex else _lib.klu_solve
+    solve_fn = _c_klu_z_solve if is_complex else _c_klu_solve
     dec._common.status = _KLU_OK
-    ok = solve_fn(
-        dec.symbolic.ptr, dec._num, n, nrhs,
-        x.ctypes.data_as(_P_DOUBLE), byref(dec._common),
-    )
+    ok = solve_fn(dec._sym_ptr, dec._num, n, nrhs, x.ctypes.data, dec._common_addr)
     if ok != 1 or dec._common.status != _KLU_OK:
         fname = "klu_z_solve" if is_complex else "klu_solve"
         raise RuntimeError(f"{fname} failed (status {dec._common.status})")
@@ -1423,7 +1544,7 @@ def _solve_2d(dec, b_arr, is_complex: bool):
 
 
 def _solve_into_2d(dec, b, out, is_complex: bool):
-    n = dec.shape[0]
+    n = dec._n
     target_dtype = _COMPLEX128_DTYPE if is_complex else _FLOAT64_DTYPE
     dtype_name = "complex128" if is_complex else "float64"
     if out.ndim != 2:
@@ -1434,22 +1555,23 @@ def _solve_into_2d(dec, b, out, is_complex: bool):
         )
     if not (isinstance(b, np.ndarray) and b.dtype == target_dtype and b.shape == out.shape):
         raise ValueError(f"b must be a {dtype_name} array of shape {out.shape}")
-    perm = dec.symbolic.perm
-    if perm is not None and np.shares_memory(b, out):
+    perm = dec._perm
+    if perm is not None and (b is out or np.shares_memory(b, out)):
         raise ValueError("b and out must not share memory when row matching permutation is active")
     nrhs = out.shape[1]
     if nrhs == 0 or n == 0:
         return out
     if perm is not None:
-        np.take(b, perm, axis=0, out=out, mode="clip")
+        g2d = _GATHER_2D_F if _GATHER_LOADED else _load_gather_kernels()[1]
+        if g2d is not None:
+            g2d(b, perm, out)
+        else:
+            out[:] = b[perm, :]
     elif b is not out:
         np.copyto(out, b)
-    solve_fn = _lib.klu_z_solve if is_complex else _lib.klu_solve
+    solve_fn = _c_klu_z_solve if is_complex else _c_klu_solve
     dec._common.status = _KLU_OK
-    ok = solve_fn(
-        dec.symbolic.ptr, dec._num, n, nrhs,
-        out.ctypes.data_as(_P_DOUBLE), byref(dec._common),
-    )
+    ok = solve_fn(dec._sym_ptr, dec._num, n, nrhs, out.ctypes.data, dec._common_addr)
     if ok != 1 or dec._common.status != _KLU_OK:
         fname = "klu_z_solve" if is_complex else "klu_solve"
         raise RuntimeError(f"{fname} failed (status {dec._common.status})")
@@ -1498,6 +1620,22 @@ class klu_decomposition:
         in-place ``klu_refactor``.
     """
 
+    __slots__ = (
+        "symbolic",
+        "shape",
+        "nnz",
+        "_n",
+        "_sym_ptr",
+        "_perm",
+        "_common",
+        "_common_addr",
+        "_indptr",
+        "_indices",
+        "_num_handle",
+        "_num",
+        "_cache_ref",
+    )
+
     def __init__(self, A, symbolic=None, tol=None, matching=None, *,
                  cache: KLUCache = None, use_refactor=None, force_check: bool = False):
         self._num_handle = None
@@ -1515,12 +1653,16 @@ class klu_decomposition:
 
         if not KLU_AVAILABLE:
             raise RuntimeError("libklu not available")
-        self._common = _fresh_common()
+        common = _fresh_common()
         if tol is not None:
-            self._common.tol = float(tol)
-        shape, nnz, indptr, indices, data, orig_data = _as_int32_csc(A)
+            common.tol = float(tol)
+        self._common = common
+        common_addr = addressof(common)
+        self._common_addr = common_addr
+        shape, nnz, indptr, indices, data = _as_int32_csc(A)
         self.shape = shape
         self.nnz = nnz
+        self._n = shape[0]
 
         if symbolic is not None and symbolic.ptr and symbolic.matches(shape, nnz, indptr, indices):
             sym = symbolic
@@ -1528,30 +1670,35 @@ class klu_decomposition:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=False)
 
         self.symbolic = sym
-        if sym.perm is not None:
-            self._common.btf = 0
+        self._sym_ptr = sym.ptr
+        self._perm = sym.perm
+        if sym._btf == 0:
+            common.btf = 0
         self._indptr = sym.indptr
         self._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        self._data = _prepare_owned_data(data, orig_data, sym)
-        Ax = self._data.ctypes.data_as(_P_DOUBLE)
-        num_ptr = _lib.klu_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(self._common))
-        if not num_ptr or self._common.status != _KLU_OK:
+        data_p = _prepare_data_for_klu(data, sym, cache=None, is_complex=False)
+        Ax = data_p.ctypes.data
+        num_ptr = _c_klu_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, common_addr)
+        if not num_ptr or common.status != _KLU_OK:
             if num_ptr:
                 p = c_void_p(num_ptr)
-                _lib.klu_free_numeric(byref(p), byref(self._common))
-            raise RuntimeError(f"klu_factor failed (status {self._common.status})")
+                _c_klu_free_numeric(byref(p), common_addr)
+            raise RuntimeError(f"klu_factor failed (status {common.status})")
         self._num = num_ptr
 
     @classmethod
-    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, data_p: np.ndarray):
+    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, common_addr: int):
         obj = cls.__new__(cls)
         obj.symbolic = sym
         obj.shape = sym.shape
         obj.nnz = sym.nnz
+        obj._n = sym.shape[0]
+        obj._sym_ptr = sym.ptr
+        obj._perm = sym.perm
         obj._common = common
+        obj._common_addr = common_addr
         obj._indptr = sym.indptr
         obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        obj._data = data_p
         obj._num_handle = None
         obj._num = num_ptr
         obj._cache_ref = None
@@ -1559,15 +1706,18 @@ class klu_decomposition:
 
     @classmethod
     def _from_parts(cls, sym: KLUSymbolic, handle: _KLUNumericHandle, common: _kluCommon,
-                    data_p: np.ndarray, cache_ref):
+                    common_addr: int, cache_ref):
         obj = cls.__new__(cls)
         obj.symbolic = sym
         obj.shape = sym.shape
         obj.nnz = sym.nnz
+        obj._n = sym.shape[0]
+        obj._sym_ptr = sym.ptr
+        obj._perm = sym.perm
         obj._common = common
+        obj._common_addr = common_addr
         obj._indptr = sym.indptr
         obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        obj._data = data_p
         obj._num_handle = handle
         obj._num = handle.ptr
         obj._cache_ref = cache_ref
@@ -1577,10 +1727,13 @@ class klu_decomposition:
         self.symbolic = other.symbolic
         self.shape = other.shape
         self.nnz = other.nnz
+        self._n = other._n
+        self._sym_ptr = other._sym_ptr
+        self._perm = other._perm
         self._common = other._common
+        self._common_addr = other._common_addr
         self._indptr = other._indptr
         self._indices = other._indices
-        self._data = other._data
         self._num_handle = other._num_handle
         self._num = other._num
         self._cache_ref = other._cache_ref
@@ -1592,24 +1745,32 @@ class klu_decomposition:
         """Solve ``A x = b`` for 1D ``(n,)`` or 2D ``(n, nrhs)`` real RHS."""
         b_arr = b if type(b) is np.ndarray else np.asarray(b)
         if b_arr.ndim == 1:
-            n = self.shape[0]
+            n = self._n
             if b_arr.shape[0] != n:
                 raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match matrix size {n}")
             if b_arr.dtype != _FLOAT64_DTYPE:
                 if b_arr.dtype.kind == "c":
                     raise TypeError("real klu_decomposition cannot solve complex right-hand side")
                 b_arr = np.asarray(b_arr, dtype=_FLOAT64_DTYPE)
-            perm = self.symbolic.perm
-            x = b_arr[perm] if perm is not None else b_arr.copy()
-            if n == 0:
-                return x
-            self._common.status = _KLU_OK
-            ok = _lib.klu_solve(
-                self.symbolic.ptr, self._num, n, 1,
-                x.ctypes.data_as(_P_DOUBLE), byref(self._common),
-            )
-            if ok != 1 or self._common.status != _KLU_OK:
-                raise RuntimeError(f"klu_solve failed (status {self._common.status})")
+            perm = self._perm
+            if perm is not None:
+                x = np.empty(n, dtype=_FLOAT64_DTYPE)
+                if n == 0:
+                    return x
+                g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
+                if g1d is not None:
+                    g1d(b_arr, perm, x)
+                else:
+                    x[:] = b_arr[perm]
+            else:
+                x = b_arr.copy()
+                if n == 0:
+                    return x
+            common = self._common
+            common.status = _KLU_OK
+            ok = _c_klu_solve(self._sym_ptr, self._num, n, 1, x.ctypes.data, self._common_addr)
+            if ok != 1 or common.status != _KLU_OK:
+                raise RuntimeError(f"klu_solve failed (status {common.status})")
             return x
         return _solve_2d(self, b_arr, is_complex=False)
 
@@ -1619,32 +1780,38 @@ class klu_decomposition:
         Supports 1D C-contiguous ``(n,)`` and 2D Fortran-contiguous
         ``(n, nrhs)`` writeable float64 arrays.
         """
-        if not (isinstance(out, np.ndarray) and out.dtype == _FLOAT64_DTYPE and out.flags.writeable):
+        if not (isinstance(out, np.ndarray) and out.dtype == _FLOAT64_DTYPE):
+            raise ValueError("out must be a writeable float64 ndarray")
+        out_flags = out.flags
+        if not out_flags.writeable:
             raise ValueError("out must be a writeable float64 ndarray")
         if out.ndim == 1:
-            n = self.shape[0]
-            if not (out.shape == (n,) and out.flags.c_contiguous):
+            n = self._n
+            if not (out.shape[0] == n and out_flags.c_contiguous):
                 raise ValueError(f"out must be a writeable C-contiguous float64 vector of length {n}")
-            if not (isinstance(b, np.ndarray) and b.dtype == _FLOAT64_DTYPE and b.shape == (n,)):
+            if not (isinstance(b, np.ndarray) and b.ndim == 1 and b.dtype == _FLOAT64_DTYPE and b.shape[0] == n):
                 raise ValueError(f"b must be a float64 vector of length {n}")
-            perm = self.symbolic.perm
+            perm = self._perm
             if perm is not None:
-                if np.shares_memory(b, out):
+                if b is out or np.shares_memory(b, out):
                     raise ValueError("b and out must not share memory when row matching permutation is active")
-                # mode='clip' gathers straight into out; 'raise' would buffer it.
-                # perm is a permutation, so no index is clipped.
-                np.take(b, perm, out=out, mode="clip")
-            elif b is not out:
-                np.copyto(out, b)
-            if n == 0:
-                return out
-            self._common.status = _KLU_OK
-            ok = _lib.klu_solve(
-                self.symbolic.ptr, self._num, n, 1,
-                out.ctypes.data_as(_P_DOUBLE), byref(self._common),
-            )
-            if ok != 1 or self._common.status != _KLU_OK:
-                raise RuntimeError(f"klu_solve failed (status {self._common.status})")
+                if n == 0:
+                    return out
+                g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
+                if g1d is not None:
+                    g1d(b, perm, out)
+                else:
+                    out[:] = b[perm]
+            else:
+                if b is not out:
+                    np.copyto(out, b)
+                if n == 0:
+                    return out
+            common = self._common
+            common.status = _KLU_OK
+            ok = _c_klu_solve(self._sym_ptr, self._num, n, 1, out.ctypes.data, self._common_addr)
+            if ok != 1 or common.status != _KLU_OK:
+                raise RuntimeError(f"klu_solve failed (status {common.status})")
             return out
         return _solve_into_2d(self, b, out, is_complex=False)
 
@@ -1656,11 +1823,11 @@ class klu_decomposition:
         num = getattr(self, "_num", None)
         if num:
             self._num = None
-            lib = _lib
-            if lib is not None and c_void_p is not None and byref is not None:
+            fn = _c_klu_free_numeric
+            if fn is not None and c_void_p is not None and byref is not None:
                 p = c_void_p(num)
                 try:
-                    lib.klu_free_numeric(byref(p), byref(self._common))
+                    fn(byref(p), self._common_addr)
                 except Exception:
                     pass
 
@@ -1672,6 +1839,22 @@ class klu_z_decomposition:
     SuiteSparse's ``double* Ax`` layout for ``klu_z_factor``,
     ``klu_z_refactor``, and ``klu_z_solve``.
     """
+
+    __slots__ = (
+        "symbolic",
+        "shape",
+        "nnz",
+        "_n",
+        "_sym_ptr",
+        "_perm",
+        "_common",
+        "_common_addr",
+        "_indptr",
+        "_indices",
+        "_num_handle",
+        "_num",
+        "_cache_ref",
+    )
 
     def __init__(self, A, symbolic=None, tol=None, matching=None, *,
                  cache: KLUCache = None, use_refactor=None, force_check: bool = False):
@@ -1690,12 +1873,16 @@ class klu_z_decomposition:
 
         if not KLU_Z_AVAILABLE:
             raise RuntimeError("libklu complex (klu_z_*) not available")
-        self._common = _fresh_common()
+        common = _fresh_common()
         if tol is not None:
-            self._common.tol = float(tol)
-        shape, nnz, indptr, indices, data, orig_data = _as_int32_csc_complex(A)
+            common.tol = float(tol)
+        self._common = common
+        common_addr = addressof(common)
+        self._common_addr = common_addr
+        shape, nnz, indptr, indices, data = _as_int32_csc_complex(A)
         self.shape = shape
         self.nnz = nnz
+        self._n = shape[0]
 
         if symbolic is not None and symbolic.ptr and symbolic.matches(shape, nnz, indptr, indices):
             sym = symbolic
@@ -1703,30 +1890,35 @@ class klu_z_decomposition:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=True)
 
         self.symbolic = sym
-        if sym.perm is not None:
-            self._common.btf = 0
+        self._sym_ptr = sym.ptr
+        self._perm = sym.perm
+        if sym._btf == 0:
+            common.btf = 0
         self._indptr = sym.indptr
         self._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        self._data = _prepare_owned_data(data, orig_data, sym)
-        Ax = self._data.ctypes.data_as(_P_DOUBLE)
-        num_ptr = _lib.klu_z_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, byref(self._common))
-        if not num_ptr or self._common.status != _KLU_OK:
+        data_p = _prepare_data_for_klu(data, sym, cache=None, is_complex=True)
+        Ax = data_p.ctypes.data
+        num_ptr = _c_klu_z_factor(sym._Ap_ptr, sym._Ai_ptr, Ax, sym.ptr, common_addr)
+        if not num_ptr or common.status != _KLU_OK:
             if num_ptr:
                 p = c_void_p(num_ptr)
-                _lib.klu_z_free_numeric(byref(p), byref(self._common))
-            raise RuntimeError(f"klu_z_factor failed (status {self._common.status})")
+                _c_klu_z_free_numeric(byref(p), common_addr)
+            raise RuntimeError(f"klu_z_factor failed (status {common.status})")
         self._num = num_ptr
 
     @classmethod
-    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, data_p: np.ndarray):
+    def _from_raw(cls, sym: KLUSymbolic, num_ptr, common: _kluCommon, common_addr: int):
         obj = cls.__new__(cls)
         obj.symbolic = sym
         obj.shape = sym.shape
         obj.nnz = sym.nnz
+        obj._n = sym.shape[0]
+        obj._sym_ptr = sym.ptr
+        obj._perm = sym.perm
         obj._common = common
+        obj._common_addr = common_addr
         obj._indptr = sym.indptr
         obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        obj._data = data_p
         obj._num_handle = None
         obj._num = num_ptr
         obj._cache_ref = None
@@ -1734,15 +1926,18 @@ class klu_z_decomposition:
 
     @classmethod
     def _from_parts(cls, sym: KLUSymbolic, handle: _KLUNumericHandle, common: _kluCommon,
-                    data_p: np.ndarray, cache_ref):
+                    common_addr: int, cache_ref):
         obj = cls.__new__(cls)
         obj.symbolic = sym
         obj.shape = sym.shape
         obj.nnz = sym.nnz
+        obj._n = sym.shape[0]
+        obj._sym_ptr = sym.ptr
+        obj._perm = sym.perm
         obj._common = common
+        obj._common_addr = common_addr
         obj._indptr = sym.indptr
         obj._indices = sym.indices_p if sym.indices_p is not None else sym.indices
-        obj._data = data_p
         obj._num_handle = handle
         obj._num = handle.ptr
         obj._cache_ref = cache_ref
@@ -1752,10 +1947,13 @@ class klu_z_decomposition:
         self.symbolic = other.symbolic
         self.shape = other.shape
         self.nnz = other.nnz
+        self._n = other._n
+        self._sym_ptr = other._sym_ptr
+        self._perm = other._perm
         self._common = other._common
+        self._common_addr = other._common_addr
         self._indptr = other._indptr
         self._indices = other._indices
-        self._data = other._data
         self._num_handle = other._num_handle
         self._num = other._num
         self._cache_ref = other._cache_ref
@@ -1767,51 +1965,67 @@ class klu_z_decomposition:
         """Solve ``A x = b`` for 1D ``(n,)`` or 2D ``(n, nrhs)`` real or complex RHS."""
         b_arr = b if type(b) is np.ndarray else np.asarray(b)
         if b_arr.ndim == 1:
-            n = self.shape[0]
+            n = self._n
             if b_arr.shape[0] != n:
                 raise ValueError(f"b leading dimension {b_arr.shape[0]} does not match matrix size {n}")
             if b_arr.dtype != _COMPLEX128_DTYPE:
                 b_arr = np.asarray(b_arr, dtype=_COMPLEX128_DTYPE)
-            perm = self.symbolic.perm
-            x = b_arr[perm] if perm is not None else b_arr.copy()
-            if n == 0:
-                return x
-            self._common.status = _KLU_OK
-            ok = _lib.klu_z_solve(
-                self.symbolic.ptr, self._num, n, 1,
-                x.ctypes.data_as(_P_DOUBLE), byref(self._common),
-            )
-            if ok != 1 or self._common.status != _KLU_OK:
-                raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+            perm = self._perm
+            if perm is not None:
+                x = np.empty(n, dtype=_COMPLEX128_DTYPE)
+                if n == 0:
+                    return x
+                g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
+                if g1d is not None:
+                    g1d(b_arr, perm, x)
+                else:
+                    x[:] = b_arr[perm]
+            else:
+                x = b_arr.copy()
+                if n == 0:
+                    return x
+            common = self._common
+            common.status = _KLU_OK
+            ok = _c_klu_z_solve(self._sym_ptr, self._num, n, 1, x.ctypes.data, self._common_addr)
+            if ok != 1 or common.status != _KLU_OK:
+                raise RuntimeError(f"klu_z_solve failed (status {common.status})")
             return x
         return _solve_2d(self, b_arr, is_complex=True)
 
     def solve_into(self, b, out):
         """Solve ``A x = b`` into ``out`` and return ``out`` (complex128 1D C-order or 2D F-order)."""
-        if not (isinstance(out, np.ndarray) and out.dtype == _COMPLEX128_DTYPE and out.flags.writeable):
+        if not (isinstance(out, np.ndarray) and out.dtype == _COMPLEX128_DTYPE):
+            raise ValueError("out must be a writeable complex128 ndarray")
+        out_flags = out.flags
+        if not out_flags.writeable:
             raise ValueError("out must be a writeable complex128 ndarray")
         if out.ndim == 1:
-            n = self.shape[0]
-            if not (out.shape == (n,) and out.flags.c_contiguous):
+            n = self._n
+            if not (out.shape[0] == n and out_flags.c_contiguous):
                 raise ValueError(f"out must be a writeable C-contiguous complex128 vector of length {n}")
-            if not (isinstance(b, np.ndarray) and b.dtype == _COMPLEX128_DTYPE and b.shape == (n,)):
+            if not (isinstance(b, np.ndarray) and b.ndim == 1 and b.dtype == _COMPLEX128_DTYPE and b.shape[0] == n):
                 raise ValueError(f"b must be a complex128 vector of length {n}")
-            perm = self.symbolic.perm
+            perm = self._perm
             if perm is not None:
-                if np.shares_memory(b, out):
+                if b is out or np.shares_memory(b, out):
                     raise ValueError("b and out must not share memory when row matching permutation is active")
-                np.take(b, perm, out=out, mode="clip")
-            elif b is not out:
-                np.copyto(out, b)
-            if n == 0:
-                return out
-            self._common.status = _KLU_OK
-            ok = _lib.klu_z_solve(
-                self.symbolic.ptr, self._num, n, 1,
-                out.ctypes.data_as(_P_DOUBLE), byref(self._common),
-            )
-            if ok != 1 or self._common.status != _KLU_OK:
-                raise RuntimeError(f"klu_z_solve failed (status {self._common.status})")
+                if n == 0:
+                    return out
+                g1d = _GATHER_1D if _GATHER_LOADED else _load_gather_kernels()[0]
+                if g1d is not None:
+                    g1d(b, perm, out)
+                else:
+                    out[:] = b[perm]
+            else:
+                if b is not out:
+                    np.copyto(out, b)
+                if n == 0:
+                    return out
+            common = self._common
+            common.status = _KLU_OK
+            ok = _c_klu_z_solve(self._sym_ptr, self._num, n, 1, out.ctypes.data, self._common_addr)
+            if ok != 1 or common.status != _KLU_OK:
+                raise RuntimeError(f"klu_z_solve failed (status {common.status})")
             return out
         return _solve_into_2d(self, b, out, is_complex=True)
 
@@ -1823,10 +2037,10 @@ class klu_z_decomposition:
         num = getattr(self, "_num", None)
         if num:
             self._num = None
-            lib = _lib
-            if lib is not None and c_void_p is not None and byref is not None:
+            fn = _c_klu_z_free_numeric
+            if fn is not None and c_void_p is not None and byref is not None:
                 p = c_void_p(num)
                 try:
-                    lib.klu_z_free_numeric(byref(p), byref(self._common))
+                    fn(byref(p), self._common_addr)
                 except Exception:
                     pass

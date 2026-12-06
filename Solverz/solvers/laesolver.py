@@ -92,7 +92,7 @@ def resolve_backend(backend=None):
     return b
 
 
-def model_cache(obj):
+def model_cache(obj, *, rgrowth_check_every: int = None):
     """Return a KLUCache attached to ``obj`` (a model/solver object), creating
     it on first use. Lets a solver reuse the KLU symbolic ordering, or the
     superlu column ordering, across its factorizations (the iteration-matrix
@@ -101,7 +101,10 @@ def model_cache(obj):
     loop."""
     c = getattr(obj, '_klu_cache', None)
     if c is None:
-        c = KLUCache()
+        if rgrowth_check_every is None:
+            c = KLUCache()
+        else:
+            c = KLUCache(rgrowth_check_every=rgrowth_check_every)
         try:
             obj._klu_cache = c
         except (AttributeError, TypeError):

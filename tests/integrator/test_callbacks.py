@@ -462,7 +462,7 @@ def test_the_protocol_drops_a_klu_analysis_with_a_matching(klu_matching_low, wit
         integ = init(dae, [0, 1], y0, tstops=[0.5])
         _to_half(integ)
         sym = integ.linalg.cache.symbolic
-        assert sym is not None and (sym.perm is not None) == with_matching
+        assert sym is not None and sym._matched == with_matching
         integ.model_modified()
         assert integ.linalg.cache.symbolic is (None if with_matching else sym)
 

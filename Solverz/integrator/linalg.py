@@ -113,15 +113,19 @@ class IterationMatrix:
 
     def __init__(self, integ):
         self.backend = integ.opts.linsolver
-        self.cache = KLUCache()
         self.legacy = legacy = integ.opts.legacy_compat
+        # Default adaptive runs pass force_check=True on rejections and >5x
+        # step-size jumps while keeping rcond checked on every refactor, so
+        # checking O(nnz) rgrowth every 5 refactors avoids redundant scans on
+        # smooth steps. Legacy mode keeps rgrowth_check_every=1 for bit-parity.
+        self.cache = KLUCache() if legacy else KLUCache(rgrowth_check_every=5)
         self.fixed_pattern = not legacy
         self.shared = None
         self.n = n = integ.n
         if not legacy:
             self.shared = model_cache(integ.dae)
             sym = self.shared.symbolic
-            if (sym is not None and sym.perm is None
+            if (sym is not None and not sym._matched
                     and not (klu_matching_enabled() and n >= klu_backend.MATCHING_MIN_N)):
                 self.cache.symbolic = sym
         self.stats = integ.stats
@@ -201,7 +205,7 @@ class IterationMatrix:
         except (RuntimeError, np.linalg.LinAlgError) as e:
             raise StepFailure(f"the factorization of W failed: {e}") from e
         shared = self.shared
-        if shared is not None and isinstance(lu, klu_decomposition) and lu.symbolic.perm is None:
+        if shared is not None and isinstance(lu, klu_decomposition) and not lu.symbolic._matched:
             shared.symbolic = lu.symbolic
         self.stats.ndecomp += 1
         return Factorization(self, lu, rscale, dtgamma)

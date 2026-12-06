@@ -117,12 +117,18 @@ def test_transcription_is_legacy_rodas(model, backend, name, variant, tspan, kwa
         assert any(a.err_raw < 1e-6 for a in attempts), 'no error below the floor on trace'
 
 
+def _first_symbolic(dae, attempt, scheme):
+    """The KLU symbolic analysis of the iteration matrix of ``attempt``,
+    under the current matching setting."""
+    Wm, _ = legacy_iteration_matrix(dae.M, attempt.J, attempt.dt, Rodas_param(scheme).gamma,
+                                    SimpleNamespace(rscale_to_dense=None))
+    return klu_decomposition(Wm).symbolic
+
+
 def _first_matching(dae, attempt, scheme):
     """The row permutation of the KLU analysis of the iteration matrix of
     ``attempt``, under the current matching setting."""
-    Wm, _ = legacy_iteration_matrix(dae.M, attempt.J, attempt.dt, Rodas_param(scheme).gamma,
-                                    SimpleNamespace(rscale_to_dense=None))
-    return klu_decomposition(Wm).symbolic.perm
+    return _first_symbolic(dae, attempt, scheme).perm
 
 
 @pytest.mark.skipif(not KLU_AVAILABLE, reason='libklu is not available')
@@ -137,10 +143,15 @@ def test_transcription_under_the_row_matching(model, klu_matching_low, name, arg
     dae, y0 = model(name, 'inline_sparse', *args)
     with linsolver('klu'):
         attempts = _check(dae, y0, _span(tspan, grid), dict(kwargs, scheme=scheme))
-        perm = _first_matching(dae, attempts[0], scheme)
-    assert perm is not None, 'the analysis holds no row matching'
+        sym = _first_symbolic(dae, attempts[0], scheme)
+    assert sym._matched, 'the analysis ran without row matching'
     if name == 'permuted':
-        assert not np.array_equal(perm, np.arange(perm.size)), 'the row matching is the identity'
+        assert sym.perm is not None and not np.array_equal(sym.perm, np.arange(sym.perm.size)), \
+            'the row matching is missing or the identity'
+    else:
+        # Optimal matching on ladder40 is the identity; short-circuiting drops
+        # perm/gather while keeping btf=0 for unsorted legacy CSC.
+        assert sym.perm is None and sym._btf == 0
 
 
 @pytest.mark.skipif(not KLU_AVAILABLE, reason='libklu is not available')
@@ -150,6 +161,8 @@ def test_transcription_on_rendered_alloc_1000(model, grid):
     with linsolver('klu'):
         attempts = _check(dae, y0, _span([0.0, 1.0], grid),
                           dict(scheme='rodas4', rtol=1e-6, atol=1e-8, hmax=1e-2))
-        perm = _first_matching(dae, attempts[0], 'rodas4')
+        sym = _first_symbolic(dae, attempts[0], 'rodas4')
     if klu_backend.klu_matching_enabled() and y0.size >= klu_backend.MATCHING_MIN_N:
-        assert perm is not None, 'the analysis holds no row matching'
+        # Optimal matching on diagonal alloc(1000) is the identity; short-circuiting
+        # drops perm/gather while keeping _matched=True.
+        assert sym._matched and sym.perm is None

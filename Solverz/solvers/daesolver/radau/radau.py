@@ -32,7 +32,7 @@ from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
 from Solverz.solvers.laesolver import model_cache
-from Solverz.solvers.pencil import PencilCache
+from Solverz.solvers.pencil import PencilCache, _freeze_csc_indices
 
 from Solverz.solvers.daesolver.radau import param as P
 
@@ -230,8 +230,12 @@ def Radau(dae: nDAE,
     pbar = tqdm(total=tend - t0) if opt.pbar else None
 
     M = dae.M.tocsc() if hasattr(dae.M, 'tocsc') else dae.M
+    M = _freeze_csc_indices(M)
     p = dae.p
-    pencil = PencilCache(backend=getattr(opt, 'linsolver', None), cache=model_cache(dae))
+    pencil = PencilCache(
+        backend=getattr(opt, 'linsolver', None),
+        cache=model_cache(dae, rgrowth_check_every=5),
+    )
 
     # Constants from SciML tableau.
     GAMMA = P.GAMMA

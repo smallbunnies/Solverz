@@ -585,7 +585,10 @@ def test_factorizations_leave_the_shared_pattern_unchanged(request, model, backe
     b = dae.F(t, y, dae.p)
     _factorize_repeatedly(im, dae.M, J, b)
     if backend == 'klu':
-        assert (im.cache.symbolic.perm is not None) == matching
+        # Identity matchings (dae_test, ladder-rendered) are short-circuited to
+        # perm=None on sorted CSC; permuted carries a non-identity matching.
+        expects_perm = matching and name == 'permuted'
+        assert (im.cache.symbolic.perm is not None) == expects_perm
     else:
         assert im.cache.superlu is not None
     # the SuperLU ordering and a KLU analysis with a matching are computed again

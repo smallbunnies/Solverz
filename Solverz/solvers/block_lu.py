@@ -26,6 +26,7 @@ import scipy.sparse as sps
 from scipy.sparse.csgraph import connected_components, maximum_bipartite_matching
 
 from Solverz.solvers.laesolver import KLUCache, lu_decomposition
+from Solverz.solvers.pencil import _InputPattern
 
 __all__ = ["BlockTriangularSolver", "_submatrix_gather"]
 
@@ -93,8 +94,7 @@ class BlockTriangularSolver:
         self.lu22 = None
         self.lu33 = None
         self._cache33 = KLUCache()
-        self._indptr = A0.indptr.copy()
-        self._indices = A0.indices.copy()
+        self._pattern = _InputPattern(A0)
 
         if const_row_mask is None or self.n == 0:
             self.lu_full = lu_decomposition(A0, backend=backend, cache=self.cache)
@@ -210,14 +210,13 @@ class BlockTriangularSolver:
         """
         if self.mode == "const":
             return 0
-        A_csc = A_csc.tocsc()
+        if getattr(A_csc, "format", None) != "csc":
+            A_csc = A_csc.tocsc()
         if not A_csc.has_canonical_format:
             A_csc.sum_duplicates()
             A_csc.sort_indices()
         if self.mode == "block":
-            if (A_csc.indptr.shape == self._indptr.shape
-                    and np.array_equal(A_csc.indptr, self._indptr)
-                    and np.array_equal(A_csc.indices, self._indices)):
+            if self._pattern.holds(A_csc):
                 self._W32 = self._build_sub(A_csc.data, self._w32_spec)
                 W33 = self._build_sub(A_csc.data, self._w33_spec)
                 self.lu33 = None

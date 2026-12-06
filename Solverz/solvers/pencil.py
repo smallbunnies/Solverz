@@ -37,7 +37,9 @@ __all__ = [
     "_equal_pattern",
     "_keys",
     "_csc_float64",
+    "_freeze_csc_indices",
     "_assemble_w",
+    "_assemble_adams_bdf",
     "_assemble_pencil_real",
     "_assemble_pencil_complex",
 ]
@@ -88,6 +90,34 @@ def _assemble_w(m_slot, m_val, j_slot, j_val, dtgamma, indices, j_dup, j_sum, w,
             w[p] = v * s
         else:
             w[p] = 0.0
+
+
+@njit(cache=True)
+def _assemble_adams_bdf(m_slot, m_val, j_slot, j_val, h, l1, diff_eqn, indices, w, rscale):
+    """Assemble row-scaled ``diag(rscale) (diag(row_scale_J) J - l1 M)`` for
+    :func:`Solverz.solvers.daesolver.adams_bdf.AdamsBDF` on the union pattern."""
+    nnz = w.shape[0]
+    n = rscale.shape[0]
+    for p in range(nnz):
+        w[p] = 0.0
+    for k in range(m_slot.shape[0]):
+        w[m_slot[k]] -= l1 * m_val[k]
+    for k in range(j_slot.shape[0]):
+        p = j_slot[k]
+        s_j = h if diff_eqn[indices[p]] else 1.0
+        w[p] += s_j * j_val[k]
+    for r in range(n):
+        rscale[r] = 0.0
+    for p in range(nnz):
+        a = abs(w[p])
+        r = indices[p]
+        if a > rscale[r] or a != a:
+            rscale[r] = a
+    for r in range(n):
+        rm = rscale[r]
+        rscale[r] = 1.0 / (rm if rm > 1e-30 else 1e-30)
+    for p in range(nnz):
+        w[p] *= rscale[indices[p]]
 
 
 @njit(cache=True)
@@ -229,6 +259,33 @@ def _csc_float64(A, n):
     return getattr(A, 'format', None) == 'csc' and A.shape == (n, n) and A.data.dtype == np.float64
 
 
+def _freeze_csc_indices(A):
+    """Return a CSC view of ``A`` whose ``indptr`` and ``indices`` are
+    contiguous read-only int32 arrays backed by immutable memory (leaving
+    ``A`` itself untouched), so :class:`_InputPattern` and
+    :meth:`KLUSymbolic.matches` can use their O(1) memory-identity fast path.
+
+    Returns ``A`` unchanged if it is not CSC, already holds immutable read-only
+    int32 indices, or its dimensions exceed int32.
+    """
+    if getattr(A, 'format', None) != 'csc':
+        return A
+    if max(A.shape[0], A.shape[1], A.nnz) >= np.iinfo(np.int32).max:
+        return A
+    indptr, indices = A.indptr, A.indices
+    if (not indptr.flags.writeable and not indices.flags.writeable
+            and indptr.dtype == np.int32 and indices.dtype == np.int32
+            and _immutable_root(indptr)[0] and _immutable_root(indices)[0]):
+        return A
+    indptr_ro = np.array(indptr, dtype=np.int32, copy=True, order='C')
+    indices_ro = np.array(indices, dtype=np.int32, copy=True, order='C')
+    indptr_ro.flags.writeable = False
+    indices_ro.flags.writeable = False
+    out = csc_array((A.data, indices_ro, indptr_ro), shape=A.shape)
+    out.has_canonical_format = bool(getattr(A, 'has_canonical_format', False))
+    return out
+
+
 class PencilCache:
     """Cached union-pattern assembler and factorizer for ``W = alpha * M + beta * J``.
 
@@ -278,6 +335,10 @@ class PencilCache:
             ) if val is not None
         }
         if cache is None:
+            # PencilCache tracks >5x alpha ratio jumps and passes force_check=True
+            # on rejections/jumps while keeping rcond_check_every=1, so periodic
+            # O(nnz) rgrowth checks every 5 refactors avoid redundant scans.
+            guard_kwargs.setdefault('rgrowth_check_every', 5)
             self.cache = KLUCache(use_refactor=None, **guard_kwargs)
         else:
             if guard_kwargs:

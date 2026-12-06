@@ -51,10 +51,16 @@ import warnings
 
 import numpy as np
 from numpy import linalg
-from scipy.sparse import diags_array, csc_matrix, issparse
+from scipy.sparse import diags_array, csc_array, csc_matrix, issparse
 from tqdm import tqdm
 
 from Solverz.solvers.daesolver.utilities import *
+from Solverz.solvers.pencil import (
+    _UnionPattern,
+    _assemble_adams_bdf,
+    _csc_float64,
+    _freeze_csc_indices,
+)
 
 _TRACE = []
 _TRACE_ON = os.environ.get('ADAMSBDF_TRACE', '0') == '1'
@@ -82,7 +88,7 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
     if opt.hmax is None:
         opt.hmax = abs(tend - t0)
 
-    M = (dae.M if issparse(dae.M) else csc_matrix(dae.M)).tocsc()
+    M = _freeze_csc_indices((dae.M if issparse(dae.M) else csc_matrix(dae.M)).tocsc())
     Mcoo = M.tocoo()
     diff_rows = Mcoo.row.astype(int)
     diff_cols = Mcoo.col.astype(int)
@@ -139,10 +145,13 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
     J_cached = _eval_J(dae, t, y0, vsize, getattr(opt, 'numJac', False))
     stats.nJeval += 1
     Jcurrent = True
-    klu_cache = KLUCache()
+    klu_cache = KLUCache(rgrowth_check_every=5)
     linsolver_backend = getattr(opt, 'linsolver', None)
     lu = rscale = None
     cached_h = cached_order = None
+    pat_state = {'pat': None}
+    last_factor_h = None
+    prev_rejected = False
 
     maxit = max(getattr(opt, 'ndfmaxit', 4) or 4, 8)
     pbar = tqdm(total=tend - t0) if opt.pbar else None
@@ -197,9 +206,20 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
 
         if (cached_h is None or abs(cached_h - h) > 1e-12 * max(h, 1.0)
                 or cached_order != K):
+            cur_h = abs(float(h))
+            ratio_jump = False
+            if last_factor_h is not None:
+                ratio_jump = (
+                    (last_factor_h == 0.0 and cur_h != 0.0)
+                    or (last_factor_h > 0.0 and (cur_h / last_factor_h > 5.0 or cur_h / last_factor_h < 0.2))
+                )
+            last_factor_h = cur_h
+            fc = prev_rejected or ratio_jump
+            prev_rejected = False
             lu = None
             lu, rscale = _build_lu(M, h, J_cached, l1, DiffEqn,
-                                   backend=linsolver_backend, cache=klu_cache)
+                                   backend=linsolver_backend, cache=klu_cache,
+                                   pat_state=pat_state, force_check=fc)
             stats.ndecomp += 1
             cached_h, cached_order = h, K
 
@@ -239,6 +259,7 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
 
         if not success:
             stats.nreject += 1
+            prev_rejected = True
             if not Jcurrent:
                 J_cached = _eval_J(dae, t, y_n, vsize, getattr(opt, 'numJac', False))
                 stats.nJeval += 1
@@ -271,6 +292,7 @@ def AdamsBDF(dae: nDAE, tspan, y0, opt: Opt = None):
 
         if err > opt.rtol:
             stats.nreject += 1
+            prev_rejected = True
             if K == 2:
                 order = 1
                 n_at_curr = 0
@@ -436,15 +458,31 @@ def _eval_J(dae, t, y, vsize, eval_numjac=False):
     return dae.J(t, y, dae.p)
 
 
-def _build_lu(M, h, J, l1, DiffEqn, backend=None, cache=None):
+def _build_lu(M, h, J, l1, DiffEqn, backend=None, cache=None, *, pat_state=None, force_check: bool = False):
     M_csc = M if issparse(M) else csc_matrix(M)
     J_csc = J if issparse(J) else csc_matrix(J)
+    n = M_csc.shape[0]
+    if _csc_float64(M_csc, n) and _csc_float64(J_csc, n):
+        pat = pat_state['pat'] if pat_state is not None else None
+        if pat is None or not (pat.m.holds(M_csc) and pat.j.holds(J_csc)):
+            pat = _UnionPattern(M_csc, J_csc, n)
+            if pat_state is not None:
+                pat_state['pat'] = pat
+        w = np.empty(pat.indices.shape[0], dtype=np.float64)
+        rscale = np.empty(n, dtype=np.float64)
+        _assemble_adams_bdf(
+            pat.m_slot, M_csc.data, pat.j_slot, J_csc.data,
+            float(h), float(l1), DiffEqn, pat.indices, w, rscale,
+        )
+        W = csc_array((w, pat.indices, pat.indptr), shape=(n, n))
+        W.has_canonical_format = True
+        return lu_decomposition(W, backend=backend, cache=cache, force_check=force_check), rscale
     row_scale_J = np.where(DiffEqn, h, 1.0)
     W = diags_array(row_scale_J, format='csc') @ J_csc - l1 * M_csc
     row_max = np.max(np.abs(W), axis=1).toarray().ravel()
     rscale = 1.0 / np.maximum(row_max, 1e-30)
     W = diags_array(rscale, format='csc') @ W
-    return lu_decomposition(W, backend=backend, cache=cache), rscale
+    return lu_decomposition(W, backend=backend, cache=cache, force_check=force_check), rscale
 
 
 def _yp(F_val, diff_rows, diff_cols, diff_vals):
