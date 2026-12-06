@@ -1422,14 +1422,11 @@ def test_rgrowth_periodic_check_and_solver_defaults():
         seen_rg.append(cache.rgrowth_check_every)
         return orig_fwc(A, cache, *args, **kwargs)
 
-    # Temporarily patch laesolver._factor_with_cache (the reference used by lu_decomposition)
-    import Solverz.solvers.laesolver as lae_mod
-    orig_lae_fwc = lae_mod._factor_with_cache
-    lae_mod._factor_with_cache = _spy_fwc
+    kb._factor_with_cache = _spy_fwc
     try:
         Radau(ndae, [0.0, 1.0], y0, Opt(rtol=1e-5, atol=1e-8, hinit=0.1, linsolver="klu"))
     finally:
-        lae_mod._factor_with_cache = orig_lae_fwc
+        kb._factor_with_cache = orig_fwc
     assert seen_rg and all(v == 5 for v in seen_rg)
     assert model_cache(ndae) is pre_cache and pre_cache.rgrowth_check_every == 1
 

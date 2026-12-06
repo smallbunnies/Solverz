@@ -10,9 +10,9 @@ Provides:
 - :func:`_assemble_pencil_real` and :func:`_assemble_pencil_complex`: unscaled
   real and complex pencil kernels for ``alpha * M + beta * J``.
 - :class:`PencilCache`: reusable pencil assembler + factorizer sharing one
-  canonical union pattern and one :class:`KLUCache` across both real and complex
-  shifted pencils (used by Radau IIA(5), SolDT Matrix Padé, and similar implicit
-  integrators).
+  canonical union pattern and one :class:`LinearSolverCache` across both real
+  and complex shifted pencils (used by Radau IIA(5), SolDT Matrix Padé, and
+  similar implicit integrators).
 """
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ import numpy as np
 from numba import njit
 from scipy.sparse import csc_array
 
-from Solverz.solvers.klu_backend import (
-    KLUCache,
+from Solverz.solvers.linalg_backend import (
+    LinearSolverCache,
     _fast_ro_match,
     _immutable_root,
     _same_readonly_buf,
 )
-from Solverz.solvers.laesolver import lu_decomposition
+from Solverz.solvers.laesolver import get_linsolver_backend, lu_decomposition, resolve_backend
 
 __all__ = [
     "UnionPattern",
@@ -291,14 +291,13 @@ class PencilCache:
 
     Both real and complex shifted pencils built from the same ``(M, J)``
     patterns share one canonical CSC :class:`UnionPattern` and one
-    :class:`KLUCache`:
+    :class:`LinearSolverCache`:
     1. Per-step pencil assembly skips SciPy sparse addition and canonicalization.
-    2. Real KLU and complex KLU (``klu_z_decomposition``) share a single cached
-       ``KLUSymbolic`` ordering and pool separate real/complex ``klu_numeric*``
-       handles for guarded in-place ``klu_refactor`` / ``klu_z_refactor``;
-       SuperLU shares a single ``SuperLUOrdering``.
-    3. Every assembled ``W`` owns a fresh ``data`` buffer and every live KLU
-       factor owns its own ``klu_numeric*`` handle so multiple live
+    2. Real and complex factorizations share a single pattern fingerprint,
+       symbolic analysis (e.g. KLU real/complex symbolic, SuperLU column
+       ordering, or static CSC-to-CSR gather map), and guarded in-place
+       refactorization where supported by the backend.
+    3. Every assembled ``W`` owns a fresh ``data`` buffer so multiple live
        factorizations (e.g., Radau's real + complex stages or Padé's multiple
        poles) never overwrite each other.
     """
@@ -315,7 +314,7 @@ class PencilCache:
     def __init__(
         self,
         backend=None,
-        cache: KLUCache = None,
+        cache: LinearSolverCache = None,
         *,
         use_refactor: bool = None,
         refactor_min_n: int = None,
@@ -339,12 +338,16 @@ class PencilCache:
             # on rejections/jumps while keeping rcond_check_every=1, so periodic
             # O(nnz) rgrowth checks every 5 refactors avoid redundant scans.
             guard_kwargs.setdefault('rgrowth_check_every', 5)
-            self.cache = KLUCache(use_refactor=None, **guard_kwargs)
+            if backend is not None:
+                be = get_linsolver_backend(resolve_backend(backend))
+                self.cache = be.create_cache(use_refactor=None, **guard_kwargs)
+            else:
+                self.cache = LinearSolverCache(use_refactor=None, **guard_kwargs)
         else:
             if guard_kwargs:
                 raise ValueError(
-                    f"cannot pass KLUCache guard arguments {sorted(guard_kwargs)} together with an external "
-                    f"cache; configure them on the KLUCache instance instead"
+                    f"cannot pass LinearSolverCache guard arguments {sorted(guard_kwargs)} together with an external "
+                    f"cache; configure them on the cache instance instead"
                 )
             self.cache = cache
         self._use_refactor = None if use_refactor is None else bool(use_refactor)

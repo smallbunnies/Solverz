@@ -50,6 +50,8 @@ __all__ = [
     'fdae_solver',
     'Opt',
     'set_linsolver', 'get_linsolver', 'linsolver', 'KLU_AVAILABLE', 'KLU_Z_AVAILABLE',
+    'register_linsolver', 'unregister_linsolver', 'available_linsolvers', 'get_linsolver_backend',
+    'LinearSolverBackend', 'LinearFactor', 'LinearSolverCache',
     'set_klu_matching', 'klu_matching_enabled',
     'set_klu_refactor', 'klu_refactor_enabled', 'klu_refactor_min_n', 'klu_refactor',
     'KLU_REFACTOR_AVAILABLE', 'KLU_Z_REFACTOR_AVAILABLE',
