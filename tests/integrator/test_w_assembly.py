@@ -292,12 +292,26 @@ def _counting(monkeypatch):
     return calls
 
 
+def _freeze_pattern(A):
+    """Freeze the index arrays (and their owning base) of a hand-built CSC matrix."""
+    for arr in (A.indptr, A.indices):
+        cur = arr
+        while isinstance(cur, np.ndarray):
+            cur.flags.writeable = False
+            cur = cur.base
+
+
+def _same_calls(calls, expected):
+    return len(calls) == len(expected) and all(a is b for a, b in zip(calls, expected))
+
+
 def test_a_rendered_J_is_recognized_by_memory(model, monkeypatch):
     dae, y0 = model('ladder', 'rendered', 12)
     t, y, J1 = _point(dae, y0)
     J2 = dae.J(t + 0.1, y * 0.9, dae.p)
-    # SciPy hands out a new view of the shared indices with every Jacobian
+    # SciPy hands out a new view of the shared read-only indices with every Jacobian
     assert J2.indices is not J1.indices and np.shares_memory(J2.indices, J1.indices)
+    assert not J1.indptr.flags.writeable and not J1.indices.flags.writeable
     calls = _counting(monkeypatch)
     im = _matrix(y0.size)
     Wm1, _, _ = im.build(dae.M, J1, 0.1, GAMMAS[0])
@@ -306,7 +320,8 @@ def test_a_rendered_J_is_recognized_by_memory(model, monkeypatch):
         Wm, rscale, _ = im.build(dae.M, J, 0.1, GAMMAS[1])
         _check(Wm, rscale, dae.M, J, 0.1, GAMMAS[1])
         assert im._pattern is pat and Wm.indptr is pat.indptr
-    assert calls == []
+    # Rendered J never falls through to value comparison (only writeable dae.M does)
+    assert all(c is dae.M for c in calls)
 
 
 def test_an_inline_J_is_compared_by_value(model, monkeypatch):
@@ -320,16 +335,18 @@ def test_an_inline_J_is_compared_by_value(model, monkeypatch):
     pat = im._pattern
     Wm, rscale, _ = im.build(dae.M, J2, 0.1, GAMMAS[0])
     _check(Wm, rscale, dae.M, J2, 0.1, GAMMAS[0])
-    assert im._pattern is pat and len(calls) == 1
-    # J2 is now recognized by its memory
+    assert im._pattern is pat and _same_calls(calls, [dae.M, J2])
+    # Writeable J2 is still compared by value so in-place index edits are caught
     im.build(dae.M, J2, 0.1, GAMMAS[1])
-    assert im._pattern is pat and len(calls) == 1
+    assert im._pattern is pat and _same_calls(calls, [dae.M, J2, dae.M, J2])
 
 
 def test_a_J_of_another_pattern_rebuilds_the_union(monkeypatch):
     M = csc_array(np.diag([1.0, 0.0, 1.0]))
+    _freeze_pattern(M)
     A = np.array([[2.0, 1.0, 0.0], [1.0, -3.0, 0.5], [0.0, 0.5, 1.0]])
     J1 = csc_array(A)
+    _freeze_pattern(J1)
     B = A.copy()
     B[2, 0] = 0.25
     J2 = csc_array(B)
@@ -356,18 +373,20 @@ def test_a_J_of_another_pattern_rebuilds_the_union(monkeypatch):
     assert p1b is p1 and p2 is not p1 and p3 is not p2 and p3b is p3 and p4 is not p3
     assert p5 is not p4 and p6 is not p5
     assert p2.indices.size == p1.indices.size + 1 and _byte_equal(p3.indices, p1.indices)
-    # J1 to J1 and J3 to J3 by memory; J2, J3, J4, J5 and J6 compared once each
-    assert len(calls) == 5
+    # Read-only M and J1->J1 hit O(1) memory recognition; writeable J3->J3 and pattern changes compare by value
+    assert _same_calls(calls, [J2, J3, J3, J4, J5, J6])
 
 
 def test_a_view_of_another_part_of_one_buffer_is_another_pattern(monkeypatch):
-    """The indices of ``J2`` are a view of the same buffer as those of
-    ``J1``, of the same size, and the two share one ``indptr``: only the
-    whole of a buffer is recognized by memory, so ``J2`` is compared by
-    value and rebuilds the union."""
+    """The indices of ``J2`` are a view of another slice of the same read-only
+    buffer as those of ``J1``, of the same size, and the two share one
+    read-only ``indptr``: the fast path checks buffer address, so ``J2`` is
+    compared by value and rebuilds the union."""
     M = csc_array(np.diag([1.0, 0.0, 1.0]))
+    _freeze_pattern(M)
     buf = np.array([0, 1, 2, 2, 1, 2, 0, 2], dtype=np.int32)
     indptr = np.array([0, 2, 3, 4], dtype=np.int32)
+    buf.flags.writeable = indptr.flags.writeable = False
     J1 = csc_array((np.array([2.0, 1.0, 0.5, 1.5]), buf[:4], indptr), shape=(3, 3))
     J2 = csc_array((np.array([1.0, -3.0, 0.5, 1.5]), buf[4:], indptr), shape=(3, 3))
     assert J1.indptr is J2.indptr and J1.indices.base is buf and J2.indices.base is buf
@@ -378,7 +397,7 @@ def test_a_view_of_another_part_of_one_buffer_is_another_pattern(monkeypatch):
     p1 = im._pattern
     Wm, rscale, _ = im.build(M, J2, 0.37, GAMMAS[0])
     _check(Wm, rscale, M, J2, 0.37, GAMMAS[0])
-    assert im._pattern is not p1 and len(calls) == 1 and calls[0] is J2
+    assert im._pattern is not p1 and _same_calls(calls, [J2])
 
 
 def test_the_values_of_M_are_read_at_every_assembly():

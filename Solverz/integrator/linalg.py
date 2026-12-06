@@ -58,14 +58,14 @@ class IterationMatrix:
     taken until then, since the last bits of a run would then depend on what
     the process ran before it.
 
-    The pattern is checked at every assembly. ``M`` and ``J`` with the arrays
-    of the previous assembly, as every Jacobian of a rendered model has, are
-    recognized by memory; other arrays are compared by value, and a different
-    pattern, as a user's ``J`` may return, rebuilds the union. ``M.data`` is
-    read at every assembly, so a value changed by the modification protocol
-    enters the next ``W``; ``reset`` makes the next assembly compare both
-    patterns by value, since the protocol may also have changed the arrays of
-    ``M`` in place.
+    The pattern is checked at every assembly. ``M`` and ``J`` with the
+    read-only arrays of the previous assembly, as every Jacobian of a rendered
+    model has, are recognized by memory; writeable arrays and other arrays are
+    compared by value, and a different pattern, as a user's ``J`` may return,
+    rebuilds the union. ``M.data`` is read at every assembly, so a value
+    changed by the modification protocol enters the next ``W``; ``reset``
+    makes the next assembly compare both patterns by value, since the protocol
+    may also have changed the arrays of ``M`` in place.
 
     Buffers. Every assembly writes a new data array and a new ``rscale``. A
     factorization keeps its ``rscale`` for its solves, and the KLU object

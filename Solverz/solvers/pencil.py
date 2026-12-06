@@ -20,7 +20,12 @@ import numpy as np
 from numba import njit
 from scipy.sparse import csc_array
 
-from Solverz.solvers.klu_backend import KLUCache
+from Solverz.solvers.klu_backend import (
+    KLUCache,
+    _fast_ro_match,
+    _immutable_root,
+    _same_readonly_buf,
+)
 from Solverz.solvers.laesolver import lu_decomposition
 
 __all__ = [
@@ -109,26 +114,7 @@ def _assemble_pencil_complex(m_slot, m_val, j_slot, j_val, alpha, beta, w):
         w[j_slot[k]] += beta * j_val[k]
 
 
-def _same_memory(a, ref):
-    """Whether the array ``a`` is ``ref``, or a contiguous view of exactly the
-    memory of ``ref``.
-
-    SciPy builds every ``csc_array`` with ``indices[:nnz]``, a new view of the
-    array it is given, so the ``indices`` of two Jacobians of a rendered
-    model are two views of one array, not one object. A view whose bytes
-    cover the whole of the array that owns the memory starts at its first
-    byte. ``ref`` is kept alive by the caller, so the owner cannot be freed
-    and its memory handed to another array.
-    """
-    if a is ref:
-        return True
-    if ref is None:
-        return False
-    owner = a if a.base is None else a.base
-    ref_owner = ref if ref.base is None else ref.base
-    return (owner is ref_owner and type(owner) is np.ndarray and owner.base is None
-            and a.dtype == ref.dtype and a.shape == ref.shape
-            and a.flags.c_contiguous and ref.flags.c_contiguous and a.nbytes == owner.nbytes)
+_same_memory = _same_readonly_buf
 
 
 def _equal_pattern(A, indptr, indices):
@@ -141,31 +127,57 @@ class _InputPattern:
     """The pattern of ``M`` or ``J`` for which the slots of a ``_UnionPattern``
     were computed.
 
-    ``indptr`` and ``indices`` are the caller's arrays, kept to recognize the
-    next matrix by its memory, which costs no pass over the pattern. A matrix
-    with other arrays is compared by value with the private copies, since
-    each Jacobian of an inline model, for one, comes with new arrays of the
-    same pattern; it then becomes the matrix recognized by memory.
+    Read-only ``indptr`` and ``indices`` backed by immutable memory (such as
+    every Jacobian of a rendered model) are recognized in O(1) by memory
+    identity. Writeable arrays, views of writeable buffers, and distinct
+    buffers are compared by value against private copies so an in-place index
+    mutation cannot reuse stale assembly slots.
     """
 
-    __slots__ = ('indptr', 'indices', 'indptr_copy', 'indices_copy')
+    __slots__ = (
+        'indptr', 'indices',
+        '_indptr_owner', '_indices_owner',
+        '_indptr_addr', '_indices_addr',
+        'indptr_copy', 'indices_copy',
+    )
 
     def __init__(self, A):
-        self.indptr, self.indices = A.indptr, A.indices
+        self.indptr = self.indices = None
+        self._indptr_owner = self._indices_owner = None
+        self._indptr_addr = self._indices_addr = 0
         self.indptr_copy, self.indices_copy = A.indptr.copy(), A.indices.copy()
+        self._cache_ro(A.indptr, A.indices)
+
+    def _cache_ro(self, indptr, indices):
+        if not indptr.flags.writeable and not indices.flags.writeable:
+            ok_p, owner_p = _immutable_root(indptr)
+            if ok_p:
+                ok_i, owner_i = _immutable_root(indices)
+                if ok_i:
+                    self.indptr = indptr
+                    self.indices = indices
+                    self._indptr_owner = owner_p
+                    self._indices_owner = owner_i
+                    self._indptr_addr = indptr.ctypes.data
+                    self._indices_addr = indices.ctypes.data
 
     def holds(self, A, equal_fn=None):
-        if _same_memory(A.indptr, self.indptr) and _same_memory(A.indices, self.indices):
+        ro_p = self.indptr
+        if (ro_p is not None
+                and _fast_ro_match(A.indptr, ro_p, self._indptr_owner, self._indptr_addr)
+                and _fast_ro_match(A.indices, self.indices, self._indices_owner, self._indices_addr)):
             return True
         cmp = _equal_pattern if equal_fn is None else equal_fn
         if cmp(A, self.indptr_copy, self.indices_copy):
-            self.indptr, self.indices = A.indptr, A.indices
+            self._cache_ro(A.indptr, A.indices)
             return True
         return False
 
     def forget(self):
-        """Compare the next matrix by value, after its arrays may have been changed in place."""
+        """Drop cached read-only references so the next matrix is compared by value."""
         self.indptr = self.indices = None
+        self._indptr_owner = self._indices_owner = None
+        self._indptr_addr = self._indices_addr = 0
 
 
 def _keys(A, n):
