@@ -115,7 +115,7 @@ def _assemble_adams_bdf(m_slot, m_val, j_slot, j_val, h, l1, diff_eqn, indices, 
             rscale[r] = a
     for r in range(n):
         rm = rscale[r]
-        rscale[r] = 1.0 / (rm if rm > 1e-30 else 1e-30)
+        rscale[r] = 1.0 / (rm if (rm > 1e-30 or rm != rm) else 1e-30)
     for p in range(nnz):
         w[p] *= rscale[indices[p]]
 

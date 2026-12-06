@@ -1398,11 +1398,45 @@ def test_rgrowth_periodic_check_and_solver_defaults():
     assert im_def.cache.rgrowth_check_every == 5
     assert im_leg.cache.rgrowth_check_every == 1
 
-    # model_cache defaults to 1, accepts rgrowth_check_every on first creation without mutating existing
-    obj_a, obj_b = SimpleNamespace(), SimpleNamespace()
-    assert model_cache(obj_a).rgrowth_check_every == 1
-    assert model_cache(obj_a, rgrowth_check_every=5).rgrowth_check_every == 1
-    assert model_cache(obj_b, rgrowth_check_every=5).rgrowth_check_every == 5
+    # model_cache stays at safe default rgrowth_check_every=1 before and after Radau,
+    # while Radau scopes rgrowth_check_every=5 strictly to its pencil factorizations
+    # even when model_cache(dae) already existed before Radau ran.
+    from Solverz import Eqn, Model, Ode, Opt, Radau, Var, made_numerical
+    import Solverz.solvers.klu_backend as kb
+
+    m = Model()
+    m.x = Var("x", 1.0)
+    m.y = Var("y", 1.0)
+    m.f = Ode("f", -m.x ** 3 + 0.5 * m.y ** 2, m.x)
+    m.g = Eqn("g", m.x ** 2 + m.y ** 2 - 2.0)
+    dae, y0 = m.create_instance()
+    ndae = made_numerical(dae, y0, sparse=True)
+
+    # Pre-create model_cache(ndae) (simulating an earlier Rodas4 or beuler call)
+    pre_cache = model_cache(ndae)
+    assert pre_cache.rgrowth_check_every == 1
+    seen_rg = []
+    orig_fwc = kb._factor_with_cache
+
+    def _spy_fwc(A, cache, *args, **kwargs):
+        seen_rg.append(cache.rgrowth_check_every)
+        return orig_fwc(A, cache, *args, **kwargs)
+
+    # Temporarily patch laesolver._factor_with_cache (the reference used by lu_decomposition)
+    import Solverz.solvers.laesolver as lae_mod
+    orig_lae_fwc = lae_mod._factor_with_cache
+    lae_mod._factor_with_cache = _spy_fwc
+    try:
+        Radau(ndae, [0.0, 1.0], y0, Opt(rtol=1e-5, atol=1e-8, hinit=0.1, linsolver="klu"))
+    finally:
+        lae_mod._factor_with_cache = orig_lae_fwc
+    assert seen_rg and all(v == 5 for v in seen_rg)
+    assert model_cache(ndae) is pre_cache and pre_cache.rgrowth_check_every == 1
+
+    # Fresh model with no prior cache also leaves model_cache at 1 after Radau
+    ndae_fresh = made_numerical(dae, y0, sparse=True)
+    Radau(ndae_fresh, [0.0, 1.0], y0, Opt(rtol=1e-5, atol=1e-8, hinit=0.1, linsolver="klu"))
+    assert model_cache(ndae_fresh).rgrowth_check_every == 1
 
     # Periodic rgrowth_check_every=5 skips refactors 1..4, triggers on #5, and honors force_check=True
     def _tri3(eps):
@@ -1452,6 +1486,20 @@ def test_freeze_csc_indices_and_internal_solver_parity():
     assert A_ro.indptr.dtype == np.int32 and not A_ro.indptr.flags.writeable
     assert A_ro.indices.dtype == np.int32 and not A_ro.indices.flags.writeable
     assert _freeze_csc_indices(A_ro) is A_ro
+
+    # _assemble_adams_bdf preserves NaN in rscale and W identically to SciPy fallback
+    from Solverz.solvers.pencil import _UnionPattern, _assemble_adams_bdf
+    M_nan = sp.csc_array(np.diag([1.0, 0.0, 1.0]))
+    J_nan = sp.csc_array(np.array([[2.0, 0.5, 0.0], [0.5, np.nan, 0.2], [0.0, 0.2, 3.0]]))
+    diff_eqn = np.array([True, False, True], dtype=bool)
+    pat = _UnionPattern(M_nan, J_nan, 3)
+    w_out = np.empty(pat.indices.shape[0], dtype=np.float64)
+    rs_out = np.empty(3, dtype=np.float64)
+    _assemble_adams_bdf(pat.m_slot, M_nan.data, pat.j_slot, J_nan.data, 0.1, 1.0, diff_eqn, pat.indices, w_out, rs_out)
+    W_ref = sp.diags_array(np.where(diff_eqn, 0.1, 1.0), format="csc") @ J_nan - 1.0 * M_nan
+    rs_ref = 1.0 / np.maximum(np.max(np.abs(W_ref), axis=1).toarray().ravel(), 1e-30)
+    assert np.isnan(rs_out[1]) and np.isnan(rs_ref[1])
+    np.testing.assert_allclose(rs_out[[0, 2]], rs_ref[[0, 2]], rtol=1e-15, atol=1e-15)
 
     # Sparse DAE parity between KLU and SuperLU for ode15s, AdamsBDF, PE
     m = Model()
