@@ -640,6 +640,8 @@ def _out(kit):
     dae, y0 = kit.model(kit.base)
     F = dae.F
     plain = nDAE(dae.M, lambda t, y, p: F(t, y, p), dae.J, dae.p)
+    if hasattr(dae, '_solverz_has_explicit_t'):
+        plain._solverz_has_explicit_t = dae._solverz_has_explicit_t
     opt = kit.opt()
     a = solve(dae, [0, 1], y0, kit.alg, opt)
     b = solve(plain, [0, 1], y0, kit.alg, opt)

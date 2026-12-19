@@ -1,7 +1,16 @@
+import inspect
+
 from scipy.sparse import issparse
 
 from Solverz.solvers.block_lu import BlockTriangularSolver
 from Solverz.solvers.nlaesolver.utilities import *
+
+
+def _fn_takes_out(fn) -> bool:
+    try:
+        return 'out' in inspect.signature(getattr(fn, 'py_func', fn), follow_wrapped=False).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 @ae_io_parser
@@ -48,8 +57,10 @@ def nr_method(eqn: nAE,
     stats = Stats('Newton')
     tol = opt.ite_tol
     p = eqn.p
-    df = eqn.F(y, p)
+    f_takes_out = _fn_takes_out(eqn.F)
+    df = np.array(eqn.F(y, p), copy=True)
     stats.nfeval += 1
+    y = np.array(y, dtype=np.result_type(y, df), copy=True)
     # Reuse the KLU symbolic ordering across the iterations and across the
     # calls: the Jacobian pattern of an nAE is fixed, so only its values change
     # between Newton steps, and a repeated solve of the same equations must not
@@ -82,9 +93,15 @@ def nr_method(eqn: nAE,
         else:
             dy = solve(J, df, backend=opt.linsolver, cache=cache)
             stats.ndecomp += 1
-        y = y - dy
+        if dy.dtype == y.dtype and dy.shape == y.shape:
+            np.subtract(y, dy, out=y)
+        else:
+            y = y - dy
         stats.nsolve += 1
-        df = eqn.F(y, p)
+        if f_takes_out:
+            eqn.F(y, p, out=df)
+        else:
+            np.copyto(df, eqn.F(y, p))
         stats.nfeval += 1
 
     if np.max(np.abs(df)) < tol:

@@ -187,10 +187,15 @@ class Rosenbrock(Algorithm):
         """
         tab = self.tableau
         n, s = integ.n, tab.s
+        spmv_add = None
+        if not integ.opts.legacy_compat:
+            from Solverz.solvers import sparse_ops
+            spmv_add = sparse_ops.get_op('spmv_add')
         c = SimpleNamespace(K=np.zeros((n, s)),
                             dtb=np.empty(s), dtbd=np.empty(s),
                             alpha_cols=[tab.alpha[:, j] for j in range(s)],
-                            gt_cols=[tab.gammatilde[:, j] for j in range(s)])
+                            gt_cols=[tab.gammatilde[:, j] for j in range(s)],
+                            spmv_add=spmv_add)
         for name in ('Fs', 'dfdt0', 'rhs', 'tmp', 'sum1', 'sum2', 'y1', 'utilde', 'x'):
             setattr(c, name, np.empty(n))
         if self.interpolation == 'hermite':
@@ -214,6 +219,8 @@ class Rosenbrock(Algorithm):
         K, rhs, tmp, x = c.K, c.rhs, c.tmp, c.x
         sum1, sum2, y1, Fs, dfdt0 = c.sum1, c.sum2, c.y1, c.Fs, c.dfdt0
         g, a = tab.g, tab.a
+        legacy = integ.opts.legacy_compat
+        spmv_add = None if legacy else c.spmv_add
 
         F0 = integ.F0()
         ft = integ.dFdt()
@@ -230,10 +237,13 @@ class Rosenbrock(Algorithm):
             np.multiply(sum1, dt, out=y1)
             np.add(y0, y1, out=y1)
             integ.F(t + dt * a[j], y1, out=Fs)
-            # the product allocates, as in legacy: for a sparse M SciPy
-            # accumulates it into fresh zeros, which turns -0.0 into +0.0, and
-            # a product into a buffer need not give the same bits
-            np.add(Fs, M @ sum2, out=rhs)
+            if legacy:
+                # the product allocates, as in legacy: for a sparse M SciPy
+                # accumulates it into fresh zeros, which turns -0.0 into +0.0, and
+                # a product into a buffer need not give the same bits
+                np.add(Fs, M @ sum2, out=rhs)
+            else:
+                spmv_add(M, sum2, Fs, 1.0, 1.0, out=rhs)
             np.multiply(dfdt0, g[j], out=tmp)
             np.add(rhs, tmp, out=rhs)
             W.solve(rhs, out=x)

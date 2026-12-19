@@ -25,9 +25,11 @@ References
 - SciML/OrdinaryDiffEq.jl, OrdinaryDiffEqFIRK module, RadauIIA5.
 """
 
+import inspect
 from typing import List
 import numpy as np
 
+from Solverz.solvers import sparse_ops
 from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
@@ -35,6 +37,13 @@ from Solverz.solvers.laesolver import model_cache
 from Solverz.solvers.pencil import PencilCache, _freeze_csc_indices
 
 from Solverz.solvers.daesolver.radau import param as P
+
+
+def _fn_takes_out(fn) -> bool:
+    try:
+        return 'out' in inspect.signature(getattr(fn, 'py_func', fn), follow_wrapped=False).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 # Lagrange basis through (0, c1, c2, 1) for the Radau IIA(5)
@@ -253,7 +262,27 @@ def Radau(dae: nDAE,
 
     t = t0
     y = y0.copy()
-    f_n = dae.F(t, y, p)   # SciML "fsalfirst" — derivative at step start
+    f_takes_out = _fn_takes_out(dae.F)
+    spmv = sparse_ops.get_op('spmv')
+    f_n = np.empty(vsize, dtype=np.float64)
+    ff1 = np.empty(vsize, dtype=np.float64)
+    ff2 = np.empty(vsize, dtype=np.float64)
+    ff3 = np.empty(vsize, dtype=np.float64)
+    f0_buf = np.empty(vsize, dtype=np.float64)
+    y_stage = np.empty(vsize, dtype=np.float64)
+    Mw1 = np.empty(vsize, dtype=np.float64)
+    Mw2 = np.empty(vsize, dtype=np.float64)
+    Mw3 = np.empty(vsize, dtype=np.float64)
+    dw1 = np.empty(vsize, dtype=np.float64)
+    dw23 = np.empty(vsize, dtype=np.complex128)
+
+    def _eval_F(t_eval, y_eval, out_buf):
+        if f_takes_out:
+            dae.F(t_eval, y_eval, p, out=out_buf)
+        else:
+            np.copyto(out_buf, dae.F(t_eval, y_eval, p))
+
+    _eval_F(t, y, f_n)   # SciML "fsalfirst" — derivative at step start
     stats.nfeval += 1
 
     z1 = np.zeros(vsize)
@@ -365,26 +394,38 @@ def Radau(dae: nDAE,
         ndw = 1.0
         fail_convergence = True
         k = 0
+        lu1_solve_into = getattr(LU1, 'solve_into', None)
+        lu2_solve_into = getattr(LU2, 'solve_into', None)
         for k in range(nmax_newton):
-            ff1 = dae.F(t + c1 * h, y + z1, p)
-            ff2 = dae.F(t + c2 * h, y + z2, p)
-            ff3 = dae.F(t + c3 * h, y + z3, p)
+            np.add(y, z1, out=y_stage)
+            _eval_F(t + c1 * h, y_stage, ff1)
+            np.add(y, z2, out=y_stage)
+            _eval_F(t + c2 * h, y_stage, ff2)
+            np.add(y, z3, out=y_stage)
+            _eval_F(t + c3 * h, y_stage, ff3)
             stats.nfeval += 3
 
             fw1 = TI11 * ff1 + TI12 * ff2 + TI13 * ff3
             fw2 = TI21 * ff1 + TI22 * ff2 + TI23 * ff3
             fw3 = TI31 * ff1 + TI32 * ff2 + TI33 * ff3
 
-            Mw1 = M @ w1
-            Mw2 = M @ w2
-            Mw3 = M @ w3
+            spmv(M, w1, out=Mw1)
+            spmv(M, w2, out=Mw2)
+            spmv(M, w3, out=Mw3)
 
             rhs1 = fw1 - gamma_dt * Mw1
             rhs2 = fw2 - alpha_dt * Mw2 + beta_dt * Mw3
             rhs3 = fw3 - beta_dt * Mw2 - alpha_dt * Mw3
 
-            dw1 = LU1.solve(rhs1)
-            dw23 = LU2.solve(rhs2 + 1j * rhs3)
+            if lu1_solve_into is not None:
+                lu1_solve_into(rhs1, dw1)
+            else:
+                np.copyto(dw1, LU1.solve(rhs1))
+            rhs23 = rhs2 + 1j * rhs3
+            if lu2_solve_into is not None:
+                lu2_solve_into(rhs23, dw23)
+            else:
+                np.copyto(dw23, LU2.solve(rhs23))
             stats.nsolve += 2
             dw2 = dw23.real
             dw3 = dw23.imag
@@ -444,9 +485,10 @@ def Radau(dae: nDAE,
         # SciML retries the error estimator with a refreshed f0 if the
         # first estimate is too large on the very first step.
         if EEst >= 1.0 and stats.nstep == 0:
-            f0 = dae.F(t, y + utilde, p)
+            np.add(y, utilde, out=y_stage)
+            _eval_F(t, y_stage, f0_buf)
             stats.nfeval += 1
-            utilde = f0 + M @ tmp
+            utilde = f0_buf + M @ tmp
             utilde = LU1.solve(utilde)
             EEst = np.linalg.norm(utilde / scale) / np.sqrt(vsize)
 
@@ -520,7 +562,7 @@ def Radau(dae: nDAE,
 
             t = t_new
             y = y_new
-            f_n = dae.F(t, y, p)
+            _eval_F(t, y, f_n)
             stats.nfeval += 1
             stats.nstep += 1
             if event_truncated:

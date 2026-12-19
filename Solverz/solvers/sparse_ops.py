@@ -105,8 +105,52 @@ def _fallback_submatrix_extractor(A_csc, rows, cols):
     return _submatrix_gather(A_csc, rows, cols)
 
 
+def _sparsetools_spmv_into(A, x, out) -> bool:
+    """Zero-allocation C++ in-place ``out = A @ x`` for CSC/CSR via SciPy sparsetools.
+
+    Returns True when executed in place (bit-identical to ``A @ x``), else False.
+    """
+    fmt = getattr(A, "format", None)
+    if fmt not in ("csc", "csr"):
+        return False
+    if (
+        type(x) is not np.ndarray
+        or type(out) is not np.ndarray
+        or x.ndim != 1
+        or out.ndim != 1
+        or not x.flags.c_contiguous
+        or not out.flags.c_contiguous
+        or not out.flags.writeable
+        or out is x
+        or np.shares_memory(x, out)
+    ):
+        return False
+    m, n = A.shape
+    if x.shape[0] != n or out.shape[0] != m:
+        return False
+    data = A.data
+    if data.dtype != out.dtype or x.dtype != out.dtype:
+        return False
+    if out.dtype not in (np.float64, np.complex128):
+        return False
+    indptr = A.indptr
+    indices = A.indices
+    if indptr.dtype != indices.dtype or indptr.dtype not in (np.int32, np.int64):
+        return False
+    from scipy.sparse import _sparsetools
+
+    out.fill(0.0)
+    if fmt == "csc":
+        _sparsetools.csc_matvec(m, n, indptr, indices, data, x, out)
+    else:
+        _sparsetools.csr_matvec(m, n, indptr, indices, data, x, out)
+    return True
+
+
 def _fallback_spmv(A, x, out=None):
     """Compute ``A @ x``, writing into ``out`` when provided."""
+    if out is not None and _sparsetools_spmv_into(A, x, out):
+        return out
     res = A @ x
     if out is None:
         return res
@@ -116,6 +160,36 @@ def _fallback_spmv(A, x, out=None):
 
 def _fallback_spmv_add(A, x, y, alpha=1.0, beta=1.0, out=None):
     """Compute ``alpha * (A @ x) + beta * y``, writing into ``out`` when provided."""
+    if (
+        out is not None
+        and out is not y
+        and not np.shares_memory(y, out)
+        and _sparsetools_spmv_into(A, x, out)
+    ):
+        if alpha == 1.0:
+            if beta == 1.0:
+                np.add(out, y, out=out)
+            elif beta == -1.0:
+                np.subtract(out, y, out=out)
+            elif beta != 0.0:
+                out += beta * y
+        elif alpha == -1.0:
+            if beta == 1.0:
+                np.subtract(y, out, out=out)
+            elif beta == 0.0:
+                np.negative(out, out=out)
+            else:
+                np.negative(out, out=out)
+                out += beta * y
+        else:
+            np.multiply(out, alpha, out=out)
+            if beta == 1.0:
+                np.add(out, y, out=out)
+            elif beta == -1.0:
+                np.subtract(out, y, out=out)
+            elif beta != 0.0:
+                out += beta * y
+        return out
     prod = A @ x
     if out is None:
         out = np.empty(prod.shape, dtype=np.result_type(prod, y, alpha, beta))
