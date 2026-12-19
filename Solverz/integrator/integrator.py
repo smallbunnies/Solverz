@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 from scipy.sparse import issparse
 
-from Solverz.solvers.daesolver.daeic import DaeIc
+from Solverz.solvers.daesolver.daeic import DaeIc, get_daeic_cache
 from Solverz.solvers.laesolver import get_linsolver, linsolver
 from Solverz.solvers.stats import Stats
 from Solverz.variable.variables import Vars
@@ -88,6 +88,33 @@ def _one_to_one(M, n):
     rows, cols, Mv = pairing
     order = np.argsort(cols)
     return np.ascontiguousarray(rows[order], dtype=np.intp), np.ascontiguousarray(Mv[order])
+
+
+_STATIC_PARAM_SCALARS = (int, float, complex, bool, np.number)
+
+
+def _is_autonomous(dae, p, legacy_compat: bool) -> bool:
+    """Return True iff ``dae`` is guaranteed time-independent and not in
+    ``legacy_compat`` mode.
+
+    Requires ``getattr(dae, '_solverz_has_explicit_t', True) is False`` (stamped
+    by Solverz's code generators; hand-written ``nDAE`` objects without the
+    flag are conservatively treated as non-autonomous) AND ``p`` containing
+    only static numeric arrays/scalars/sparse matrices (rejecting any
+    ``TimeSeriesParam``, callable, or custom time-varying parameter object).
+    """
+    if legacy_compat:
+        return False
+    if getattr(dae, '_solverz_has_explicit_t', True) is not False:
+        return False
+    if isinstance(p, dict):
+        for val in p.values():
+            if val is None or isinstance(val, (np.ndarray, _STATIC_PARAM_SCALARS)) or issparse(val):
+                continue
+            return False
+    elif p is not None:
+        return False
+    return True
 
 
 def _differential_rows(M, n):
@@ -211,6 +238,10 @@ class Integrator:
         self.M = dae.M
         self.p = dae.p
         self.model_epoch = 0
+        self._autonomous = _is_autonomous(dae, self.p, opts.legacy_compat)
+        self._zero_ft = np.zeros(n, dtype=np.float64)
+        self._zero_ft.flags.writeable = False
+        self._daeic_cache = {} if opts.legacy_compat else get_daeic_cache(dae)
         self._F = _residual(dae.F)
         self._J = dae.J
         # caches derived from M, each valid for the model_epoch it was built for
@@ -384,8 +415,15 @@ class Integrator:
         a read-only view, or a copy in ``out``.
 
         The increment of ``'ode23s'`` scales with the step of the first
-        attempt, the one that computes it.
+        attempt, the one that computes it. On provably autonomous models in
+        default (non-legacy) mode, returns a cached read-only zero vector
+        without evaluating ``F``.
         """
+        if self._autonomous:
+            if out is None:
+                return self._zero_ft
+            out.fill(0.0)
+            return out
         if not self._ft_valid:
             self._dfdt(self.F, self._t_start, self.dt, self.uprev, self.F0(), self._ft, self._ft_scratch)
             self._ft_valid = True
@@ -438,7 +476,10 @@ class Integrator:
         raised by the model itself cannot be told apart from a solver
         failure.
         """
-        proxy = SimpleNamespace(M=self.M, p=self.p, F=self._daeic_F, J=self._daeic_J)
+        proxy = SimpleNamespace(
+            M=self.M, p=self.p, F=self._daeic_F, J=self._daeic_J,
+            _daeic_cache=self._daeic_cache,
+        )
         try:
             with linsolver(self._daeic_backend):
                 y = DaeIc(proxy, y, t, self.opts.rtol)
@@ -743,6 +784,7 @@ class Integrator:
         self.M = dae.M
         self.p = dae.p
         self.model_epoch += 1
+        self._autonomous = _is_autonomous(dae, self.p, self.opts.legacy_compat)
         self.linalg.reset()
         y, reason = self._daeic(self.u, self.t)
         if reason is not None:

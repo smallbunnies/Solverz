@@ -41,6 +41,10 @@ def implicit(integ, t, gamma, rhs, y_start=None, out=None, slope=False):
     """
     M, opts = integ.M, integ.opts
     rtol, atol = opts.rtol, opts.atol
+    spmv_add = None
+    if not opts.legacy_compat:
+        from Solverz.solvers import sparse_ops
+        spmv_add = sparse_ops.get_op('spmv_add')
     W = integ.W(gamma)
     hgamma = integ.dt * gamma
     y, G, dz, w, w2 = integ._nl_y, integ._nl_G, integ._nl_dz, integ._nl_w, integ._nl_w2
@@ -51,8 +55,12 @@ def implicit(integ, t, gamma, rhs, y_start=None, out=None, slope=False):
     for k in range(1, MAXIT + 1):
         integ.F(t, y, out=G)
         np.multiply(G, hgamma, out=G)
-        np.subtract(M @ y, G, out=G)
-        np.subtract(G, rhs, out=G)
+        if spmv_add is not None:
+            spmv_add(M, y, G, 1.0, -1.0, out=w)
+            np.subtract(w, rhs, out=G)
+        else:
+            np.subtract(M @ y, G, out=G)
+            np.subtract(G, rhs, out=G)
         W.solve(G, out=dz)
         np.subtract(y, dz, out=y)
         np.abs(y, out=w)
@@ -85,7 +93,10 @@ def implicit(integ, t, gamma, rhs, y_start=None, out=None, slope=False):
     if slope:
         # before y is written, since the caller may pass rhs as a target
         k_out = np.empty(integ.n) if k_out is None else k_out
-        np.subtract(M @ y, rhs, out=k_out)
+        if spmv_add is not None:
+            spmv_add(M, y, rhs, 1.0, -1.0, out=k_out)
+        else:
+            np.subtract(M @ y, rhs, out=k_out)
         np.divide(k_out, hgamma, out=k_out)
     if y_out is None:
         y_out = y.copy()

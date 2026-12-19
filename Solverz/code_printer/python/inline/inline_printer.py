@@ -307,6 +307,7 @@ def made_numerical(eqs: SymEquations,
         num_eqn = nDAE(eqs.M, F, J, p)
     else:
         raise ValueError(f'Unknown equation type {type(eqs)}')
+    num_eqn._solverz_has_explicit_t = eqs_has_explicit_t(eqs)
     if make_hvp:
         num_eqn.HVP = HVP
     if output_code:

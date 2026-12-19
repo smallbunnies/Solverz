@@ -63,6 +63,55 @@ def parse_trigger_func(PARAM: Dict[str, ParamBase]) -> Dict[str, Callable]:
     return func
 
 
+def eqs_has_explicit_t(eqs: SymEquations) -> bool:
+    """Return True if any equation, Intermediate, or parameter in ``eqs``
+    references the time symbol ``t`` or declares a triggerable parameter.
+
+    Used to stamp generated ``nDAE`` instances with ``_solverz_has_explicit_t``
+    so :class:`Solverz.integrator.Integrator` can skip finite-difference
+    ``dF/dt`` probes on provably autonomous systems. ``TimeSeriesParam`` and
+    custom callable parameters are checked dynamically on ``dae.p`` at
+    integration time (and on every ``_modification_protocol``).
+    """
+    from Solverz.sym_algebra.intermediate import all_intermediates
+
+    for param in eqs.PARAM.values():
+        if getattr(param, 'triggerable', False) or getattr(param, 'trigger_fun', None) is not None:
+            return True
+
+    _NON_TIME_SYMS = (iVar, IdxVar, Para, IdxPara, iAliasVar, IdxAliasVar)
+
+    def _is_time_symbol(sym) -> bool:
+        return isinstance(sym, Symbol) and not isinstance(sym, _NON_TIME_SYMS) and sym.name == 't'
+
+    def _expr_has_t(expr) -> bool:
+        if expr is None or not hasattr(expr, 'free_symbols'):
+            return False
+        for sym in expr.free_symbols:
+            if _is_time_symbol(sym):
+                return True
+        return False
+
+    for eqn in eqs.EQNs.values():
+        if isinstance(eqn, KernelEqn):
+            if any(_is_time_symbol(s) for s in eqn.SYMBOLS.values()):
+                return True
+            continue
+        rhs = getattr(eqn, 'body', None) if isinstance(eqn, LoopEqn) else getattr(eqn, 'RHS', None)
+        if _expr_has_t(rhs):
+            return True
+        if rhs is not None and hasattr(rhs, 'atoms'):
+            for node in all_intermediates((rhs,)):
+                if _expr_has_t(node.expr):
+                    return True
+
+    for node in getattr(eqs, '_intermediates', {}).values():
+        if _expr_has_t(node.expr):
+            return True
+
+    return False
+
+
 def _print_var_parser(var_name, suffix: str, var_addr_slice):
     y = iVar('y_' + suffix, internal_use=True)
     if suffix == '':

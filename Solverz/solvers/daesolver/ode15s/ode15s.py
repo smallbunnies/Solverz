@@ -1,15 +1,23 @@
+import inspect
 import warnings
 
 import numpy as np
 from scipy.sparse import csc_array
+from Solverz.solvers import sparse_ops
 from Solverz.solvers.daesolver.utilities import *
 from Solverz.solvers.pencil import (
     _UnionPattern,
-    _assemble_w,
     _csc_float64,
     _freeze_csc_indices,
 )
 from .ntrp15s import ntrp15s
+
+
+def _fn_takes_out(fn) -> bool:
+    try:
+        return 'out' in inspect.signature(getattr(fn, 'py_func', fn), follow_wrapped=False).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 maxk = 5
@@ -111,7 +119,7 @@ def ode15s(dae: nDAE,
     T = np.zeros((n_tspan,))
     T[nt] = t0
     Y = np.zeros((n_tspan, vsize))
-    y0 = DaeIc(dae, y0, t0, opt.rtol)  # check and modify initial values
+    y0 = np.array(DaeIc(dae, y0, t0, opt.rtol), dtype=np.float64, copy=True)  # check and modify initial values
     yp0 = getyp0(dae, y0, t0)
     Y[0, :] = y0
 
@@ -152,6 +160,25 @@ def ode15s(dae: nDAE,
     klu_cache = KLUCache(rgrowth_check_every=5)
     miter_pat = None
     last_hinvGak = None
+    assemble_w = sparse_ops.get_op('assemble_w')
+    spmv = sparse_ops.get_op('spmv')
+    f_takes_out = _fn_takes_out(dae.F)
+    eps = float(np.finfo(float).eps)
+
+    # Preallocated work buffers reused across all time steps and Newton iterations.
+    F_buf = np.empty(vsize, dtype=np.float64)
+    rhs = np.empty(vsize, dtype=np.float64)
+    del_ = np.empty(vsize, dtype=np.float64)
+    psi = np.empty(vsize, dtype=np.float64)
+    pred = np.empty(vsize, dtype=np.float64)
+    y1 = np.empty(vsize, dtype=np.float64)
+    difkp1 = np.empty(vsize, dtype=np.float64)
+    invwt_buf = np.empty(vsize, dtype=np.float64)
+    abs_y = np.empty(vsize, dtype=np.float64)
+    work = np.empty(vsize, dtype=np.float64)
+    mv_in = np.empty(vsize, dtype=np.float64)
+    mv_out = np.empty(vsize, dtype=np.float64)
+    g_scaled = np.empty(maxk, dtype=np.float64)
 
     def _build_miter(dfdy_cur, hinvGak_cur):
         nonlocal miter_pat
@@ -162,13 +189,13 @@ def ode15s(dae: nDAE,
                 pat = miter_pat = _UnionPattern(M_cur, dfdy_cur, vsize)
             w = np.empty(pat.indices.shape[0], dtype=np.float64)
             rs = np.empty(vsize, dtype=np.float64)
-            _assemble_w(pat.m_slot, M_cur.data, pat.j_slot, dfdy_cur.data,
-                        float(hinvGak_cur), pat.indices, pat.j_dup, pat.j_sum, w, rs)
+            assemble_w(pat.m_slot, M_cur.data, pat.j_slot, dfdy_cur.data,
+                       float(hinvGak_cur), pat.indices, pat.j_dup, pat.j_sum, w, rs)
             Miter_cur = csc_array((w, pat.indices, pat.indptr), shape=(vsize, vsize))
             Miter_cur.has_canonical_format = True
             return Miter_cur, rs
         Miter_cur = M_cur - hinvGak_cur * dfdy_cur
-        rs = RowScale(Miter_cur)
+        rs = np.asarray(RowScale(Miter_cur), dtype=np.float64).reshape(-1)
         Miter_cur = diags_array(rs, format='csc') @ Miter_cur
         return Miter_cur, rs
 
@@ -215,6 +242,7 @@ def ode15s(dae: nDAE,
         Miter, backend=linsolver_backend, cache=klu_cache,
         force_check=_need_force_check(hinvGak),
     )
+    lu_solve_into = getattr(lu, 'solve_into', None)
     stats.ndecomp += 1
     havrate = False
 
@@ -253,6 +281,7 @@ def ode15s(dae: nDAE,
                 Miter, backend=linsolver_backend, cache=klu_cache,
                 force_check=_need_force_check(hinvGak),
             )
+            lu_solve_into = getattr(lu, 'solve_into', None)
             stats.ndecomp = stats.ndecomp + 1
             havrate = False
 
@@ -263,7 +292,8 @@ def ode15s(dae: nDAE,
 
             while not gotynew:
                 # Compute the constant terms in the equation for y1.
-                psi = (dif[:, 0:K] @ (G[0:K].reshape((-1, 1)) * invGa[k - 1])).reshape(-1)
+                np.multiply(G[0:K], invGa[k - 1], out=g_scaled[0:K])
+                np.matmul(dif[:, 0:K], g_scaled[0:K], out=psi)
 
                 # Predict a solution at t + dt.
                 tnew = t + dt
@@ -271,11 +301,12 @@ def ode15s(dae: nDAE,
                     tnew = tend  # Hit end point exactly.
 
                 dt = tnew - t  # Purify dt.
-                pred = y0 + np.sum(dif[:, 0:K], 1)
-                y1 = pred.copy()
+                np.sum(dif[:, 0:K], axis=1, out=pred)
+                np.add(y0, pred, out=pred)
+                np.copyto(y1, pred)
 
                 # Initialize difkp1 to zero for the iteration to compute y1.
-                difkp1 = np.zeros(vsize)
+                difkp1.fill(0.0)
 
                 if opt.normcontrol:
                     # Compute the norm of y1.
@@ -283,36 +314,54 @@ def ode15s(dae: nDAE,
 
                     # Calculate invwt and minnrm for norm control.
                     invwt = 1 / max(max(np.linalg.norm(y0), normynew), threshold)
-                    minnrm = 100 * np.finfo(float).eps * (normynew * invwt)
+                    minnrm = 100 * eps * (normynew * invwt)
                 else:
                     # Calculate invwt and minnrm without norm control.
-                    abs_y = np.abs(y0)
-                    abs_ynew = np.abs(y1)
-                    invwt = 1 / np.maximum(np.maximum(abs_y, abs_ynew), threshold)
-                    minnrm = 100 * np.finfo(float).eps * np.linalg.norm(y1 * invwt, ord=np.inf)
+                    np.abs(y0, out=abs_y)
+                    np.abs(y1, out=work)
+                    np.maximum(abs_y, work, out=invwt_buf)
+                    np.maximum(invwt_buf, threshold, out=invwt_buf)
+                    np.reciprocal(invwt_buf, out=invwt_buf)
+                    invwt = invwt_buf
+                    np.multiply(y1, invwt, out=work)
+                    np.abs(work, out=work)
+                    minnrm = 100.0 * eps * float(np.max(work))
 
                 tooslow = False
+                M_cur = M_ro if dae.M is M else dae.M
                 # Iterate with simplified Newton method
                 for iter in range(1, opt.ode15smaxit + 1):
 
-                    # Compute the right-hand side (rhs)
-                    rhs = hinvGak * dae.F(tnew, y1, p) - dae.M @ (psi + difkp1)
+                    # Compute the right-hand side (rhs) into preallocated buffers
+                    if f_takes_out:
+                        dae.F(tnew, y1, p, out=F_buf)
+                    else:
+                        np.copyto(F_buf, dae.F(tnew, y1, p))
+                    np.add(psi, difkp1, out=mv_in)
+                    spmv(M_cur, mv_in, out=mv_out)
+                    np.multiply(F_buf, hinvGak, out=rhs)
+                    np.subtract(rhs, mv_out, out=rhs)
 
                     # Account for row scaling
-                    rhs = rscale * rhs
+                    np.multiply(rhs, rscale, out=rhs)
 
                     # Solve the linear system to get del
-                    del_ = lu.solve(rhs)  # Assuming odesolve is defined elsewhere
+                    if lu_solve_into is not None:
+                        lu_solve_into(rhs, del_)
+                    else:
+                        np.copyto(del_, lu.solve(rhs))
 
                     # Compute the norm of del
                     if opt.normcontrol:
                         newnrm = np.linalg.norm(del_) * invwt
                     else:
-                        newnrm = np.linalg.norm(del_ * invwt, ord=np.inf)
+                        np.multiply(del_, invwt, out=work)
+                        np.abs(work, out=work)
+                        newnrm = float(np.max(work))
 
-                    # Update difkp1 and y1
-                    difkp1 = difkp1 + del_
-                    y1 = pred + difkp1
+                    # Update difkp1 and y1 in place
+                    np.add(difkp1, del_, out=difkp1)
+                    np.add(pred, difkp1, out=y1)
 
                     # Check convergence criteria
                     if newnrm <= minnrm:
@@ -390,6 +439,7 @@ def ode15s(dae: nDAE,
                         Miter, backend=linsolver_backend, cache=klu_cache,
                         force_check=_need_force_check(hinvGak, explicit_force=True),
                     )
+                    lu_solve_into = getattr(lu, 'solve_into', None)
                     stats.ndecomp += 1
                     havrate = False
 
@@ -397,7 +447,9 @@ def ode15s(dae: nDAE,
             if opt.normcontrol:
                 err = np.linalg.norm(difkp1) * invwt * erconst[k - 1]
             else:
-                err = np.linalg.norm(difkp1 * invwt, ord=np.inf) * erconst[k - 1]
+                np.multiply(difkp1, invwt, out=work)
+                np.abs(work, out=work)
+                err = float(np.max(work)) * erconst[k - 1]
 
             # Check for non-negative constraints and update error if necessary
             # if nonNegative and (err <= rtol) and np.any(ynew[idxNonNegative] < 0):
@@ -427,7 +479,10 @@ def ode15s(dae: nDAE,
                         if opt.normcontrol:
                             errkm1 = np.linalg.norm(dif[:, k - 1] + difkp1) * invwt * erconst[k - 2]
                         else:
-                            errkm1 = np.linalg.norm((dif[:, k - 1] + difkp1) * invwt, ord=np.inf) * erconst[k - 2]
+                            np.add(dif[:, k - 1], difkp1, out=work)
+                            np.multiply(work, invwt, out=work)
+                            np.abs(work, out=work)
+                            errkm1 = float(np.max(work)) * erconst[k - 2]
 
                         hkm1 = absh * max(0.1, 0.769 * (opt.rtol / errkm1) ** (1 / k))  # 1/1.3
 
@@ -458,6 +513,7 @@ def ode15s(dae: nDAE,
                     Miter, backend=linsolver_backend, cache=klu_cache,
                     force_check=_need_force_check(hinvGak, explicit_force=True),
                 )
+                lu_solve_into = getattr(lu, 'solve_into', None)
                 stats.ndecomp += 1
                 havrate = False
 
@@ -537,7 +593,9 @@ def ode15s(dae: nDAE,
                 if opt.normcontrol:
                     errkm1 = np.linalg.norm(dif[:, k - 1]) * invwt * erconst[k - 2]
                 else:
-                    errkm1 = np.linalg.norm(dif[:, k - 1] * invwt, ord=np.inf) * erconst[k - 2]
+                    np.multiply(dif[:, k - 1], invwt, out=work)
+                    np.abs(work, out=work)
+                    errkm1 = float(np.max(work)) * erconst[k - 2]
 
                 temp = 1.3 * (errkm1 / opt.rtol) ** (1 / k)
                 if temp > 0.1:
@@ -554,7 +612,9 @@ def ode15s(dae: nDAE,
                 if opt.normcontrol:
                     errkp1 = np.linalg.norm(dif[:, k + 1]) * invwt * erconst[k]
                 else:
-                    errkp1 = np.linalg.norm(dif[:, k + 1] * invwt, ord=np.inf) * erconst[k]
+                    np.multiply(dif[:, k + 1], invwt, out=work)
+                    np.abs(work, out=work)
+                    errkp1 = float(np.max(work)) * erconst[k]
 
                 temp = 1.4 * (errkp1 / opt.rtol) ** (1 / (k + 2))
                 if temp > 0.1:
@@ -573,9 +633,9 @@ def ode15s(dae: nDAE,
                     k = kopt
                     K = k
 
-        # update the integration one step
+        # update the integration one step (copy into y0 so y1 buffer stays distinct)
         t = tnew
-        y0 = y1
+        np.copyto(y0, y1)
 
         if opt.normcontrol:
             normy = normynew
