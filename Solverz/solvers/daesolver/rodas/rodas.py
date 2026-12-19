@@ -2,7 +2,7 @@ import os
 import sys
 import warnings
 
-from Solverz.solvers._fast_loop import maybe_solve_dae
+from Solverz.solvers._solver_backend import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import *
 from Solverz.solvers.daesolver.rodas.param import Rodas_param
 
@@ -89,9 +89,9 @@ def Rodas(dae: nDAE,
     t0 = tspan[0]
     if t0 > tend:
         raise ValueError(f't0: {t0} > tend: {tend}')
-    fast_sol = maybe_solve_dae(dae, tspan, y0, method=opt.scheme, opt=opt)
-    if fast_sol is not None:
-        return fast_sol
+    cpp_sol = maybe_solve_dae(dae, tspan, y0, method=opt.scheme, opt=opt)
+    if cpp_sol is not None:
+        return cpp_sol
 
     stats = Stats(opt.scheme)
 

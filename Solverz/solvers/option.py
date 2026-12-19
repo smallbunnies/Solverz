@@ -27,7 +27,7 @@ class Opt:
                  max_it=100,
                  profile=False,
                  linsolver=None,
-                 fast_loop: Literal['auto', True, False] = 'auto'):
+                 solver_backend: Literal['auto', 'cpp', 'python'] = 'auto'):
         self.atol = atol
         self.rtol = rtol
         self.f_savety = f_savety
@@ -57,8 +57,13 @@ class Opt:
         # register_linsolver) overrides this solve, degrading along
         # requested -> 'klu' -> 'superlu' when unavailable.
         self.linsolver = linsolver
-        if not (fast_loop == 'auto' or isinstance(fast_loop, bool)):
+        if not isinstance(solver_backend, str):
             raise ValueError(
-                f"fast_loop must be 'auto', True, or False; got {fast_loop!r}"
+                f"solver_backend must be 'auto', 'cpp', or 'python'; got {solver_backend!r}"
             )
-        self.fast_loop = fast_loop
+        normalized_backend = solver_backend.lower()
+        if normalized_backend not in ('auto', 'cpp', 'python'):
+            raise ValueError(
+                f"solver_backend must be 'auto', 'cpp', or 'python'; got {solver_backend!r}"
+            )
+        self.solver_backend = normalized_backend

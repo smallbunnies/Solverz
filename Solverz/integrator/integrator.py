@@ -130,10 +130,12 @@ def _differential_rows(M, n):
     return D
 
 
-def _try_fast_loop(dae, tspan, y0, alg, opt, callbacks=(), tstops=()):
-    if opt is not None and getattr(opt, 'fast_loop', 'auto') is False:
-        return None
-    from Solverz.solvers._fast_loop import maybe_solve_integrator
+def _try_solver_backend(dae, tspan, y0, alg, opt, callbacks=(), tstops=()):
+    if opt is not None:
+        sb = getattr(opt, 'solver_backend', 'auto')
+        if isinstance(sb, str) and sb.lower() == 'python':
+            return None
+    from Solverz.solvers._solver_backend import maybe_solve_integrator
     return maybe_solve_integrator(
         dae,
         tspan,
@@ -163,13 +165,13 @@ def solve(dae, tspan, y0, alg=None, opt=None, *, callbacks=(), tstops=()):
     _warn_scheme(opt, alg)
     if opt is not None and opt.profile:
         start = perf_counter()
-        sol = _try_fast_loop(dae, tspan, y0, alg, opt, callbacks, tstops)
+        sol = _try_solver_backend(dae, tspan, y0, alg, opt, callbacks, tstops)
         if sol is None:
             sol = Integrator(dae, tspan, y0, alg, opt, callbacks, tstops).solve()
         end = perf_counter()
         print(f"Time elapsed: {end - start}s")
         return sol
-    sol = _try_fast_loop(dae, tspan, y0, alg, opt, callbacks, tstops)
+    sol = _try_solver_backend(dae, tspan, y0, alg, opt, callbacks, tstops)
     if sol is not None:
         return sol
     return Integrator(dae, tspan, y0, alg, opt, callbacks, tstops).solve()

@@ -30,7 +30,7 @@ from typing import List
 import numpy as np
 
 from Solverz.solvers import sparse_ops
-from Solverz.solvers._fast_loop import maybe_solve_dae
+from Solverz.solvers._solver_backend import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
@@ -175,9 +175,9 @@ def Radau(dae: nDAE,
     tend = float(tspan[-1])
     if t0 > tend:
         raise ValueError(f't0: {t0} > tend: {tend}')
-    fast_sol = maybe_solve_dae(dae, tspan, y0, method='radau', opt=opt)
-    if fast_sol is not None:
-        return fast_sol
+    cpp_sol = maybe_solve_dae(dae, tspan, y0, method='radau', opt=opt)
+    if cpp_sol is not None:
+        return cpp_sol
 
     stats = Stats('Radau5')
 

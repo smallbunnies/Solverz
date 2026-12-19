@@ -2,8 +2,8 @@
 
 ``Solverz`` remains 100% standalone when ``Solarz`` is not installed: all
 imports of ``Solarz.solvers.native_loops`` are lazy and guarded by
-``try/except ImportError``. When ``opt.fast_loop`` is ``False``, no import
-or capability check is performed at all.
+``try/except ImportError``. When ``opt.solver_backend`` is ``'python'``, no
+import or capability check is performed at all.
 """
 from __future__ import annotations
 
@@ -12,11 +12,23 @@ from typing import Any, Sequence
 
 import numpy as np
 
+_VALID_SOLVER_BACKENDS = ('auto', 'cpp', 'python')
 
-def _resolve_fast_loop(opt: Any) -> Any:
+
+def _resolve_solver_backend(opt: Any) -> str:
     if opt is None:
         return 'auto'
-    return getattr(opt, 'fast_loop', 'auto')
+    raw = getattr(opt, 'solver_backend', 'auto')
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"solver_backend must be 'auto', 'cpp', or 'python'; got {raw!r}"
+        )
+    sb = raw.lower()
+    if sb not in _VALID_SOLVER_BACKENDS:
+        raise ValueError(
+            f"solver_backend must be 'auto', 'cpp', or 'python'; got {raw!r}"
+        )
+    return sb
 
 
 def _import_native_loops():
@@ -28,42 +40,42 @@ def _import_native_loops():
 
 
 def maybe_solve_nr(eqn: Any, y0: Any, opt: Any = None):
-    """Dispatch ``nr_method`` to Solarz Mode-2 when eligible; else return ``None``."""
-    fl = _resolve_fast_loop(opt)
-    if fl is False:
+    """Dispatch ``nr_method`` to Solarz C++ solver when eligible; else return ``None``."""
+    sb = _resolve_solver_backend(opt)
+    if sb == 'python':
         return None
 
     if np.iscomplexobj(y0):
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                "Mode-2 fast_loop=True requested for nr_method, but complex initial state y0 is unsupported"
+                "solver_backend='cpp' requested for nr_method, but complex initial state y0 is unsupported"
             )
         return None
 
     if getattr(eqn, 'constant_jac_rows', None) is not None:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                "Mode-2 fast_loop=True requested for nr_method, but constant_jac_rows requires Mode-1 BlockTriangularSolver"
+                "solver_backend='cpp' requested for nr_method, but constant_jac_rows requires Python BlockTriangularSolver"
             )
         return None
 
     nl = _import_native_loops()
     if nl is None:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                "Mode-2 fast_loop=True requested for nr_method, but Solarz.solvers.native_loops is not installed"
+                "solver_backend='cpp' requested for nr_method, but Solarz.solvers.native_loops is not installed"
             )
         return None
 
-    ok, reason = nl.can_use_fast_loop(eqn, 'nr', opt)
+    ok, reason = nl.can_use_cpp_solver(eqn, 'nr', opt)
     if not ok:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                f"Mode-2 fast_loop=True requested for nr_method but unavailable: {reason}"
+                f"solver_backend='cpp' requested for nr_method but unavailable: {reason}"
             )
         return None
 
-    return nl.solve_nr(eqn, y0, opt, fast_loop=True)
+    return nl.solve_nr(eqn, y0, opt, solver_backend='cpp')
 
 
 def maybe_solve_integrator(
@@ -77,26 +89,26 @@ def maybe_solve_integrator(
     tstops: Sequence[float] = (),
     validate: Any = None,
 ):
-    """Dispatch ``Solverz.integrator.solve`` / ``Algorithm.__call__`` to Solarz Mode-2."""
-    fl = _resolve_fast_loop(opt)
-    if fl is False:
+    """Dispatch ``Solverz.integrator.solve`` / ``Algorithm.__call__`` to Solarz C++ solver."""
+    sb = _resolve_solver_backend(opt)
+    if sb == 'python':
         return None
 
     nl = _import_native_loops()
     if nl is None:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                "Mode-2 fast_loop=True requested, but Solarz.solvers.native_loops is not installed"
+                "solver_backend='cpp' requested, but Solarz.solvers.native_loops is not installed"
             )
         return None
 
-    ok, reason = nl.can_use_fast_loop(
+    ok, reason = nl.can_use_cpp_solver(
         dae, alg, opt, callbacks=callbacks, tstops=tstops
     )
     if not ok:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                f"Mode-2 fast_loop=True requested for {type(alg).__name__} but unavailable: {reason}"
+                f"solver_backend='cpp' requested for {type(alg).__name__} but unavailable: {reason}"
             )
         return None
 
@@ -111,7 +123,7 @@ def maybe_solve_integrator(
         opt=opt,
         callbacks=callbacks,
         tstops=tstops,
-        fast_loop=True,
+        solver_backend='cpp',
     )
 
 
@@ -125,23 +137,23 @@ def maybe_solve_dae(
     fixed_step_size: float | None = None,
 ):
     """Dispatch legacy/function DAE solvers (``Rodas``, ``Radau``, ``ode15s``,
-    ``implicit_trapezoid``, ``backward_euler``) to Solarz Mode-2 when eligible."""
-    fl = _resolve_fast_loop(opt)
-    if fl is False:
+    ``implicit_trapezoid``, ``backward_euler``) to Solarz C++ solver when eligible."""
+    sb = _resolve_solver_backend(opt)
+    if sb == 'python':
         return None
 
     nl = _import_native_loops()
     if nl is None:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                f"Mode-2 fast_loop=True requested for {method!r}, but Solarz.solvers.native_loops is not installed"
+                f"solver_backend='cpp' requested for {method!r}, but Solarz.solvers.native_loops is not installed"
             )
         return None
 
     eff_opt = opt
     if fixed_step_size is not None:
         if fixed_step_size <= 0:
-            if fl is True:
+            if sb == 'cpp':
                 raise ValueError(f"step_size must be positive, got {fixed_step_size!r}")
             return None
         eff_opt = copy.copy(opt) if opt is not None else None
@@ -149,11 +161,11 @@ def maybe_solve_dae(
             eff_opt.fix_h = True
             eff_opt.hinit = float(fixed_step_size)
 
-    ok, reason = nl.can_use_fast_loop(dae, method, eff_opt)
+    ok, reason = nl.can_use_cpp_solver(dae, method, eff_opt)
     if not ok:
-        if fl is True:
+        if sb == 'cpp':
             raise RuntimeError(
-                f"Mode-2 fast_loop=True requested for {method!r} but unavailable: {reason}"
+                f"solver_backend='cpp' requested for {method!r} but unavailable: {reason}"
             )
         return None
 
@@ -163,7 +175,7 @@ def maybe_solve_dae(
         y0,
         method=method,
         opt=eff_opt,
-        fast_loop=True,
+        solver_backend='cpp',
     )
 
 
