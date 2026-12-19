@@ -1,4 +1,4 @@
-from typing import Callable
+from typing import Callable, Literal
 
 
 class Opt:
@@ -26,7 +26,8 @@ class Opt:
                  numJac=False,
                  max_it=100,
                  profile=False,
-                 linsolver=None):
+                 linsolver=None,
+                 fast_loop: Literal['auto', True, False] = 'auto'):
         self.atol = atol
         self.rtol = rtol
         self.f_savety = f_savety
@@ -56,3 +57,8 @@ class Opt:
         # register_linsolver) overrides this solve, degrading along
         # requested -> 'klu' -> 'superlu' when unavailable.
         self.linsolver = linsolver
+        if not (fast_loop == 'auto' or isinstance(fast_loop, bool)):
+            raise ValueError(
+                f"fast_loop must be 'auto', True, or False; got {fast_loop!r}"
+            )
+        self.fast_loop = fast_loop

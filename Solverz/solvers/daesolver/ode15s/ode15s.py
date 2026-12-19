@@ -4,6 +4,7 @@ import warnings
 import numpy as np
 from scipy.sparse import csc_array
 from Solverz.solvers import sparse_ops
+from Solverz.solvers._fast_loop import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import *
 from Solverz.solvers.pencil import (
     _UnionPattern,
@@ -88,14 +89,18 @@ def ode15s(dae: nDAE,
     """
     if opt is None:
         opt = Opt()
-    stats = Stats('ode15s')
-
-    vsize = y0.shape[0]
     tspan = np.array(tspan)
     tend = tspan[-1]
     t0 = tspan[0]
     if t0 > tend:
         raise ValueError(f't0: {t0} > tend: {tend}')
+    fast_sol = maybe_solve_dae(dae, tspan, y0, method='ode15s', opt=opt)
+    if fast_sol is not None:
+        return fast_sol
+
+    stats = Stats('ode15s')
+
+    vsize = y0.shape[0]
     if opt.hmax is None:
         opt.hmax = np.abs(tend - t0)
     nt = 0

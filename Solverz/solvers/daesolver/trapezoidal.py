@@ -1,3 +1,4 @@
+from Solverz.solvers._fast_loop import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import *
 
 
@@ -47,6 +48,12 @@ def implicit_trapezoid(dae: nDAE,
     tspan = np.array(tspan)
     T_initial = tspan[0]
     T_end = tspan[-1]
+    if T_end >= T_initial:
+        fast_sol = maybe_solve_dae(
+            dae, tspan, y0, method='trapezoid', opt=opt, fixed_step_size=dt
+        )
+        if fast_sol is not None:
+            return fast_sol
     nt = 0
     tt = T_initial
     t0 = tt
