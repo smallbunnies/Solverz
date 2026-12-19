@@ -12,6 +12,7 @@ from Solverz.solvers.klu_backend import (
     klu_z_decomposition,
 )
 from Solverz.solvers.laesolver import model_cache, sp_decomposition
+from Solverz.solvers.linalg_backend import InPlaceLinearFactor
 from Solverz.solvers.pencil import PencilCache
 
 
@@ -60,12 +61,12 @@ def test_pencil_shares_klu_symbolic_between_real_and_complex():
     M, J, rng = _sample_pair(100, seed=2)
     pc = PencilCache(backend="klu")
     lu_r = pc.factor_real(M, J, alpha=-2.0, beta=1.0)
-    assert isinstance(lu_r, klu_decomposition)
+    assert isinstance(lu_r, InPlaceLinearFactor) and not isinstance(lu_r, sp_decomposition)
     sym = pc.cache.symbolic
     assert sym is not None
 
     lu_c = pc.factor_complex(M, J, alpha=-(1.0 + 2.5j), beta=1.0)
-    assert isinstance(lu_c, klu_z_decomposition)
+    assert isinstance(lu_c, InPlaceLinearFactor) and not isinstance(lu_c, sp_decomposition)
     assert lu_c.symbolic is sym
     assert pc.cache.symbolic is sym
 

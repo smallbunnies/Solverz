@@ -879,6 +879,28 @@ def _check_rgrowth(sym: KLUSymbolic, num_ptr, Ax_ptr, common: _kluCommon, is_com
     return ok, int(common.status), float(common.rgrowth)
 
 
+def _get_or_create_ctypes_state(cache: LinearSolverCache) -> _KLUCacheState:
+    """Return the ctypes KLU cache state slot inside ``cache``.
+
+    Uses ``cache._backend_states['klu']`` when unset or already owned by
+    ctypes KLU. When another KLU backend (such as ``SolarzKLUBackend``) owns
+    ``'klu'``, isolates ctypes state under ``'klu_ctypes'`` so fallback
+    attempts never collide with foreign state objects.
+    """
+    state = cache._backend_states.get("klu")
+    if isinstance(state, _KLUCacheState):
+        return state
+    if state is None:
+        state = _KLUCacheState(cache._max_pool)
+        cache._backend_states["klu"] = state
+        return state
+    state = cache._backend_states.get("klu_ctypes")
+    if not isinstance(state, _KLUCacheState):
+        state = _KLUCacheState(cache._max_pool)
+        cache._backend_states["klu_ctypes"] = state
+    return state
+
+
 def _factor_with_cache(
     A,
     cache: LinearSolverCache,
@@ -898,10 +920,7 @@ def _factor_with_cache(
             raise RuntimeError("libklu not available")
         shape, nnz, indptr, indices, data = _as_int32_csc(A)
 
-    state = cache._backend_states.get("klu")
-    if state is None:
-        state = _KLUCacheState(cache._max_pool)
-        cache._backend_states["klu"] = state
+    state = _get_or_create_ctypes_state(cache)
 
     stats = cache.stats
     sym = state.symbolic
@@ -1279,8 +1298,12 @@ class klu_decomposition:
         self._num = None
         self._cache_ref = None
         if cache is not None:
-            if cache.symbolic is None and symbolic is not None and symbolic.ptr:
-                cache.symbolic = symbolic
+            if isinstance(symbolic, KLUSymbolic) and symbolic.ptr:
+                state = _get_or_create_ctypes_state(cache)
+                if state.symbolic is None:
+                    state.symbolic = symbolic
+                    if cache._pattern is not symbolic.pattern:
+                        cache._pattern = symbolic.pattern
             dec = _factor_with_cache(
                 A, cache, is_complex=False, tol=tol, matching=matching,
                 use_refactor=use_refactor, force_check=force_check,
@@ -1301,7 +1324,8 @@ class klu_decomposition:
         self.nnz = nnz
         self._n = shape[0]
 
-        if symbolic is not None and symbolic.ptr and symbolic.matches(shape, nnz, indptr, indices):
+        if (isinstance(symbolic, KLUSymbolic) and symbolic.ptr
+                and symbolic.matches(shape, nnz, indptr, indices)):
             sym = symbolic
         else:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=False)
@@ -1499,8 +1523,12 @@ class klu_z_decomposition:
         self._num = None
         self._cache_ref = None
         if cache is not None:
-            if cache.symbolic is None and symbolic is not None and symbolic.ptr:
-                cache.symbolic = symbolic
+            if isinstance(symbolic, KLUSymbolic) and symbolic.ptr:
+                state = _get_or_create_ctypes_state(cache)
+                if state.symbolic is None:
+                    state.symbolic = symbolic
+                    if cache._pattern is not symbolic.pattern:
+                        cache._pattern = symbolic.pattern
             dec = _factor_with_cache(
                 A, cache, is_complex=True, tol=tol, matching=matching,
                 use_refactor=use_refactor, force_check=force_check,
@@ -1521,7 +1549,8 @@ class klu_z_decomposition:
         self.nnz = nnz
         self._n = shape[0]
 
-        if symbolic is not None and symbolic.ptr and symbolic.matches(shape, nnz, indptr, indices):
+        if (isinstance(symbolic, KLUSymbolic) and symbolic.ptr
+                and symbolic.matches(shape, nnz, indptr, indices)):
             sym = symbolic
         else:
             sym = _build_symbolic(shape, nnz, indptr, indices, data, matching, is_complex=True)
@@ -1717,23 +1746,28 @@ class KLUBackend:
         return LinearSolverCache(**opts)
 
     def init_cache_state(self, cache: LinearSolverCache) -> _KLUCacheState:
-        state = cache._backend_states.get("klu")
-        if state is None:
-            state = _KLUCacheState(cache._max_pool)
-            cache._backend_states["klu"] = state
-        return state
+        return _get_or_create_ctypes_state(cache)
 
     def seed_cache(self, target_cache: LinearSolverCache, shared_cache: LinearSolverCache, n: int) -> None:
-        sym = shared_cache.symbolic
-        if (sym is not None and not sym._matched
+        st = shared_cache._backend_states.get("klu_ctypes")
+        if not isinstance(st, _KLUCacheState):
+            st = shared_cache._backend_states.get("klu")
+        sym = st.symbolic if isinstance(st, _KLUCacheState) else None
+        if (isinstance(sym, KLUSymbolic) and not sym._matched
                 and not (_MATCHING and n >= MATCHING_MIN_N)):
-            target_cache.symbolic = sym
+            t_state = _get_or_create_ctypes_state(target_cache)
+            t_state.symbolic = sym
+            if target_cache._pattern is not sym.pattern:
+                target_cache._pattern = sym.pattern
 
     def publish_cache(self, source_cache: LinearSolverCache, shared_cache: LinearSolverCache, factor) -> None:
         if isinstance(factor, (klu_decomposition, klu_z_decomposition)):
             sym = factor.symbolic
-            if sym is not None and not sym._matched:
-                shared_cache.symbolic = sym
+            if isinstance(sym, KLUSymbolic) and not sym._matched:
+                s_state = _get_or_create_ctypes_state(shared_cache)
+                s_state.symbolic = sym
+                if shared_cache._pattern is not sym.pattern:
+                    shared_cache._pattern = sym.pattern
 
     def factor(
         self,

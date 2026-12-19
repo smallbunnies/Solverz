@@ -106,23 +106,42 @@ def _spd_csc(n: int = 24, seed: int = 7):
 
 
 @pytest.fixture
-def clean_build_registry():
+def clean_build_registry(monkeypatch):
     prev_backend = get_backend()
-    orig_keys = set(build_be_mod._BACKENDS.keys())
+    orig_backends = dict(build_be_mod._BACKENDS)
+    for k in list(build_be_mod._BACKENDS.keys()):
+        if k not in ("inline", "module"):
+            build_be_mod._BACKENDS.pop(k, None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        _make_entry_points_patch({"solverz.build_backend": []}),
+    )
+    _reset_build_backend_discovery()
     try:
         yield
     finally:
-        for k in list(build_be_mod._BACKENDS.keys()):
-            if k not in orig_keys:
-                build_be_mod._BACKENDS.pop(k, None)
+        build_be_mod._BACKENDS.clear()
+        build_be_mod._BACKENDS.update(orig_backends)
         _reset_build_backend_discovery()
         set_backend(prev_backend)
 
 
 @pytest.fixture
-def clean_linsolver_registry():
+def clean_linsolver_registry(monkeypatch):
     prev_sel = get_linsolver()
     orig_backends = dict(linalg_be_mod._BACKENDS)
+    for k in list(linalg_be_mod._BACKENDS.keys()):
+        if k not in ("superlu", "klu", "klu_ctypes"):
+            linalg_be_mod._BACKENDS.pop(k, None)
+    linalg_be_mod._BACKENDS["klu"] = kb._KLU_BACKEND
+    linalg_be_mod._BACKENDS["klu_ctypes"] = kb._KLU_CTYPES_BACKEND
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        _make_entry_points_patch({"solverz.linsolver_backend": []}),
+    )
+    linalg_be_mod._reset_linsolver_discovery()
     try:
         yield
     finally:
@@ -133,7 +152,12 @@ def clean_linsolver_registry():
 
 
 @pytest.fixture
-def clean_sparse_ops():
+def clean_sparse_ops(monkeypatch):
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        _make_entry_points_patch({"solverz.sparse_ops": []}),
+    )
     sparse_ops.reset_sparse_ops()
     try:
         yield

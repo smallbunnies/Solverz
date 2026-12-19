@@ -34,6 +34,7 @@ from Solverz.integrator import init as init_integrator
 from Solverz.integrator.options import IntegratorOptions
 from Solverz.num_api.num_eqn import nAE
 from Solverz.solvers.klu_backend import KLU_AVAILABLE, KLUCache, KLUCacheStats, klu_decomposition
+from Solverz.solvers.linalg_backend import InPlaceLinearFactor
 from Solverz.solvers.laesolver import (
     CSCPattern,
     CscToCsrMap,
@@ -437,13 +438,15 @@ def test_unavailability_degradation_and_failure_fallback(temp_backend, monkeypat
     assert resolve_backend("unavail_be") == expected
     dec = lu_decomposition(A, backend="unavail_be")
     if KLU_AVAILABLE:
-        assert isinstance(dec, klu_decomposition)
+        assert isinstance(dec, InPlaceLinearFactor) and not isinstance(dec, sp_decomposition)
     else:
         assert isinstance(dec, sp_decomposition)
     np.testing.assert_allclose(A @ dec.solve(b), b, atol=1e-11)
 
     # With KLU also unavailable, degrades all the way to superlu
     monkeypatch.setattr(lae_mod, "KLU_AVAILABLE", False)
+    klu_be = get_linsolver_backend("klu")
+    monkeypatch.setattr(klu_be, "is_available", lambda: False)
     assert resolve_backend("unavail_be") == "superlu"
     dec_slu = lu_decomposition(A, backend="unavail_be")
     assert isinstance(dec_slu, sp_decomposition)
@@ -460,7 +463,10 @@ def test_unavailability_degradation_and_failure_fallback(temp_backend, monkeypat
         cache = LinearSolverCache()
         dec_fb = lu_decomposition(A, backend=fbe.name, cache=cache)
         assert fbe.calls == 1
-        assert isinstance(dec_fb, klu_decomposition if KLU_AVAILABLE else sp_decomposition)
+        if KLU_AVAILABLE:
+            assert isinstance(dec_fb, InPlaceLinearFactor) and not isinstance(dec_fb, sp_decomposition)
+        else:
+            assert isinstance(dec_fb, sp_decomposition)
         np.testing.assert_allclose(A @ dec_fb.solve(b), b, atol=1e-11)
 
         x_fb = lae_solve(A, b, backend=fbe.name, cache=cache)
@@ -921,7 +927,7 @@ def test_edge_cases_solve_failure_fallback_real_only_radau_and_validation(temp_b
     np.testing.assert_allclose(A @ fac.solve(b), b, atol=1e-11)
     if KLU_AVAILABLE:
         fac_klu = c.factor(A, tol=0.5, matching=False)
-        assert isinstance(fac_klu, klu_decomposition)
+        assert isinstance(fac_klu, InPlaceLinearFactor) and not isinstance(fac_klu, sp_decomposition)
         np.testing.assert_allclose(A @ fac_klu.solve(b), b, atol=1e-11)
 
     # 5. Malformed CSC rejected by CscToCsrMap and CSCPattern
@@ -944,8 +950,11 @@ def test_audit_regressions_refactor_sync_matching_bounds_cache_state_and_pencil(
     import Solverz.solvers.klu_backend as kb
     from Solverz.solvers.linalg_backend import refactor_enabled, refactor_min_n, set_default_refactor
 
-    # 1. Single KLUBackend registration
-    assert get_linsolver_backend("klu") is kb._KLU_BACKEND
+    # 1. Single KLUBackend registration (ctypes backend registered under 'klu_ctypes',
+    #    and under 'klu' unless an external plugin such as Solarz_klu overrides 'klu')
+    assert get_linsolver_backend("klu_ctypes") is kb._KLU_CTYPES_BACKEND
+    if "solarz_klu" not in available_linsolvers(include_unavailable=True):
+        assert get_linsolver_backend("klu") is kb._KLU_BACKEND
 
     # 2. set_default_refactor(True, min_n=17) keeps _factor_with_cache in sync with refactor_min_n()
     if KLU_AVAILABLE and kb.KLU_REFACTOR_AVAILABLE:
@@ -1020,13 +1029,15 @@ def test_audit_regressions_refactor_sync_matching_bounds_cache_state_and_pencil(
     with pytest.raises(ValueError):
         m_empty.apply_rhs(b3, out=ro_b)
 
-    # 4. LinearSolverCache.factor(A, tol=..., backend="klu") preserves tol and rejects non-KLU tol/matching
+    # 4. LinearSolverCache.factor(A, tol=..., backend="klu"/"klu_ctypes") preserves tol and rejects non-KLU tol/matching
     if KLU_AVAILABLE:
         c_tol = LinearSolverCache()
-        dec_tol = c_tol.factor(A3, tol=0.25, backend="klu")
+        dec_tol = c_tol.factor(A3, tol=0.25, backend="klu_ctypes")
         assert dec_tol._common.tol == 0.25
-        dec_tol_up = c_tol.factor(A3, tol=0.5, backend="KLU")
+        dec_tol_up = c_tol.factor(A3, tol=0.5, backend="KLU_CTYPES")
         assert dec_tol_up._common.tol == 0.5
+        dec_tol_active = LinearSolverCache().factor(A3, tol=0.25, backend="klu")
+        np.testing.assert_allclose(A3 @ dec_tol_active.solve(b3), b3, atol=1e-11)
     with pytest.raises(TypeError, match="KLU-specific"):
         LinearSolverCache().factor(A3, tol=0.25, backend="superlu")
     with pytest.raises(TypeError, match="KLU-specific"):
