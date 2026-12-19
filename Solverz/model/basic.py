@@ -19,7 +19,19 @@ class Model:
 
     _INTERNAL_DICTS = ('eqn_dict', 'var_dict', 'param_dict', 'alias_dict', 'inter_dict', 'device_block_dict')
 
-    def __init__(self):
+    def __new__(cls, *args, fast_dag: bool = False, **kwargs):
+        if fast_dag:
+            try:
+                from Solarz.dag import FastDagModel
+            except ImportError as exc:
+                raise ImportError(
+                    "Model(fast_dag=True) requires Solarz with the native 'dag' stream installed"
+                ) from exc
+            return FastDagModel(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self, *, fast_dag: bool = False):
+        _ = fast_dag
         self.eqn_dict = dict()
         self.var_dict: Dict[str, Var] = dict()
         self.param_dict = dict()
