@@ -517,6 +517,56 @@ def test_module_printer_backend_delegation_and_builtin_compat(
     with pytest.raises(ValueError):
         module_printer(sdae, y0, "bad", backend="nonexistent_be")
 
+    # output_code=True is accepted by module_printer, forwarded only when
+    # render_module declares it, and omitted otherwise (no TypeError).
+    mp_no_oc = module_printer(
+        sdae, y0, "mdl_no_oc", directory=str(tmp_path), backend="Solarz", output_code=True
+    )
+    assert mp_no_oc.output_code is True
+    assert mp_no_oc.render() == "rendered:mdl_no_oc"
+
+    class _OutputCodeAndFallbackBackend(_MockSolarzBuildBackend):
+        supports_fallback = True
+
+        def render_module(
+            self,
+            mdl,
+            variables,
+            name,
+            *,
+            directory=None,
+            jit=True,
+            make_hvp=False,
+            cse=True,
+            shared_intermediates=True,
+            output_code=False,
+        ):
+            self.render_calls.append(dict(name=name, output_code=output_code))
+            return f"rendered_oc:{name}:{output_code}"
+
+    fb_be = _OutputCodeAndFallbackBackend("fb_solarz", available=False)
+    register_build_backend("fb_solarz", fb_be)
+    assert "fb_solarz" not in available_backends()
+    assert "fb_solarz" in available_backends(include_unavailable=True)
+
+    # supports_fallback=True bypasses pre-dispatch RuntimeError in both APIs
+    dae_fb = made_numerical(sdae, y0, backend="fb_solarz")
+    assert len(fb_be.build_calls) == 1
+    assert dae_fb is not None
+
+    mp_oc = module_printer(
+        sdae, y0, "mdl_oc", directory=str(tmp_path), backend="fb_solarz", output_code=True
+    )
+    assert mp_oc.render() == "rendered_oc:mdl_oc:True"
+    assert fb_be.render_calls[-1] == {"name": "mdl_oc", "output_code": True}
+
+    # supports_fallback=False still raises RuntimeError in both APIs
+    fb_be.supports_fallback = False
+    with pytest.raises(RuntimeError, match="not available"):
+        made_numerical(sdae, y0, backend="fb_solarz")
+    with pytest.raises(RuntimeError, match="not available"):
+        module_printer(sdae, y0, "mdl_strict", backend="fb_solarz").render()
+
 
 def test_solarz_env_var_default_backend_normalization():
     """SOLVERZ_BACKEND=Solarz normalizes to 'solarz' at import time and resolves cleanly."""

@@ -39,7 +39,8 @@ class module_printer:
                  jit=True,
                  cse=None,
                  shared_intermediates=True,
-                 backend=None):
+                 backend=None,
+                 output_code=False):
         self.name = name
         self.lang = lang
         self.mdl = mdl
@@ -58,12 +59,14 @@ class module_printer:
         self.shared_intermediates = shared_intermediates
         #: resolved build backend name (default follows ``resolve_backend``)
         self.backend = resolve_backend(backend)
+        #: whether backends that support source export retain readable code
+        self.output_code = bool(output_code)
 
     def render(self):
         if self.backend not in _BUILTIN_BACKENDS:
             be = get_build_backend(self.backend)
             is_avail = getattr(be, 'is_available', None)
-            if is_avail is not None and not is_avail():
+            if is_avail is not None and not is_avail() and not getattr(be, 'supports_fallback', False):
                 raise RuntimeError(f"build backend {self.backend!r} is registered but not available")
             render_fn = getattr(be, 'render_module', None)
             if callable(render_fn):
@@ -74,6 +77,8 @@ class module_printer:
                     cse=self.cse,
                     shared_intermediates=self.shared_intermediates,
                 )
+                if _accepts_kwarg(render_fn, 'output_code'):
+                    kwargs['output_code'] = self.output_code
                 if _accepts_kwarg(render_fn, 'lang'):
                     kwargs['lang'] = self.lang
                 elif self.lang != 'python':

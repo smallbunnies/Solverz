@@ -142,7 +142,7 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
                              shared_intermediates=shared_intermediates)
     be = get_build_backend(be_name)
     is_avail = getattr(be, 'is_available', None)
-    if is_avail is not None and not is_avail():
+    if is_avail is not None and not is_avail() and not getattr(be, 'supports_fallback', False):
         raise RuntimeError(f"build backend {be_name!r} is registered but not available")
     return be.build(
         eqs,
