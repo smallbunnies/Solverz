@@ -1693,6 +1693,9 @@ class KLUBackend:
     preferred_format = "csc"
     _lae_mod = None
 
+    def __init__(self, name: str = "klu"):
+        self.name = name
+
     def is_available(self) -> bool:
         if not KLU_AVAILABLE:
             return False
@@ -1755,5 +1758,7 @@ class KLUBackend:
         return klu_decomposition(A, tol=tol, matching=matching)
 
 
-_KLU_BACKEND = KLUBackend()
+_KLU_CTYPES_BACKEND = KLUBackend(name="klu_ctypes")
+_KLU_BACKEND = KLUBackend(name="klu")
+register_linsolver(_KLU_CTYPES_BACKEND, overwrite=True)
 register_linsolver(_KLU_BACKEND, overwrite=True)

@@ -29,6 +29,7 @@ from Solverz.solvers.linalg_backend import (  # noqa: F401
     _BACKENDS,
     available_linsolvers,
     compute_row_matching,
+    ensure_linsolvers_discovered,
     get_linsolver_backend,
     prepare_matrix,
     register_linsolver,
@@ -41,6 +42,7 @@ from Solverz.solvers.klu_backend import (  # noqa: F401
     KLUCache,
     KLUCacheStats,
     _KLU_BACKEND,
+    _KLU_CTYPES_BACKEND,
     klu_decomposition,
     klu_z_decomposition,
 )
@@ -62,10 +64,11 @@ _FALLBACK_ERRORS = (NotImplementedError, OverflowError, RuntimeError)
 # --------------------------------------------------------------------------- #
 _LINSOLVER = contextvars.ContextVar(
     'solverz_linsolver',
-    default=os.environ.get('SOLVERZ_LINSOLVER', 'klu').lower())
+    default=os.environ.get('SOLVERZ_LINSOLVER', 'klu').strip().lower())
 
 
 def _check_name(name):
+    ensure_linsolvers_discovered()
     if type(name) is str and name in _BACKENDS:
         return name
     key = str(name).strip().lower()
@@ -104,17 +107,28 @@ class linsolver:
         return False
 
 
+def _same_backend(a, b) -> bool:
+    if a is b:
+        return True
+    return isinstance(a, KLUBackend) and isinstance(b, KLUBackend)
+
+
 def resolve_backend(backend=None):
     """Resolve an explicit backend (or None -> the global selection) to the
-    effective available backend, degrading along ``requested -> 'klu' -> 'superlu'``."""
+    effective available backend, degrading along
+    ``requested -> 'klu' -> 'klu_ctypes' -> 'superlu'``."""
     req = _check_name(backend if backend is not None else _LINSOLVER.get())
     be = _BACKENDS[req]
     if be.is_available():
         return req
-    if req != 'klu':
-        klu = _BACKENDS.get('klu')
-        if klu is not None and klu.is_available():
-            return 'klu'
+    for cand in ('klu', 'klu_ctypes'):
+        if cand == req:
+            continue
+        cand_be = _BACKENDS.get(cand)
+        if cand_be is None or _same_backend(cand_be, be):
+            continue
+        if cand_be.is_available():
+            return cand
     return 'superlu'
 
 
@@ -141,16 +155,25 @@ def model_cache(obj) -> LinearSolverCache:
 def _fallback_names(req: str):
     if req == 'superlu':
         return ()
-    if req == 'klu':
+    if req == 'klu_ctypes':
         return ('superlu',)
-    return ('klu', 'superlu')
+    if req == 'klu':
+        return ('klu_ctypes', 'superlu')
+    return ('klu', 'klu_ctypes', 'superlu')
 
 
 def _factor_fallback(A, req: str, is_complex: bool, cache, use_refactor, force_check: bool):
+    tried = []
+    req_be = _BACKENDS.get(req)
+    if req_be is not None:
+        tried.append(req_be)
     names = _fallback_names(req)
     for name in names:
         be = _BACKENDS.get(name)
-        if be is None or not be.is_available():
+        if be is None or any(_same_backend(be, prev) for prev in tried):
+            continue
+        tried.append(be)
+        if not be.is_available():
             continue
         if is_complex and not be.supports_complex:
             continue
@@ -164,10 +187,17 @@ def _factor_fallback(A, req: str, is_complex: bool, cache, use_refactor, force_c
 
 
 def _solve_fallback(A, b, req: str, is_complex: bool, cache, use_refactor, force_check: bool):
+    tried = []
+    req_be = _BACKENDS.get(req)
+    if req_be is not None:
+        tried.append(req_be)
     names = _fallback_names(req)
     for name in names:
         be = _BACKENDS.get(name)
-        if be is None or not be.is_available():
+        if be is None or any(_same_backend(be, prev) for prev in tried):
+            continue
+        tried.append(be)
+        if not be.is_available():
             continue
         if is_complex and not be.supports_complex:
             continue
@@ -198,6 +228,7 @@ def solve(A, b, backend=None, cache=None, *, use_refactor=None, force_check: boo
         b_complex = (b.dtype.kind == 'c') if type(b) is np.ndarray else np.iscomplexobj(b)
         if b_complex and not a_complex:
             return sla.spsolve(A, b)
+        ensure_linsolvers_discovered()
         req = _LINSOLVER.get() if backend is None else _check_name(backend)
         be = _BACKENDS.get(req)
         if be is None:
@@ -230,12 +261,14 @@ def lu_decomposition(A: Union[np.ndarray, csc_array, csc_matrix],
     (and optionally ``.solve_into(b, out)``).
 
     backend : str, optional
-        Name of any registered linear-solver backend (``'klu'``, ``'superlu'``,
-        or a backend registered via :func:`register_linsolver`). ``None``
-        defers to the global selection (:func:`set_linsolver` /
-        :class:`linsolver`). Unavailable backends or factorization failures
-        raising ``(NotImplementedError, OverflowError, RuntimeError)`` degrade
-        gracefully along ``requested -> 'klu' -> 'superlu'``.
+        Name of any registered linear-solver backend (``'klu'``,
+        ``'klu_ctypes'``, ``'superlu'``, or a backend registered via
+        :func:`register_linsolver` / ``solverz.linsolver_backend`` entry
+        points). ``None`` defers to the global selection
+        (:func:`set_linsolver` / :class:`linsolver`). Unavailable backends or
+        factorization failures raising ``(NotImplementedError, OverflowError,
+        RuntimeError)`` degrade gracefully along
+        ``requested -> 'klu' -> 'klu_ctypes' -> 'superlu'``.
     cache : LinearSolverCache, optional
         Persistent per-model/solver cache holding reusable symbolic analyses,
         numeric handle pools, SuperLU column orderings, and static format maps.
@@ -248,6 +281,7 @@ def lu_decomposition(A: Union[np.ndarray, csc_array, csc_matrix],
     """
     if isinstance(A, np.ndarray):
         return dense_decomposition(A)
+    ensure_linsolvers_discovered()
     req = _LINSOLVER.get() if backend is None else _check_name(backend)
     be = _BACKENDS.get(req)
     if be is None:
@@ -424,5 +458,6 @@ _SUPERLU_BACKEND = SuperLUBackend()
 register_linsolver(_SUPERLU_BACKEND, overwrite=True)
 
 # Allow monkeypatching laesolver.KLU_AVAILABLE / laesolver.KLU_Z_AVAILABLE in tests
-# to continue taking effect on the registered KLU backend without extra lookups.
+# to continue taking effect on the registered KLU backends without extra lookups.
 _KLU_BACKEND._lae_mod = sys.modules[__name__]
+_KLU_CTYPES_BACKEND._lae_mod = sys.modules[__name__]

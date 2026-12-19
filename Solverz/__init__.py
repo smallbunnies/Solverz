@@ -7,7 +7,18 @@ from Solverz.sym_algebra.functions import (Sign, Abs, transpose, exp, Diag, Mat_
                                            MatVecMul)
 from Solverz.variable.variables import Vars, TimeVars
 from Solverz.solvers import *
-from Solverz.code_printer import made_numerical, module_printer, set_backend, get_backend, backend
+from Solverz.code_printer import (
+    BuildBackend,
+    available_backends,
+    backend,
+    get_backend,
+    get_build_backend,
+    made_numerical,
+    module_printer,
+    register_build_backend,
+    set_backend,
+    unregister_build_backend,
+)
 from Solverz.integrator import Rodas3, Rodas4, Rodasp, Rodas5P, ContinuousCallback, DiscreteCallback
 from Solverz.utilities.io import save, load, save_result
 from Solverz.utilities.profile import count_time
@@ -40,6 +51,8 @@ __all__ = [
     'MulVarFunc', 'UniVarFunc', 'MatVecMul',
     # Code generation & build backends
     'made_numerical', 'module_printer', 'set_backend', 'get_backend', 'backend',
+    'BuildBackend', 'register_build_backend', 'unregister_build_backend',
+    'available_backends', 'get_build_backend',
     # Integrator core (public methods and callbacks; solve/init stay in Solverz.integrator)
     'Rodas3', 'Rodas4', 'Rodasp', 'Rodas5P',
     'ContinuousCallback', 'DiscreteCallback',

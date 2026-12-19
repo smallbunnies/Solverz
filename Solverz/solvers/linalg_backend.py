@@ -10,7 +10,10 @@ CPU/GPU backends) can plug into ``solve``, ``lu_decomposition``,
 from __future__ import annotations
 
 import contextvars
+import importlib.metadata
+import inspect
 import os
+import warnings
 import weakref
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -32,6 +35,7 @@ __all__ = [
     "unregister_linsolver",
     "available_linsolvers",
     "get_linsolver_backend",
+    "ensure_linsolvers_discovered",
     "refactor_enabled",
     "refactor_min_n",
     "set_default_refactor",
@@ -807,9 +811,12 @@ class LinearSolverBackend(Protocol):
 
 
 # --------------------------------------------------------------------------- #
-# Backend registry
+# Backend registry & lazy entry-point discovery
 # --------------------------------------------------------------------------- #
+_LINSOLVER_ENTRY_POINT_GROUP = "solverz.linsolver_backend"
 _BACKENDS: dict[str, LinearSolverBackend] = {}
+_LINSOLVERS_DISCOVERED = False
+_DISCOVERING_LINSOLVERS = False
 _VALID_FORMATS = ("csc", "csr")
 _REQUIRED_BACKEND_ATTRS = (
     "name",
@@ -822,24 +829,91 @@ _REQUIRED_BACKEND_ATTRS = (
 )
 
 
-def register_linsolver(backend: LinearSolverBackend, *, overwrite: bool = False) -> LinearSolverBackend:
-    """Register a sparse linear-solver backend under ``backend.name``."""
+def register_linsolver(
+    backend: LinearSolverBackend,
+    *,
+    name: str | None = None,
+    overwrite: bool = False,
+) -> LinearSolverBackend:
+    """Register a sparse linear-solver backend under ``name`` (or ``backend.name``)."""
     for attr in _REQUIRED_BACKEND_ATTRS:
         if not hasattr(backend, attr):
             raise TypeError(f"linear solver backend missing required attribute {attr!r}")
     if not callable(backend.is_available) or not callable(backend.create_cache) or not callable(backend.factor):
         raise TypeError("linear solver backend 'is_available', 'create_cache', and 'factor' must be callable")
-    raw_name = backend.name
+    raw_name = backend.name if name is None else name
     if not isinstance(raw_name, str) or not raw_name.strip():
         raise ValueError(f"linear solver backend name must be a non-empty string, got {raw_name!r}")
-    name = raw_name.strip().lower()
+    key = raw_name.strip().lower()
     fmt = backend.preferred_format
     if fmt not in _VALID_FORMATS:
         raise ValueError(f"preferred_format must be one of {_VALID_FORMATS}, got {fmt!r}")
-    if not overwrite and name in _BACKENDS:
-        raise ValueError(f"linear solver backend {name!r} is already registered (pass overwrite=True to replace)")
-    _BACKENDS[name] = backend
+    if not overwrite and key in _BACKENDS:
+        raise ValueError(f"linear solver backend {key!r} is already registered (pass overwrite=True to replace)")
+    _BACKENDS[key] = backend
     return backend
+
+
+def _looks_like_linsolver_backend(obj: Any) -> bool:
+    return all(hasattr(obj, attr) for attr in _REQUIRED_BACKEND_ATTRS)
+
+
+def _register_ep_linsolver(ep_name: str, obj: Any) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = str(k).strip().lower()
+            allow_overwrite = key == "klu" and bool(v.is_available())
+            if allow_overwrite or key not in _BACKENDS:
+                register_linsolver(v, name=key, overwrite=allow_overwrite)
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _register_ep_linsolver(ep_name, item)
+        return
+    key = str(obj.name).strip().lower()
+    allow_overwrite = key == "klu" and bool(obj.is_available())
+    if allow_overwrite or key not in _BACKENDS:
+        register_linsolver(obj, overwrite=allow_overwrite)
+    ep_key = str(ep_name).strip().lower()
+    if ep_key == "klu" and key != "klu" and bool(obj.is_available()):
+        register_linsolver(obj, name="klu", overwrite=True)
+
+
+def ensure_linsolvers_discovered() -> None:
+    """Lazily discover and load ``solverz.linsolver_backend`` entry points once.
+
+    Guarded against re-entrancy so plugins calling :func:`register_linsolver`
+    or inspecting Solverz during loading cannot trigger recursive discovery.
+    """
+    global _LINSOLVERS_DISCOVERED, _DISCOVERING_LINSOLVERS
+    if _LINSOLVERS_DISCOVERED or _DISCOVERING_LINSOLVERS:
+        return
+    _DISCOVERING_LINSOLVERS = True
+    try:
+        eps = importlib.metadata.entry_points(group=_LINSOLVER_ENTRY_POINT_GROUP)
+        for ep in eps:
+            try:
+                loaded = ep.load()
+                if isinstance(loaded, type) or (
+                    callable(loaded) and not _looks_like_linsolver_backend(loaded)
+                ):
+                    result = loaded()
+                else:
+                    result = loaded
+                _register_ep_linsolver(ep.name, result)
+            except Exception as exc:
+                warnings.warn(f"Failed to load linsolver_backend plugin {ep.name!r}: {exc}")
+    finally:
+        _DISCOVERING_LINSOLVERS = False
+        _LINSOLVERS_DISCOVERED = True
+
+
+def _reset_linsolver_discovery() -> None:
+    """Reset the one-time discovery flag (for test isolation)."""
+    global _LINSOLVERS_DISCOVERED
+    _LINSOLVERS_DISCOVERED = False
 
 
 def unregister_linsolver(name: str) -> LinearSolverBackend:
@@ -857,6 +931,8 @@ def unregister_linsolver(name: str) -> LinearSolverBackend:
 
 def get_linsolver_backend(name: str) -> LinearSolverBackend:
     """Return the registered :class:`LinearSolverBackend` for ``name``."""
+    if not _LINSOLVERS_DISCOVERED:
+        ensure_linsolvers_discovered()
     if type(name) is str:
         be = _BACKENDS.get(name)
         if be is not None:
@@ -870,6 +946,8 @@ def get_linsolver_backend(name: str) -> LinearSolverBackend:
 
 def available_linsolvers(*, include_unavailable: bool = False) -> tuple[str, ...]:
     """Return names of registered linear-solver backends that are currently available."""
+    if not _LINSOLVERS_DISCOVERED:
+        ensure_linsolvers_discovered()
     if include_unavailable:
         return tuple(_BACKENDS.keys())
     return tuple(name for name, be in _BACKENDS.items() if be.is_available())
@@ -981,6 +1059,23 @@ class LinearSolverCacheStats:
             f"hit_rate={self.hit_rate:.1%}, fallback={self.n_fallback}, "
             f"analyze={self.n_analyze})"
         )
+
+
+def _factor_accepts_kwargs(factor_fn: Callable, names: tuple[str, ...]) -> bool:
+    try:
+        params = inspect.signature(factor_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return all(
+        name in params
+        and params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        for name in names
+    )
 
 
 class LinearSolverCache:
@@ -1202,13 +1297,22 @@ class LinearSolverCache:
     ):
         """Factorize sparse matrix ``A`` using this cache."""
         if tol is not None or matching is not None:
-            if backend is not None and str(backend).strip().lower() != "klu":
+            be_name = "klu" if backend is None else backend
+            be = get_linsolver_backend(be_name)
+            needed = tuple(
+                k for k, v in (("tol", tol), ("matching", matching)) if v is not None
+            )
+            if not _factor_accepts_kwargs(be.factor, needed):
                 raise TypeError(
-                    f"KLU-specific arguments 'tol'/'matching' are not supported for backend {backend!r}"
+                    f"KLU-specific arguments 'tol'/'matching' are not supported for backend {be_name!r}"
                 )
-            return get_linsolver_backend("klu").factor(
-                A, cache=self, tol=tol, matching=matching,
-                use_refactor=use_refactor, force_check=force_check,
+            extra = {}
+            if tol is not None:
+                extra["tol"] = tol
+            if matching is not None:
+                extra["matching"] = matching
+            return be.factor(
+                A, cache=self, use_refactor=use_refactor, force_check=force_check, **extra
             )
         from Solverz.solvers.laesolver import lu_decomposition
         return lu_decomposition(
@@ -1242,7 +1346,9 @@ class LinearSolverCache:
             return
         if st is None:
             be = _BACKENDS.get("klu")
-            if be is None:
+            if be is None or not hasattr(be, "init_cache_state"):
+                be = _BACKENDS.get("klu_ctypes")
+            if be is None or not hasattr(be, "init_cache_state"):
                 raise RuntimeError("KLU backend is not registered")
             st = be.init_cache_state(self)
         st.symbolic = value
