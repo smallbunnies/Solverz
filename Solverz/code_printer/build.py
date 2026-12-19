@@ -36,7 +36,7 @@ import numpy as np
 from scipy.sparse import issparse
 
 from Solverz.code_printer.assembly import write_assembly
-from Solverz.code_printer.backend import resolve_backend, resolve_cse
+from Solverz.code_printer.backend import get_build_backend, resolve_backend, resolve_cse
 from Solverz.code_printer.python.inline.inline_printer import made_numerical as _made_numerical_inline
 from Solverz.code_printer.python.module.module_generator import (
     create_python_module,
@@ -71,9 +71,11 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         Also return the printed code.
     make_hvp : bool
         Also print the Hessian-vector product.
-    backend : {'module', 'inline'} or None
-        ``None`` takes the global selection, ``'inline'`` by default; see
-        ``set_backend`` and the ``backend`` context manager.
+    backend : str or None
+        ``'module'``, ``'inline'``, or the name of any external build backend
+        registered via ``register_build_backend`` / ``solverz.build_backend``
+        entry points. ``None`` takes the global selection, ``'inline'`` by
+        default; see ``set_backend`` and the ``backend`` context manager.
     name : str or None
         The module name, a Python identifier; the model's name, else
         ``'model'``. The directory of the module is ``<name>_<hash>``.
@@ -98,12 +100,30 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         other form to rounding.
     """
     cse = resolve_cse(cse)
-    if resolve_backend(backend) == 'inline':
+    be_name = resolve_backend(backend)
+    if be_name == 'inline':
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
                                       make_hvp=make_hvp, cse=cse)
-    return _build_module(eqs, y, name=name, directory=directory, jit=jit,
-                         make_hvp=make_hvp, output_code=output_code, cse=cse,
-                         shared_intermediates=shared_intermediates)
+    if be_name == 'module':
+        return _build_module(eqs, y, name=name, directory=directory, jit=jit,
+                             make_hvp=make_hvp, output_code=output_code, cse=cse,
+                             shared_intermediates=shared_intermediates)
+    be = get_build_backend(be_name)
+    is_avail = getattr(be, 'is_available', None)
+    if is_avail is not None and not is_avail():
+        raise RuntimeError(f"build backend {be_name!r} is registered but not available")
+    return be.build(
+        eqs,
+        y,
+        sparse=sparse,
+        output_code=output_code,
+        make_hvp=make_hvp,
+        name=name,
+        directory=directory,
+        jit=jit,
+        cse=cse,
+        shared_intermediates=shared_intermediates,
+    )
 
 
 def cache_root(directory=None):

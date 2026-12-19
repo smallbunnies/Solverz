@@ -32,7 +32,7 @@ from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
 from Solverz.solvers.laesolver import model_cache
-from Solverz.solvers.pencil import PencilCache
+from Solverz.solvers.pencil import PencilCache, _freeze_csc_indices
 
 from Solverz.solvers.daesolver.radau import param as P
 
@@ -230,8 +230,13 @@ def Radau(dae: nDAE,
     pbar = tqdm(total=tend - t0) if opt.pbar else None
 
     M = dae.M.tocsc() if hasattr(dae.M, 'tocsc') else dae.M
+    M = _freeze_csc_indices(M)
     p = dae.p
-    pencil = PencilCache(backend=getattr(opt, 'linsolver', None), cache=model_cache(dae))
+    radau_cache = model_cache(dae)
+    pencil = PencilCache(
+        backend=getattr(opt, 'linsolver', None),
+        cache=radau_cache,
+    )
 
     # Constants from SciML tableau.
     GAMMA = P.GAMMA
@@ -309,6 +314,9 @@ def Radau(dae: nDAE,
         beta_dt = BETA / h
         LU1 = None
         LU2 = None
+        prev_rg = radau_cache.rgrowth_check_every
+        if prev_rg == 1:
+            radau_cache.rgrowth_check_every = 5
         try:
             LU1 = pencil.factor_real(M, J_cache, alpha=-gamma_dt, beta=1.0, force_check=prev_rejected)
             cscale = alpha_dt + 1j * beta_dt
@@ -320,6 +328,8 @@ def Radau(dae: nDAE,
             prev_rejected = True
             stats.nreject += 1
             continue
+        finally:
+            radau_cache.rgrowth_check_every = prev_rg
 
         # Initial Z guess. Use the cached z values from the last
         # ACCEPTED step (`z*_last`) — never the working `z*` because

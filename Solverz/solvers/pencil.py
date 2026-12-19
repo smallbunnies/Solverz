@@ -10,9 +10,9 @@ Provides:
 - :func:`_assemble_pencil_real` and :func:`_assemble_pencil_complex`: unscaled
   real and complex pencil kernels for ``alpha * M + beta * J``.
 - :class:`PencilCache`: reusable pencil assembler + factorizer sharing one
-  canonical union pattern and one :class:`KLUCache` across both real and complex
-  shifted pencils (used by Radau IIA(5), SolDT Matrix Padé, and similar implicit
-  integrators).
+  canonical union pattern and one :class:`LinearSolverCache` across both real
+  and complex shifted pencils (used by Radau IIA(5), SolDT Matrix Padé, and
+  similar implicit integrators).
 """
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ import numpy as np
 from numba import njit
 from scipy.sparse import csc_array
 
-from Solverz.solvers.klu_backend import (
-    KLUCache,
+from Solverz.solvers.linalg_backend import (
+    LinearSolverCache,
     _fast_ro_match,
     _immutable_root,
     _same_readonly_buf,
 )
-from Solverz.solvers.laesolver import lu_decomposition
+from Solverz.solvers.laesolver import get_linsolver_backend, lu_decomposition, resolve_backend
 
 __all__ = [
     "UnionPattern",
@@ -37,7 +37,9 @@ __all__ = [
     "_equal_pattern",
     "_keys",
     "_csc_float64",
+    "_freeze_csc_indices",
     "_assemble_w",
+    "_assemble_adams_bdf",
     "_assemble_pencil_real",
     "_assemble_pencil_complex",
 ]
@@ -88,6 +90,34 @@ def _assemble_w(m_slot, m_val, j_slot, j_val, dtgamma, indices, j_dup, j_sum, w,
             w[p] = v * s
         else:
             w[p] = 0.0
+
+
+@njit(cache=True)
+def _assemble_adams_bdf(m_slot, m_val, j_slot, j_val, h, l1, diff_eqn, indices, w, rscale):
+    """Assemble row-scaled ``diag(rscale) (diag(row_scale_J) J - l1 M)`` for
+    :func:`Solverz.solvers.daesolver.adams_bdf.AdamsBDF` on the union pattern."""
+    nnz = w.shape[0]
+    n = rscale.shape[0]
+    for p in range(nnz):
+        w[p] = 0.0
+    for k in range(m_slot.shape[0]):
+        w[m_slot[k]] -= l1 * m_val[k]
+    for k in range(j_slot.shape[0]):
+        p = j_slot[k]
+        s_j = h if diff_eqn[indices[p]] else 1.0
+        w[p] += s_j * j_val[k]
+    for r in range(n):
+        rscale[r] = 0.0
+    for p in range(nnz):
+        a = abs(w[p])
+        r = indices[p]
+        if a > rscale[r] or a != a:
+            rscale[r] = a
+    for r in range(n):
+        rm = rscale[r]
+        rscale[r] = 1.0 / (rm if (rm > 1e-30 or rm != rm) else 1e-30)
+    for p in range(nnz):
+        w[p] *= rscale[indices[p]]
 
 
 @njit(cache=True)
@@ -229,19 +259,45 @@ def _csc_float64(A, n):
     return getattr(A, 'format', None) == 'csc' and A.shape == (n, n) and A.data.dtype == np.float64
 
 
+def _freeze_csc_indices(A):
+    """Return a CSC view of ``A`` whose ``indptr`` and ``indices`` are
+    contiguous read-only int32 arrays backed by immutable memory (leaving
+    ``A`` itself untouched), so :class:`_InputPattern` and
+    :meth:`KLUSymbolic.matches` can use their O(1) memory-identity fast path.
+
+    Returns ``A`` unchanged if it is not CSC, already holds immutable read-only
+    int32 indices, or its dimensions exceed int32.
+    """
+    if getattr(A, 'format', None) != 'csc':
+        return A
+    if max(A.shape[0], A.shape[1], A.nnz) >= np.iinfo(np.int32).max:
+        return A
+    indptr, indices = A.indptr, A.indices
+    if (not indptr.flags.writeable and not indices.flags.writeable
+            and indptr.dtype == np.int32 and indices.dtype == np.int32
+            and _immutable_root(indptr)[0] and _immutable_root(indices)[0]):
+        return A
+    indptr_ro = np.array(indptr, dtype=np.int32, copy=True, order='C')
+    indices_ro = np.array(indices, dtype=np.int32, copy=True, order='C')
+    indptr_ro.flags.writeable = False
+    indices_ro.flags.writeable = False
+    out = csc_array((A.data, indices_ro, indptr_ro), shape=A.shape)
+    out.has_canonical_format = bool(getattr(A, 'has_canonical_format', False))
+    return out
+
+
 class PencilCache:
     """Cached union-pattern assembler and factorizer for ``W = alpha * M + beta * J``.
 
     Both real and complex shifted pencils built from the same ``(M, J)``
     patterns share one canonical CSC :class:`UnionPattern` and one
-    :class:`KLUCache`:
+    :class:`LinearSolverCache`:
     1. Per-step pencil assembly skips SciPy sparse addition and canonicalization.
-    2. Real KLU and complex KLU (``klu_z_decomposition``) share a single cached
-       ``KLUSymbolic`` ordering and pool separate real/complex ``klu_numeric*``
-       handles for guarded in-place ``klu_refactor`` / ``klu_z_refactor``;
-       SuperLU shares a single ``SuperLUOrdering``.
-    3. Every assembled ``W`` owns a fresh ``data`` buffer and every live KLU
-       factor owns its own ``klu_numeric*`` handle so multiple live
+    2. Real and complex factorizations share a single pattern fingerprint,
+       symbolic analysis (e.g. KLU real/complex symbolic, SuperLU column
+       ordering, or static CSC-to-CSR gather map), and guarded in-place
+       refactorization where supported by the backend.
+    3. Every assembled ``W`` owns a fresh ``data`` buffer so multiple live
        factorizations (e.g., Radau's real + complex stages or Padé's multiple
        poles) never overwrite each other.
     """
@@ -258,7 +314,7 @@ class PencilCache:
     def __init__(
         self,
         backend=None,
-        cache: KLUCache = None,
+        cache: LinearSolverCache = None,
         *,
         use_refactor: bool = None,
         refactor_min_n: int = None,
@@ -278,12 +334,17 @@ class PencilCache:
             ) if val is not None
         }
         if cache is None:
-            self.cache = KLUCache(use_refactor=None, **guard_kwargs)
+            # PencilCache tracks >5x alpha ratio jumps and passes force_check=True
+            # on rejections/jumps while keeping rcond_check_every=1, so periodic
+            # O(nnz) rgrowth checks every 5 refactors avoid redundant scans.
+            guard_kwargs.setdefault('rgrowth_check_every', 5)
+            be = get_linsolver_backend(resolve_backend(backend))
+            self.cache = be.create_cache(use_refactor=None, **guard_kwargs)
         else:
             if guard_kwargs:
                 raise ValueError(
-                    f"cannot pass KLUCache guard arguments {sorted(guard_kwargs)} together with an external "
-                    f"cache; configure them on the KLUCache instance instead"
+                    f"cannot pass LinearSolverCache guard arguments {sorted(guard_kwargs)} together with an external "
+                    f"cache; configure them on the cache instance instead"
                 )
             self.cache = cache
         self._use_refactor = None if use_refactor is None else bool(use_refactor)

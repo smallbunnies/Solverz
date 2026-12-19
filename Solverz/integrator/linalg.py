@@ -4,11 +4,12 @@ import numpy as np
 from scipy.linalg.lapack import dgetrf, dgetrs
 from scipy.sparse import csc_array, diags_array
 
-# MATCHING_MIN_N is read as an attribute at the time of use, since
-# set_klu_matching rebinds it
-import Solverz.solvers.klu_backend as klu_backend
-from Solverz.solvers.klu_backend import KLUCache, klu_decomposition, klu_matching_enabled
-from Solverz.solvers.laesolver import lu_decomposition, model_cache
+from Solverz.solvers.laesolver import (
+    get_linsolver_backend,
+    lu_decomposition,
+    model_cache,
+    resolve_backend,
+)
 from Solverz.solvers.pencil import (
     _InputPattern,
     _UnionPattern,
@@ -85,19 +86,16 @@ class IterationMatrix:
     ``indices`` and one ``indptr`` array.
 
     ``backend`` is the backend resolved once for the call. ``cache`` is the
-    call's ``KLUCache``; it carries the KLU analysis, or the SuperLU column
-    ordering, from one factorization of the call to the next of the same
-    pattern. In the legacy-compatible configuration it starts empty, as in
-    legacy Rodas. In the default configuration it starts with the KLU
-    analysis that ``model_cache(dae)`` holds, if that analysis contains no
-    row matching and the current setting would compute none for this size,
-    and every analysis without a matching that a factorization makes is
-    stored back there. Such an analysis depends only on the pattern, so it
-    gives the bits of a fresh one. An analysis with a matching depends on
-    the values of the matrix that triggered it, and the SuperLU ordering
-    can break an exact pivot tie on another row than COLAMD does, so
-    neither leaves the call: a call's result never depends on the calls
-    made before it.
+    call's :class:`LinearSolverCache`; it carries the backend's reusable
+    symbolic analysis or column ordering from one factorization of the call to
+    the next of the same pattern. In the legacy-compatible configuration it
+    starts empty, as in legacy Rodas. In the default configuration the backend
+    may seed it from ``model_cache(dae)`` and publish pattern-only symbolic
+    analyses back there (for example KLU without row matching). An analysis
+    with a matching depends on the values of the matrix that triggered it, and
+    the SuperLU ordering can break an exact pivot tie on another row than
+    COLAMD does, so neither leaves the call: a call's result never depends on
+    the calls made before it.
 
     A failed factorization or solve raises ``StepFailure``, which rejects the
     attempt. ``ndecomp`` counts every factorization that succeeds and
@@ -108,22 +106,26 @@ class IterationMatrix:
     solve.
     """
 
-    __slots__ = ('backend', 'cache', 'shared', 'legacy', 'fixed_pattern', 'n', 'stats', 'rscale_to_dense',
-                 '_scaled', '_pattern', '_last_dtgamma')
+    __slots__ = ('backend', '_backend_obj', 'cache', 'shared', 'legacy', 'fixed_pattern', 'n', 'stats',
+                 'rscale_to_dense', '_scaled', '_pattern', '_last_dtgamma')
 
     def __init__(self, integ):
-        self.backend = integ.opts.linsolver
-        self.cache = KLUCache()
+        self.backend = resolve_backend(integ.opts.linsolver)
+        self._backend_obj = backend_obj = get_linsolver_backend(self.backend)
         self.legacy = legacy = integ.opts.legacy_compat
+        # Default adaptive runs pass force_check=True on rejections and >5x
+        # step-size jumps while keeping rcond checked on every refactor, so
+        # checking O(nnz) rgrowth every 5 refactors avoids redundant scans on
+        # smooth steps. Legacy mode keeps rgrowth_check_every=1 for bit-parity.
+        self.cache = backend_obj.create_cache() if legacy else backend_obj.create_cache(rgrowth_check_every=5)
         self.fixed_pattern = not legacy
         self.shared = None
         self.n = n = integ.n
         if not legacy:
             self.shared = model_cache(integ.dae)
-            sym = self.shared.symbolic
-            if (sym is not None and sym.perm is None
-                    and not (klu_matching_enabled() and n >= klu_backend.MATCHING_MIN_N)):
-                self.cache.symbolic = sym
+            seed = getattr(backend_obj, 'seed_cache', None)
+            if callable(seed):
+                seed(self.cache, self.shared, n)
         self.stats = integ.stats
         # Whether the row maxima of W come back sparse is fixed for a call,
         # so it is decided once, on the first assembly, as legacy decides it.
@@ -201,8 +203,10 @@ class IterationMatrix:
         except (RuntimeError, np.linalg.LinAlgError) as e:
             raise StepFailure(f"the factorization of W failed: {e}") from e
         shared = self.shared
-        if shared is not None and isinstance(lu, klu_decomposition) and lu.symbolic.perm is None:
-            shared.symbolic = lu.symbolic
+        if shared is not None and not isinstance(Wm, np.ndarray):
+            publish = getattr(self._backend_obj, 'publish_cache', None)
+            if callable(publish):
+                publish(self.cache, shared, lu)
         self.stats.ndecomp += 1
         return Factorization(self, lu, rscale, dtgamma)
 
@@ -252,7 +256,8 @@ class Factorization:
         self.lu = lu
         self.rscale = rscale
         self.dtgamma = dtgamma
-        self._into = lu.solve_into if isinstance(lu, (klu_decomposition, DenseLU)) else None
+        solve_into = getattr(lu, 'solve_into', None)
+        self._into = solve_into if callable(solve_into) else None
 
     def solve(self, b, out=None):
         """Solve ``W x = b``; into ``out`` when it is given, else into a new array.

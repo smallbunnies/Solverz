@@ -563,21 +563,39 @@ def test_F_and_f_into_out_allocate_no_array():
         assert peak < size // 4
 
 
+def _big_permuted():
+    """An ODE of ``N_BIG`` variables whose equations are swapped in adjacent
+    pairs so maximum-product row matching produces a non-identity permutation."""
+    idx = np.arange(N_BIG, dtype=np.int32)
+    rows = idx ^ 1
+    M = csc_array((np.linspace(1.0, 2.0, N_BIG), (rows, idx)), shape=(N_BIG, N_BIG))
+    Jc = csc_array((np.full(N_BIG, -1.0), (rows, idx)), shape=(N_BIG, N_BIG))
+
+    def F(t, y, p, out=None):
+        out = np.empty(N_BIG) if out is None else out
+        np.negative(y[rows], out=out)
+        return out
+
+    def J(t, y, p):
+        return Jc
+
+    return nDAE(M, F, J, {}), np.linspace(0.5, 1.5, N_BIG)
+
+
 @pytest.mark.skipif(not KLU_AVAILABLE, reason='libklu is not available')
 @pytest.mark.parametrize('matching', [True, False], ids=['matching', 'plain'])
 def test_a_klu_solve_into_out_allocates_no_array(matching):
     """Under KLU a solve into ``out`` allocates no array, also when the
-    analysis holds a row matching, through which the right-hand side is
-    gathered into ``out``; ``np.take`` in its default mode ``'raise'``
-    buffers the whole vector there."""
+    analysis holds a non-identity row matching, through which the right-hand
+    side is gathered into ``out`` without temporary buffer allocation."""
     saved = (klu_backend._MATCHING, klu_backend.MATCHING_MIN_N)
     set_klu_matching(matching, min_n=2)
     try:
-        dae, y0 = _big()
+        dae, y0 = _big_permuted() if matching else _big()
         with linsolver('klu'):
             integ = Integrator(dae, [0, 1], y0, _Formula(lambda s: None), Opt())
         W = integ.W(0.5)
-        # the guard: the analysis holds a matching exactly when it is asked for
+        # the guard: the analysis holds a non-identity matching exactly when asked for
         assert isinstance(W.lu, klu_decomposition) and (W.lu.symbolic.perm is not None) == matching
         b, out = y0 * 1.5, np.empty(N_BIG)
         size = 8 * N_BIG

@@ -217,7 +217,14 @@ def _check_solve(model, backend, name, variant, args, matching):
     W = im.factorize(dae.M, J, 0.1, GAMMAS[0])
     if backend == 'klu' and issparse(J):
         assert isinstance(W.lu, klu_decomposition)
-        assert (W.lu.symbolic.perm is not None) == matching
+        # Identity matchings (dae_test, ladder) are short-circuited to perm=None;
+        # permuted has a genuinely non-identity row matching.
+        expects_perm = matching and name == 'permuted'
+        assert (W.lu.symbolic.perm is not None) == expects_perm
+        if matching and not expects_perm:
+            # legacy_iteration_matrix emits descending (unsorted) rows, so the
+            # identity short-circuit keeps btf=0 to preserve the diagonal.
+            assert W.lu.symbolic._btf == 0
 
     rng = np.random.default_rng(n)
     for b in (rng.standard_normal(n), dae.F(t, y, dae.p)):

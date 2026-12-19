@@ -71,10 +71,12 @@ import warnings
 
 import numpy as np
 from numpy import linalg
-from scipy.sparse import csc_matrix, issparse
+from scipy.sparse import csc_array, csc_matrix, issparse
 from tqdm import tqdm
 
+from Solverz.solvers.block_lu import _submatrix_gather
 from Solverz.solvers.daesolver.utilities import *
+from Solverz.solvers.pencil import _InputPattern
 
 
 # Default number of uniform report nodes when tspan has only [t0, tend]
@@ -200,17 +202,32 @@ def PE(dae: nDAE,
         nevent = -1
 
     # --- held algebraic Jacobian factorization (VDHN) --------------------
-    alg_state = {'lu': None}
-    alg_cache = KLUCache()
+    alg_state = {'lu': None, 'pat': None, 'spec': None}
+    alg_cache = KLUCache(rgrowth_check_every=5)
     linsolver_backend = getattr(opt, 'linsolver', None)
 
-    def refresh_alg_lu(t, y):
+    def refresh_alg_lu(t, y, *, force_check: bool = False):
         J = dae.J(t, y, dae.p)
         stats.nJeval += 1
-        J = (J if issparse(J) else csc_matrix(J)).tocsc()
-        Jaa = J[alg_eqn_rows][:, alg_var_cols].tocsc()
+        if issparse(J):
+            if getattr(J, 'format', None) != 'csc':
+                J = J.tocsc()
+        else:
+            J = csc_matrix(J)
+        if J.has_canonical_format and J.shape == (vsize, vsize):
+            pat = alg_state['pat']
+            if pat is None or not pat.holds(J):
+                alg_state['pat'] = _InputPattern(J)
+                alg_state['spec'] = _submatrix_gather(J, alg_eqn_rows, alg_var_cols)
+            sub_indptr, sub_indices, gather, shape = alg_state['spec']
+            Jaa = csc_array((np.ascontiguousarray(J.data[gather]), sub_indices, sub_indptr), shape=shape)
+            Jaa.has_canonical_format = True
+        else:
+            Jaa = J[alg_eqn_rows][:, alg_var_cols].tocsc()
         alg_state['lu'] = None
-        alg_state['lu'] = lu_decomposition(Jaa, backend=linsolver_backend, cache=alg_cache)
+        alg_state['lu'] = lu_decomposition(
+            Jaa, backend=linsolver_backend, cache=alg_cache, force_check=force_check,
+        )
         stats.ndecomp += 1
 
     def solve_alg(t, y_with_diff_fixed):
@@ -246,11 +263,11 @@ def PE(dae: nDAE,
                 # Refresh the held factorization if convergence was slow, so
                 # the next step starts from a current Jaa (VDHN heuristic).
                 if it > _ALG_REFRESH_ITERS:
-                    refresh_alg_lu(t, y)
+                    refresh_alg_lu(t, y, force_check=True)
                 return y, F_full, True
             # Stalled: refresh the Jacobian once and keep iterating.
             if it == _ALG_REFRESH_ITERS and not refreshed_here:
-                refresh_alg_lu(t, y)
+                refresh_alg_lu(t, y, force_check=True)
                 refreshed_here = True
         return y, F_full, False
 

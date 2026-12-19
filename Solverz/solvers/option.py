@@ -51,6 +51,8 @@ class Opt:
         self.max_it = max_it
         self.profile = profile
         # None -> use the global selection (set_linsolver / linsolver context
-        # manager / SOLVERZ_LINSOLVER, default 'klu'); 'klu' or 'superlu' to
-        # override this solve. 'klu' degrades to 'superlu' when libklu is absent.
+        # manager / SOLVERZ_LINSOLVER, default 'klu'); any registered backend
+        # name ('klu', 'superlu', or a custom backend registered via
+        # register_linsolver) overrides this solve, degrading along
+        # requested -> 'klu' -> 'superlu' when unavailable.
         self.linsolver = linsolver
