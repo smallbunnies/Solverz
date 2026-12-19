@@ -134,9 +134,13 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
     cse = resolve_cse(cse)
     be_name = resolve_backend(backend)
     if be_name == 'inline':
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
                                       make_hvp=make_hvp, cse=cse)
     if be_name == 'module':
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         return _build_module(eqs, y, name=name, directory=directory, jit=jit,
                              make_hvp=make_hvp, output_code=output_code, cse=cse,
                              shared_intermediates=shared_intermediates)

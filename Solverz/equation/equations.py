@@ -13,6 +13,7 @@ from scipy.sparse import csc_array, coo_array, issparse
 
 from Solverz.equation.eqn import Eqn, Ode, EqnDiff, LoopEqn, LoopEqnDiff
 from Solverz.equation.kernel_eqn import KernelEqn, KernelBlockDiff, argument_base
+from Solverz.equation.device_block import DeviceBlock, fold_scatter_contribution
 from Solverz.equation.param import ParamBase, Param, IdxParam, TimeSeriesParam
 from Solverz.sym_algebra.symbols import iVar, idx, IdxVar, Para, iAliasVar
 from Solverz.sym_algebra.functions import Slice, Mat_Mul, Diag, SpDiag
@@ -58,20 +59,186 @@ class Equations:
         # name -> (kernel, argument names), over every kernel row and
         # kernel block added so far
         self._kernels: Dict[str, Tuple[Callable, Tuple[str, ...]]] = dict()
+        # First-class SoA DeviceBlocks (EHN-007b)
+        self.device_blocks: Dict[str, DeviceBlock] = dict()
+        self._device_block_eqns: Dict[str, Tuple[str, int]] = dict()
 
-        if isinstance(eqn, Eqn):
+        if isinstance(eqn, (Eqn, DeviceBlock)):
             eqn = [eqn]
 
         for eqn_ in eqn:
-            self.add_eqn(eqn_)
+            if isinstance(eqn_, DeviceBlock):
+                self.add_device_block(eqn_)
+            else:
+                self.add_eqn(eqn_)
 
     def __setstate__(self, state):
-        """Restore pickled ``Equations`` instances saved before ``_intermediates`` or ``_kernels``."""
+        """Restore pickled ``Equations`` instances saved before ``_intermediates``, ``_kernels``, or ``device_blocks``."""
         self.__dict__.update(state)
         if '_intermediates' not in self.__dict__:
             self._intermediates = {}
         if '_kernels' not in self.__dict__:
             self._kernels = {}
+        if 'device_blocks' not in self.__dict__:
+            self.device_blocks = {}
+        if '_device_block_eqns' not in self.__dict__:
+            self._device_block_eqns = {}
+
+    def add_device_block(self, db: DeviceBlock):
+        """Register a first-class SoA :class:`DeviceBlock` without expanding it."""
+        if not isinstance(db, DeviceBlock):
+            raise TypeError(f"Expected DeviceBlock, got {type(db).__name__}")
+        if db.name in self.device_blocks:
+            raise ValueError(f"DeviceBlock {db.name!r} already defined!")
+        self.device_blocks[db.name] = db
+
+        for e_idx in db.owned_eqn_indices:
+            eqn_name = db.eqn_names[e_idx]
+            if eqn_name in self.EQNs or eqn_name in self._device_block_eqns:
+                raise ValueError(f"Equation {eqn_name} already defined!")
+            self._device_block_eqns[eqn_name] = (db.name, e_idx)
+            self.a.add(eqn_name, db.n_units)
+            self.esize[eqn_name] = db.n_units
+            if db.template.ode_mask[e_idx]:
+                self.f_list.append(eqn_name)
+            else:
+                self.g_list.append(eqn_name)
+
+        # Register referenced parent symbols so param_initializer and is_param_defined see them.
+        iparam_parents = {parent for parent, _ in db.iparam_bindings.values()}
+        for vname in db.referenced_var_names:
+            self.SYMBOLS.setdefault(vname, iVar(vname))
+        for pname in db.referenced_param_names:
+            if pname in iparam_parents:
+                sym = idx(pname)
+                self.SYMBOLS.setdefault(pname, sym)
+                self.PARAM.setdefault(pname, IdxParam(pname, None))
+            else:
+                sym = Para(pname)
+                self.SYMBOLS.setdefault(pname, sym)
+                self.PARAM.setdefault(pname, Param(pname, None))
+
+    def _eval_all_with_device_blocks(self, t, y: Vars) -> np.ndarray:
+        """Evaluate full residual vector in ``self.a`` order when ``device_blocks`` are present."""
+        total = int(self.eqn_size)
+        F_all = np.zeros(total, dtype=np.float64)
+        for eqn_name, eqn in self.EQNs.items():
+            args = self.obtain_eqn_args(eqn, y, 0 if t is None else t)
+            val = self.eval(eqn_name, *args)
+            val = val.toarray() if isinstance(val, csc_array) else val
+            F_all[self.a.slice(eqn_name)] = np.asarray(val, dtype=np.float64).reshape(-1)
+        for db in self.device_blocks.values():
+            db.eval_F_into(t, y, self.PARAM, self.a, F_all)
+        return F_all
+
+    def expand_device_blocks(self, y: Vars = None) -> 'Equations':
+        """Return a standard symbolic ``Equations`` with all ``DeviceBlock``s expanded.
+
+        Used as a pure-Python/NumPy fallback for backends that do not consume
+        ``DeviceBlock`` natively (e.g. standard Numba ``module`` and ``inline``).
+        """
+        if not self.device_blocks:
+            return self
+
+        parent_vars: Dict[str, Any] = {}
+        parent_var_lengths: Dict[str, int] = {}
+        # Prefer existing canonical SymPy iVar symbols from self.SYMBOLS so
+        # folding scatter-add contributions into existing equations never
+        # introduces duplicate SymPy symbols with identical names.
+        for sname, sym in self.SYMBOLS.items():
+            if isinstance(sym, iVar):
+                parent_vars[sname] = sym
+        if y is not None:
+            for vname in y.var_list:
+                parent_var_lengths[vname] = int(np.asarray(y[vname]).size)
+                if vname not in parent_vars:
+                    parent_vars[vname] = iVar(vname)
+        elif self.var_address.object_list:
+            for vname in self.var_address.object_list:
+                sl = self.var_address.slice(vname)
+                parent_var_lengths[vname] = int(sl.stop - sl.start)
+                if vname not in parent_vars:
+                    parent_vars[vname] = iVar(vname)
+
+        expanded_by_db: Dict[str, Dict[str, Eqn]] = {}
+        aux_params: Dict[str, ParamBase] = {}
+        scatter_by_target: Dict[str, List[Tuple[str, int, np.ndarray, Expr]]] = {}
+
+        for db_name, db in self.device_blocks.items():
+            owned, aux_p, scatters = db.expand_to_eqns(
+                parent_vars, self.PARAM, parent_var_lengths=parent_var_lengths
+            )
+            expanded_by_db[db_name] = {eq.name: eq for eq in owned}
+            aux_params.update(aux_p)
+            for tgt_name, row_idx, rhs_expr in scatters:
+                scatter_by_target.setdefault(tgt_name, []).append(
+                    (db_name, db.n_units, row_idx, rhs_expr)
+                )
+
+        # Assemble equations in exact self.a.object_list order.
+        ordered_eqns: List[Eqn] = []
+        for eqn_name in self.a.object_list:
+            if eqn_name in self.EQNs:
+                eq = self.EQNs[eqn_name]
+            else:
+                db_name, _ = self._device_block_eqns[eqn_name]
+                eq = expanded_by_db[db_name][eqn_name]
+            ordered_eqns.append(eq)
+
+        # Fold scatter-add contributions into target equations via sparse Mat_Mul.
+        if scatter_by_target:
+            eqn_map = {eq.name: idx_i for idx_i, eq in enumerate(ordered_eqns)}
+            for tgt_name, contribs in scatter_by_target.items():
+                if tgt_name not in eqn_map:
+                    raise KeyError(
+                        f"Scatter-add target equation {tgt_name!r} not found in system equations"
+                    )
+                pos = eqn_map[tgt_name]
+                tgt_len = int(self.esize.get(tgt_name, 0))
+                if tgt_len <= 0 and tgt_name in self.a:
+                    sl = self.a.slice(tgt_name)
+                    tgt_len = int(sl.stop - sl.start)
+                if tgt_len <= 0:
+                    raise ValueError(
+                        f"Cannot determine length of scatter-add target equation {tgt_name!r}; "
+                        f"pass y to expand_device_blocks(y) or assign addresses first"
+                    )
+                cur_eq = ordered_eqns[pos]
+                for c_idx, (db_name, n_u, row_idx, rhs_expr) in enumerate(contribs):
+                    inc_name = f"_db_inc_{db_name}_{tgt_name}_{c_idx}"
+                    cur_eq, extra_p = fold_scatter_contribution(
+                        cur_eq, tgt_len, row_idx, rhs_expr, n_u, inc_name
+                    )
+                    aux_params.update(extra_p)
+                ordered_eqns[pos] = cur_eq
+
+        if isinstance(self, FDAE):
+            new_eqs: Equations = FDAE(
+                ordered_eqns, nstep=self.nstep, name=self.name, matrix_container=self.matrix_container
+            )
+        elif isinstance(self, DAE):
+            new_eqs = DAE(ordered_eqns, name=self.name, matrix_container=self.matrix_container)
+        else:
+            new_eqs = AE(ordered_eqns, name=self.name, matrix_container=self.matrix_container)
+
+        merged_params: Dict[str, ParamBase] = dict(self.PARAM)
+        merged_params.update(aux_params)
+        for pname, pobj in list(aux_params.items()):
+            if getattr(pobj, 'sparse', False) and getattr(pobj, 'dim', 1) == 2:
+                merged_params[pname + '_data'] = Param(pname + '_data', pobj.v.data)
+                merged_params[pname + '_indices'] = Param(pname + '_indices', pobj.v.indices, dtype=int)
+                merged_params[pname + '_indptr'] = Param(pname + '_indptr', pobj.v.indptr, dtype=int)
+                merged_params[pname + '_shape0'] = Param(pname + '_shape0', pobj.v.shape[0], dtype=int)
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Parameter .* not defined")
+            for pname, pobj in merged_params.items():
+                if isinstance(pobj, ParamBase):
+                    new_eqs.param_initializer(pname, pobj)
+
+        if y is not None:
+            new_eqs.assign_eqn_var_address(y)
+        return new_eqs
 
     def add_eqn(self, eqn: Eqn):
         if eqn.name in self.EQNs.keys():
@@ -223,6 +390,8 @@ class Equations:
         var_order = {name: i for i, name in enumerate(var_list)}
         result: List[Tuple[str, str, EqnDiff, np.ndarray]] = []
         for eqn_name in eqn_list:
+            if eqn_name not in self.EQNs:
+                continue
             eqn_diffs: Dict[str, EqnDiff] = self.EQNs[eqn_name].derivatives
             matched = [
                 (var_order[value.diff_var_name], key, value)
@@ -762,12 +931,17 @@ class AE(Equations):
         """
 
         temp = 0
-        for eqn_name in self.EQNs.keys():
-            geval = self.g(y, eqn_name)
-            if isinstance(geval, Number):
-                eqn_size = 1
+        for eqn_name in self.a.object_list:
+            if eqn_name in self._device_block_eqns:
+                db_name, _ = self._device_block_eqns[eqn_name]
+                eqn_size = self.device_blocks[db_name].n_units
             else:
-                eqn_size = geval.shape[0]
+                args = self.obtain_eqn_args(self.EQNs[eqn_name], y)
+                geval = self.eval(eqn_name, *args)
+                if isinstance(geval, Number):
+                    eqn_size = 1
+                else:
+                    eqn_size = geval.shape[0]
             self.a.update(eqn_name, eqn_size)
             temp = temp + eqn_size
             self.esize[eqn_name] = eqn_size
@@ -781,6 +955,11 @@ class AE(Equations):
         :param eqn:
         :return:
         """
+        if self.device_blocks and (eqn is None or eqn in self._device_block_eqns or any(db.has_accumulate for db in self.device_blocks.values())):
+            F_all = self._eval_all_with_device_blocks(None, y)
+            if not eqn:
+                return F_all
+            return F_all[self.a.slice(eqn)]
         temp = []
         if not eqn:
             for eqn_name, eqn_ in self.EQNs.items():
@@ -887,20 +1066,35 @@ class DAE(Equations):
         self.state_num = 0
         self.algebra_num = 0
         for eqn_name in self.f_list:
-            feval = self.f(None, y, eqn=eqn_name)
-            lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
-            rhs_size = 1 if isinstance(feval, Number) else feval.shape[0]
-            lhs_size = 1 if isinstance(lhs_eval, Number) else lhs_eval.shape[0]
-            eqn_size = max(rhs_size, lhs_size)
+            if eqn_name in self._device_block_eqns:
+                db_name, _ = self._device_block_eqns[eqn_name]
+                eqn_size = self.device_blocks[db_name].n_units
+            else:
+                feval = self.f(None, y, eqn=eqn_name)
+                lhs_eval = self.eval_lhs(None, y, eqn=eqn_name)
+                rhs_size = 1 if isinstance(feval, Number) else feval.shape[0]
+                lhs_size = 1 if isinstance(lhs_eval, Number) else lhs_eval.shape[0]
+                eqn_size = max(rhs_size, lhs_size)
             self.state_num += eqn_size
             self.a.update(eqn_name, eqn_size)
             self.esize[eqn_name] = eqn_size
+        scatter_targets = {
+            tgt_name
+            for db in self.device_blocks.values()
+            for tgt_name, _ in db.eqn_target_maps.values()
+            if tgt_name is not None
+        }
         for eqn_name in self.g_list:
-            geval = self.g(None, y, eqn=eqn_name)
-            if np.max(np.abs(geval)) > 1e-5:
-                warnings.warn(
-                    f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
-            eqn_size = 1 if isinstance(geval, Number) else geval.shape[0]
+            if eqn_name in self._device_block_eqns:
+                db_name, _ = self._device_block_eqns[eqn_name]
+                eqn_size = self.device_blocks[db_name].n_units
+            else:
+                args = self.obtain_eqn_args(self.EQNs[eqn_name], y, None)
+                geval = self.eval(eqn_name, *args)
+                if eqn_name not in scatter_targets and np.max(np.abs(geval)) > 1e-5:
+                    warnings.warn(
+                        f'Inconsistent initial values for algebraic equation: {eqn_name}, with deviation {np.max(np.abs(geval))}!')
+                eqn_size = 1 if isinstance(geval, Number) else geval.shape[0]
             self.algebra_num += eqn_size
             self.a.update(eqn_name, eqn_size)
             self.esize[eqn_name] = eqn_size
@@ -915,6 +1109,12 @@ class DAE(Equations):
         :param y: Vars
         :return:
         """
+        if self.device_blocks:
+            F_all = self._eval_all_with_device_blocks(t, y)
+            parts = [F_all[self.a.slice(e)] for e in self.f_list]
+            if len(self.g_list) > 0:
+                parts.extend(F_all[self.a.slice(e)] for e in self.g_list)
+            return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float64)
         if len(self.g_list) > 0:
             return np.concatenate([self.f(t, y), self.g(t, y)])
         else:
@@ -922,6 +1122,11 @@ class DAE(Equations):
 
     def f(self, t, y, eqn=None) -> np.ndarray:
 
+        if self.device_blocks and (eqn is None or eqn in self._device_block_eqns):
+            F_all = self._eval_all_with_device_blocks(t, y)
+            if eqn:
+                return F_all[self.a.slice(eqn)]
+            return np.hstack([F_all[self.a.slice(e)] for e in self.f_list])
         temp = []
         if eqn:
             if eqn in self.f_list:
@@ -966,6 +1171,11 @@ class DAE(Equations):
         if len(self.g_list) == 0:
             raise ValueError(f'No AE found in {self.name}!')
 
+        if self.device_blocks and (eqn is None or eqn in self._device_block_eqns or any(db.has_accumulate for db in self.device_blocks.values())):
+            F_all = self._eval_all_with_device_blocks(t, y)
+            if eqn:
+                return F_all[self.a.slice(eqn)]
+            return np.hstack([F_all[self.a.slice(e)] for e in self.g_list])
         temp = []
         if eqn:
             if eqn in self.g_list:
@@ -1055,9 +1265,23 @@ class DAE(Equations):
 
         row = []
         col = []
+        vals = []
         for eqn_name in self.f_list:
-            eqn = self.EQNs[eqn_name]
             equation_address = self.a.v[eqn_name]
+            if eqn_name in self._device_block_eqns:
+                db_name, e_idx = self._device_block_eqns[eqn_name]
+                db = self.device_blocks[db_name]
+                variable_address = db.resolve_diff_var_global_indices(e_idx, self.var_address)
+                eqn_address_list = equation_address.tolist()
+                var_address_list = variable_address.tolist()
+                if len(eqn_address_list) != len(var_address_list):
+                    raise ValueError(
+                        f"Incompatible eqn address length {len(eqn_address_list)} and variable address length {len(var_address_list)}")
+                row.extend(eqn_address_list)
+                col.extend(var_address_list)
+                vals.extend([float(db.mass_diag[e_idx])] * len(eqn_address_list))
+                continue
+            eqn = self.EQNs[eqn_name]
             if isinstance(eqn, Ode):
                 diff_var = eqn.diff_var
                 if isinstance(diff_var, iVar):
@@ -1086,11 +1310,12 @@ class DAE(Equations):
                         f"Incompatible eqn address length {len(eqn_address_list)} and variable address length {len(var_address_list)}")
                 row.extend(eqn_address_list)
                 col.extend(var_address_list)
+                vals.extend([1.0] * len(eqn_address_list))
             else:
                 raise ValueError("Equation in f_list is non-Ode.")
 
         if self.matrix_container == 'scipy':
-            return csc_array((np.ones((self.state_num,)), (row, col)), (self.eqn_size, self.vsize))
+            return csc_array((np.asarray(vals, dtype=float), (row, col)), (self.eqn_size, self.vsize))
         elif self.matrix_container == 'cvxopt':
             raise NotImplementedError("Not implemented!")
         else:
