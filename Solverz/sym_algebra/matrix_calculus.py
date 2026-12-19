@@ -572,6 +572,32 @@ def draw_dag_as_tree(G, pos=None):
 #  TMul2Mul: resolve tensor index multiplication to matrix operations
 # ---------------------------------------------------------------------------
 
+def _extract_diag_vec(expr):
+    """If ``expr`` is a linear combination of ``Diag(v_k)``, return the combined vector."""
+    if isinstance(expr, Diag):
+        return expr.args[0]
+    if isinstance(expr, Add):
+        parts = []
+        for term in expr.args:
+            v = _extract_diag_vec(term)
+            if v is None:
+                return None
+            parts.append(v)
+        return Add(*parts)
+    if isinstance(expr, Mul):
+        diag_vec = None
+        scalars = []
+        for factor in expr.args:
+            v = _extract_diag_vec(factor)
+            if v is not None:
+                diag_vec = v if diag_vec is None else diag_vec * v
+            else:
+                scalars.append(factor)
+        if diag_vec is not None:
+            return Mul(*scalars, diag_vec) if scalars else diag_vec
+    return None
+
+
 def TMul2Mul(x, y, index: List[TensorIndex, TensorIndex, TensorIndex]):
     """Convert a tensor index multiplication back to concrete matrix operations.
 
@@ -607,8 +633,9 @@ def TMul2Mul(x, y, index: List[TensorIndex, TensorIndex, TensorIndex]):
             # s2 is matrix
             # (i, ii, ii) where all same → Diag(x * y_diag)
             if s2.index_value[0] == s2.index_value[1] == s1.index_value[0]:
-                if isinstance(y, Diag):
-                    return Diag(x * y.args[0])
+                yv = _extract_diag_vec(y)
+                if yv is not None:
+                    return Diag(x * yv)
                 else:
                     return Diag(x * y)
             # (i, ij, ij) where i == j[0], i != j[1] → Diag(x) @ y
@@ -626,8 +653,9 @@ def TMul2Mul(x, y, index: List[TensorIndex, TensorIndex, TensorIndex]):
             # s2 is vector
             # (ii, i, i) where all same → Diag extract * vector
             if (s1.index_value[0] == s1.index_value[1] == s2.index_value[0]):
-                if isinstance(x, Diag):
-                    return Diag(x.args[0] * y)
+                xv = _extract_diag_vec(x)
+                if xv is not None:
+                    return Diag(xv * y)
                 # If x is not Diag, fall through to other cases
             # (ij, j, i) where i != j → matrix-vector: A @ y
             if (s1.index_value[0] != s1.index_value[1]
@@ -645,12 +673,14 @@ def TMul2Mul(x, y, index: List[TensorIndex, TensorIndex, TensorIndex]):
             # (ii, ii, ii) → element-wise diagonal
             if (s1.index_value == s2.index_value
                     and s1.index_value[0] == s1.index_value[1]):
-                if isinstance(x, Diag) and isinstance(y, Diag):
-                    return Diag(x.args[0] * y.args[0])
-                elif isinstance(x, Diag):
-                    return Diag(x.args[0] * y)
-                elif isinstance(y, Diag):
-                    return Diag(x * y.args[0])
+                xv = _extract_diag_vec(x)
+                yv = _extract_diag_vec(y)
+                if xv is not None and yv is not None:
+                    return Diag(xv * yv)
+                elif xv is not None:
+                    return Diag(xv * y)
+                elif yv is not None:
+                    return Diag(x * yv)
                 else:
                     return Diag(x * y)
             # (ii, ij, ij) where i == j[0] → Diag(x) @ y
@@ -673,6 +703,10 @@ def TMul2Mul(x, y, index: List[TensorIndex, TensorIndex, TensorIndex]):
             # (ij, jk, ik) → matrix multiply: A @ B
             if (s1.index_value != s2.index_value
                     and s1.index_value[1] == s2.index_value[0]):
+                if isinstance(y, Number):
+                    return y * x
+                if isinstance(x, Number):
+                    return x * y
                 return Mat_Mul(x, y)
             # (ij, kj, ik) → A @ transpose(B)
             if (s1.index_value != s2.index_value

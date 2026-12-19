@@ -6,6 +6,7 @@ from Solverz.equation.equations import AE, FDAE, DAE
 from Solverz.equation.param import ParamBase, Param
 from Solverz.equation.eqn import Eqn, Ode, LoopEqn
 from Solverz.equation.kernel_eqn import KernelEqn
+from Solverz.equation.device_block import DeviceBlock
 from Solverz.utilities.address import Address
 from Solverz.variable.variables import Vars
 from Solverz.variable.ssymbol import Var, AliasVar
@@ -16,20 +17,35 @@ from Solverz.utilities.miscellaneous import rearrange_list
 
 class Model:
 
-    _INTERNAL_DICTS = ('eqn_dict', 'var_dict', 'param_dict', 'alias_dict', 'inter_dict')
+    _INTERNAL_DICTS = ('eqn_dict', 'var_dict', 'param_dict', 'alias_dict', 'inter_dict', 'device_block_dict')
 
-    def __init__(self):
+    def __new__(cls, *args, fast_dag: bool = False, **kwargs):
+        if fast_dag:
+            try:
+                from Solarz.dag import FastDagModel
+            except ImportError as exc:
+                raise ImportError(
+                    "Model(fast_dag=True) requires Solarz with the native 'dag' stream installed"
+                ) from exc
+            return FastDagModel(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self, *, fast_dag: bool = False):
+        _ = fast_dag
         self.eqn_dict = dict()
         self.var_dict: Dict[str, Var] = dict()
         self.param_dict = dict()
         self.alias_dict = dict()
         self.inter_dict: Dict[str, Intermediate] = dict()
+        self.device_block_dict: Dict[str, DeviceBlock] = dict()
 
     def __setstate__(self, state):
-        """Restore pickled ``Model`` instances saved before ``inter_dict``."""
+        """Restore pickled ``Model`` instances saved before ``inter_dict`` or ``device_block_dict``."""
         self.__dict__.update(state)
         if 'inter_dict' not in self.__dict__:
             self.inter_dict = {}
+        if 'device_block_dict' not in self.__dict__:
+            self.device_block_dict = {}
 
     def init_var(self, name):
         init_func = Eqn(f'init_func_{name}', self.var_dict[name].init)
@@ -92,9 +108,14 @@ class Model:
 
         eqn_type = 'AE'
         nstep = None
+        ordered_items = []
         for key, value in attr_dict.items():
             if isinstance(value, (Ode, Eqn)):
                 self.eqn_dict[key] = value
+                ordered_items.append(value)
+            elif isinstance(value, DeviceBlock):
+                self.device_block_dict[key] = value
+                ordered_items.append(value)
             elif isinstance(value, Var):
                 self.var_dict[key] = value
             elif isinstance(value, ParamBase):
@@ -129,7 +150,10 @@ class Model:
                 if isinstance(value, IndexSet) and value._param is not None:
                     self.param_dict[key] = value._param
 
-        if any([isinstance(arg, Ode) for arg in self.eqn_dict.values()]):
+        has_odes = any(isinstance(arg, Ode) for arg in self.eqn_dict.values()) or any(
+            db.has_odes for db in self.device_block_dict.values()
+        )
+        if has_odes:
             if nstep is not None:
                 raise ValueError("DAE object cannot have iAliasVar!")
             eqn_type = 'DAE'
@@ -137,11 +161,11 @@ class Model:
             eqn_type = 'FDAE'
 
         if eqn_type == 'AE':
-            eqs = AE(list(self.eqn_dict.values()))
+            eqs = AE(ordered_items)
         elif eqn_type == 'DAE':
-            eqs = DAE(list(self.eqn_dict.values()))
+            eqs = DAE(ordered_items)
         elif eqn_type == 'FDAE':
-            eqs = FDAE(list(self.eqn_dict.values()), nstep=nstep)
+            eqs = FDAE(ordered_items, nstep=nstep)
         else:
             raise TypeError(f"Equation type {eqn_type} not implemented!")
 
@@ -181,14 +205,14 @@ class Model:
 
         array = np.zeros((a.total_size,))
         for var in a.object_list:
-            array[a[var]] = self.var_dict[var].value
+            array[a.slice(var)] = self.var_dict[var].value
         y0 = Vars(a, array)
         if eqn_type == 'FDAE':
             for i in range(nstep):
                 eqs.update_param(y0.derive_alias(f'_tag_{i}'))
         # eqs.FormJac(y0)
         if eqn_sequence is not None:
-            eqn_sequence = rearrange_list(list(eqs.EQNs.keys()), eqn_sequence)
+            eqn_sequence = rearrange_list(list(eqs.a.object_list), eqn_sequence)
             eqs.a.reorder(eqn_sequence)
         eqs.assign_eqn_var_address(y0)
 
@@ -216,7 +240,7 @@ class Model:
             raise ValueError(f"Model.rename() requires a non-empty string suffix, got {suffix!r}")
 
         from Solverz.equation.eqn import IndexSet
-        element_types = (Var, ParamBase, AliasVar, Eqn, Intermediate, IndexSet)
+        element_types = (Var, ParamBase, AliasVar, Eqn, Intermediate, IndexSet, DeviceBlock)
         skip = set(self._INTERNAL_DICTS)
 
         old_keys = [
@@ -289,7 +313,7 @@ class Model:
     def add(self, m):
         if isinstance(m, Model):
             self.merge(m)
-        elif isinstance(m, (Var, ParamBase, Eqn, Ode, Intermediate)):
+        elif isinstance(m, (Var, ParamBase, Eqn, Ode, Intermediate, DeviceBlock)):
             self._merge_with_collision_check({m.name: m})
         elif isinstance(m, dict):
             self._merge_with_collision_check(m)

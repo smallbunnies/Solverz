@@ -89,6 +89,8 @@ class _InlineBuildBackend:
         cse: bool = True,
         shared_intermediates: bool = True,
     ):
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         from Solverz.code_printer.python.inline.inline_printer import (
             made_numerical as _made_numerical_inline,
         )
@@ -119,6 +121,8 @@ class _ModuleBuildBackend:
         cse: bool = True,
         shared_intermediates: bool = True,
     ):
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         from Solverz.code_printer.build import _build_module
         return _build_module(
             eqs,
@@ -147,6 +151,8 @@ class _ModuleBuildBackend:
     ):
         if lang != 'python':
             raise NotImplementedError(f"{lang} module renderer not implemented!")
+        if getattr(mdl, 'device_blocks', None):
+            mdl = mdl.expand_device_blocks(variables[0] if variables else None)
         from Solverz.code_printer.python import py_module_renderer
         py_module_renderer(
             mdl,

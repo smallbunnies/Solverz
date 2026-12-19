@@ -87,7 +87,7 @@ _IMPORTED = {}
 
 def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
                    backend=None, name=None, directory=None, jit=True, cse=None,
-                   shared_intermediates=True):
+                   shared_intermediates=True, **backend_kwargs):
     """The numerical form of ``eqs`` at the initial values ``y``.
 
     Parameters
@@ -130,19 +130,46 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         reads, the form before Solverz 0.11. The inline backend prints the
         default form, so the default agrees with it to the bit and the
         other form to rounding.
+    **backend_kwargs
+        Optional backend-specific keyword arguments (for example ``tier`` or
+        ``frontend`` for external backends such as ``'Solarz'``).
     """
     cse = resolve_cse(cse)
-    be_name = resolve_backend(backend)
+    is_dag_system = bool(getattr(eqs, '_is_solarz_dag_system', False))
+    be_name = resolve_backend('Solarz' if (is_dag_system and backend is None) else backend)
+    if is_dag_system and be_name in ('inline', 'module'):
+        raise TypeError(
+            f"DagSystem from Model(fast_dag=True) requires backend='Solarz', got {be_name!r}"
+        )
     if be_name == 'inline':
+        if backend_kwargs:
+            raise TypeError(
+                f"made_numerical() got unexpected keyword argument(s) for backend 'inline': "
+                f"{sorted(backend_kwargs)}"
+            )
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
                                       make_hvp=make_hvp, cse=cse)
     if be_name == 'module':
+        if backend_kwargs:
+            raise TypeError(
+                f"made_numerical() got unexpected keyword argument(s) for backend 'module': "
+                f"{sorted(backend_kwargs)}"
+            )
+        if getattr(eqs, 'device_blocks', None):
+            eqs = eqs.expand_device_blocks(y)
         return _build_module(eqs, y, name=name, directory=directory, jit=jit,
                              make_hvp=make_hvp, output_code=output_code, cse=cse,
                              shared_intermediates=shared_intermediates)
     be = get_build_backend(be_name)
     is_avail = getattr(be, 'is_available', None)
-    if is_avail is not None and not is_avail() and not getattr(be, 'supports_fallback', False):
+    if (
+        is_avail is not None
+        and not is_avail()
+        and not getattr(be, 'supports_fallback', False)
+        and 'tier' not in backend_kwargs
+    ):
         raise RuntimeError(f"build backend {be_name!r} is registered but not available")
     return be.build(
         eqs,
@@ -155,6 +182,7 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         jit=jit,
         cse=cse,
         shared_intermediates=shared_intermediates,
+        **backend_kwargs,
     )
 
 
