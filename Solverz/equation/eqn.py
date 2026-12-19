@@ -157,7 +157,10 @@ class Eqn:
 
     def derive_derivative(self):
         """"""
-        for symbol_ in list(self.RHS.free_symbols):
+        for symbol_ in sorted(
+            self.RHS.free_symbols,
+            key=lambda s: (str(getattr(s, 'name', s)), str(s)),
+        ):
             # differentiate only to variables
             if isinstance(symbol_, IdxVar):  # if the equation contains Indexed variables
                 idx_ = symbol_.index

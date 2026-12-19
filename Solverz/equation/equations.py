@@ -104,11 +104,12 @@ class Equations:
             else:
                 self.g_list.append(eqn_name)
 
-        # Register referenced parent symbols so param_initializer and is_param_defined see them.
+        # Register referenced parent symbols deterministically so param_initializer,
+        # is_param_defined, and cross-process cache keys never depend on PYTHONHASHSEED.
         iparam_parents = {parent for parent, _ in db.iparam_bindings.values()}
-        for vname in db.referenced_var_names:
+        for vname in sorted(db.referenced_var_names):
             self.SYMBOLS.setdefault(vname, iVar(vname))
-        for pname in db.referenced_param_names:
+        for pname in sorted(db.referenced_param_names):
             if pname in iparam_parents:
                 sym = idx(pname)
                 self.SYMBOLS.setdefault(pname, sym)

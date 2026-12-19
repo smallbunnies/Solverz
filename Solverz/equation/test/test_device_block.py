@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import os
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -13,6 +17,7 @@ from Solverz import (
     DeviceTemplate,
     Eqn,
     Idx,
+    IdxParam,
     Intermediate,
     LoopEqn,
     Model,
@@ -314,3 +319,179 @@ def test_device_block_validation_and_edge_cases():
         warnings.simplefilter("ignore")
         eqs0, y0 = m0.create_instance()
     assert eqs0.eqn_size == 1 and eqs0.vsize == 1
+
+
+def test_device_block_iparam_selectors_inline_and_module(tmp_path):
+    """Verify expand_to_eqns handles IdxParam slice/gather/broadcast/full selectors without Idxidx errors."""
+    mt = Model()
+    mt.x = Var("x", np.array([1.0]))
+    mt.mode = IdxParam("mode", np.array([1]))
+    mt.k = Param("k", np.array([2.0]))
+    mt.eq = Ode("eq", -mt.k * mt.x * mt.mode + (1 - mt.mode) * (mt.x - 0.5), mt.x)
+    tmpl = DeviceTemplate.from_model("mode_lag", mt)
+
+    m = Model()
+    m.x_sub = Var("x_sub", np.array([1.2, 2.3]))
+    m.x_full = Var("x_full", np.array([0.4, 0.8, 1.2, 1.6]))
+    m.x_gath = Var("x_gath", np.array([0.5, 1.5, 2.5]))
+    m.x_bcast = Var("x_bcast", np.array([3.0, 4.0]))
+    m.modes = IdxParam("modes", np.array([1, 0, 1, 0]))
+    m.k_all = Param("k_all", np.array([1.5, 2.0, 2.5, 3.0]))
+
+    m.blk_sub = DeviceBlock(
+        name="blk_sub",
+        template=tmpl,
+        n_units=2,
+        var_bindings={"x": m.x_sub},
+        param_bindings={"k": ("k_all", slice(0, 2))},
+        iparam_bindings={"mode": ("modes", slice(0, 2))},
+        eqn_names={"eq": "eq_sub"},
+    )
+    m.blk_full = DeviceBlock(
+        name="blk_full",
+        template=tmpl,
+        n_units=4,
+        var_bindings={"x": m.x_full},
+        param_bindings={"k": ("k_all", slice(0, 4))},
+        iparam_bindings={"mode": ("modes", slice(0, 4))},
+        eqn_names={"eq": "eq_full"},
+    )
+    m.blk_gath = DeviceBlock(
+        name="blk_gath",
+        template=tmpl,
+        n_units=3,
+        var_bindings={"x": m.x_gath},
+        param_bindings={"k": ("k_all", np.array([3, 1, 0]))},
+        iparam_bindings={"mode": ("modes", np.array([3, 1, 0]))},
+        eqn_names={"eq": "eq_gath"},
+    )
+    m.blk_bcast = DeviceBlock(
+        name="blk_bcast",
+        template=tmpl,
+        n_units=2,
+        var_bindings={"x": m.x_bcast},
+        param_bindings={"k": ("k_all", np.array([2, 2]))},
+        iparam_bindings={"mode": ("modes", np.array([2, 2]))},
+        eqn_names={"eq": "eq_bcast"},
+    )
+
+    sdae, y0 = m.create_instance()
+    f_direct = sdae.F(0.0, y0)
+
+    # Analytical reference
+    def _eval_ref(x, k, mode):
+        return -k * x * mode + (1 - mode) * (x - 0.5)
+
+    modes_v = np.array([1, 0, 1, 0], dtype=np.int64)
+    k_v = np.array([1.5, 2.0, 2.5, 3.0])
+    f_expected = np.concatenate([
+        _eval_ref(np.array([1.2, 2.3]), k_v[0:2], modes_v[0:2]),
+        _eval_ref(np.array([0.4, 0.8, 1.2, 1.6]), k_v[0:4], modes_v[0:4]),
+        _eval_ref(np.array([0.5, 1.5, 2.5]), k_v[[3, 1, 0]], modes_v[[3, 1, 0]]),
+        _eval_ref(np.array([3.0, 4.0]), k_v[[2, 2]], modes_v[[2, 2]]),
+    ])
+    j_diag_expected = np.concatenate([
+        -k_v[0:2] * modes_v[0:2] + (1 - modes_v[0:2]),
+        -k_v[0:4] * modes_v[0:4] + (1 - modes_v[0:4]),
+        -k_v[[3, 1, 0]] * modes_v[[3, 1, 0]] + (1 - modes_v[[3, 1, 0]]),
+        -k_v[[2, 2]] * modes_v[[2, 2]] + (1 - modes_v[[2, 2]]),
+    ])
+    np.testing.assert_allclose(f_direct, f_expected, rtol=1e-15, atol=1e-15)
+
+    num_inline = made_numerical(sdae, y0, sparse=True, backend="inline")
+    np.testing.assert_allclose(num_inline.F(0.0, y0.array, num_inline.p), f_expected, rtol=1e-15, atol=1e-15)
+    np.testing.assert_allclose(
+        np.diag(num_inline.J(0.0, y0.array, num_inline.p).toarray()),
+        j_diag_expected,
+        rtol=1e-15,
+        atol=1e-15,
+    )
+
+    for jit_flag in (False, True):
+        num_mod = made_numerical(
+            sdae,
+            y0,
+            sparse=True,
+            backend="module",
+            jit=jit_flag,
+            directory=str(tmp_path / f"iparam_mod_jit_{int(jit_flag)}"),
+        )
+        np.testing.assert_allclose(num_mod.F(0.0, y0.array, num_mod.p), f_expected, rtol=1e-15, atol=1e-15)
+        np.testing.assert_allclose(
+            np.diag(num_mod.J(0.0, y0.array, num_mod.p).toarray()),
+            j_diag_expected,
+            rtol=1e-15,
+            atol=1e-15,
+        )
+
+
+def test_device_block_cross_process_hashseed_determinism():
+    """Verify DeviceTemplate, DeviceBlock, Equations, and Eqn.derivatives are PYTHONHASHSEED-invariant."""
+    probe = """
+import json
+import numpy as np
+from Solverz import DeviceBlock, DeviceTemplate, Eqn, IdxParam, Model, Ode, Param, Var, sin
+
+mt = Model()
+mt.zeta = Var("zeta", np.array([0.2]))
+mt.alpha = Var("alpha", np.array([1.0]))
+mt.mu = Var("mu", np.array([0.95]))
+mt.p_c = Param("p_c", np.array([0.8]))
+mt.p_a = Param("p_a", np.array([4.0]))
+mt.p_b = Param("p_b", np.array([0.5]))
+mt.flag_b = IdxParam("flag_b", np.array([1]))
+mt.flag_a = IdxParam("flag_a", np.array([0]))
+mt.eq1 = Ode("eq1", mt.p_b * (mt.alpha - 1.0) + mt.flag_b * mt.zeta, mt.zeta)
+mt.eq2 = Ode("eq2", (mt.p_c - mt.mu * sin(mt.zeta) + mt.flag_a) / mt.p_a, mt.alpha)
+tmpl = DeviceTemplate.from_model("probe_tmpl", mt)
+
+m = Model()
+m.z = Var("z", np.array([0.1, 0.2, 0.3]))
+m.a = Var("a", np.array([1.0, 1.0, 1.0]))
+m.u = Var("u", np.array([0.98, 1.01, 1.02]))
+m.pc = Param("pc", np.array([0.5, 0.6, 0.7]))
+m.pa = Param("pa", np.array([3.0, 4.0, 5.0]))
+m.pb = Param("pb", np.array([0.2, 0.3, 0.4]))
+m.fb = IdxParam("fb", np.array([1, 0, 1]))
+m.fa = IdxParam("fa", np.array([0, 1, 0]))
+m.blk = DeviceBlock(
+    name="blk",
+    template=tmpl,
+    n_units=3,
+    var_bindings={"zeta": m.z, "alpha": m.a, "mu": m.u},
+    param_bindings={"p_c": m.pc, "p_a": m.pa, "p_b": m.pb},
+    iparam_bindings={"flag_b": m.fb, "flag_a": m.fa},
+    eqn_names={"eq1": "eq1_blk", "eq2": "eq2_blk"},
+)
+m.idx_tie = Eqn("idx_tie", m.u[0] + 2.0 * m.u[1] + 3.0 * m.u[2] - 6.0)
+eqs, y0 = m.create_instance()
+eqs.EQNs["idx_tie"].derive_derivative()
+
+payload = {
+    "var_names": list(tmpl.var_names),
+    "param_names": list(tmpl.param_names),
+    "iparam_names": list(tmpl.iparam_names),
+    "structural_key": tmpl.structural_key,
+    "ref_vars": list(m.blk.referenced_var_names),
+    "ref_params": list(m.blk.referenced_param_names),
+    "eqs_param_keys": list(eqs.PARAM.keys()),
+    "eqs_symbol_keys": list(eqs.SYMBOLS.keys()),
+    "idx_tie_deriv_keys": list(eqs.EQNs["idx_tie"].derivatives.keys()),
+}
+print(json.dumps(payload, sort_keys=False))
+"""
+    results = []
+    for seed in ("1", "2", "42"):
+        env = dict(os.environ)
+        env["PYTHONHASHSEED"] = seed
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        results.append(json.loads(proc.stdout.strip().splitlines()[-1]))
+
+    assert results[0] == results[1] == results[2], f"Hashseed drift detected: {results}"

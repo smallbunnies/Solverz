@@ -128,7 +128,10 @@ def _canonical_expr_text(expr: Any) -> str:
     if isinstance(reduced, sp.Basic):
         rule = {
             s: Symbol(s.name, real=True)
-            for s in reduced.free_symbols
+            for s in sorted(
+                reduced.free_symbols,
+                key=lambda s: (str(getattr(s, "name", s)), str(s)),
+            )
             if isinstance(s, Symbol) and type(s) is not Symbol
         }
         if rule:
@@ -225,7 +228,7 @@ class DeviceTemplate:
                 if dv.name not in seen_v:
                     seen_v.add(dv.name)
                     inferred_vars.append(dv.name)
-            for sname, sym in eq.SYMBOLS.items():
+            for sname, sym in sorted(eq.SYMBOLS.items()):
                 if isinstance(sym, iVar):
                     if sname not in seen_v:
                         seen_v.add(sname)
@@ -448,7 +451,7 @@ class DeviceTemplate:
 
         # Also catch any external symbol referenced by equations (e.g. omega_coi).
         for eq in raw_eqns:
-            syms_to_check = list(eq.SYMBOLS.values())
+            syms_to_check = [sym for _, sym in sorted(eq.SYMBOLS.items())]
             if isinstance(eq, Ode):
                 syms_to_check.append(eq.diff_var)
             for sym in syms_to_check:
@@ -1228,6 +1231,12 @@ class DeviceBlock:
             aux_params[g_name] = g_p
             return Mat_Mul(g_p.symbol, base)
 
+        def _param_len(pname: str) -> Optional[int]:
+            pobj = pparams.get(pname)
+            if isinstance(pobj, ParamBase) and getattr(pobj, "v", None) is not None:
+                return int(np.asarray(pobj.v).size)
+            return None
+
         def _bind_symbol(
             local_sym: Any,
             parent_name: str,
@@ -1238,6 +1247,11 @@ class DeviceBlock:
             force_broadcast_matmul: bool = False,
         ) -> Any:
             base = _parent_var_sym(parent_name) if is_var else _parent_param_sym(parent_name, is_int)
+            # Indexing ``idx(name)[sel]`` produces ``Idxidx``, which ``Eqn.obtain_symbols``
+            # and Solverz's code printers do not recognize. Use ``Para(parent_name)`` as
+            # the indexing base so indexed integer parameters remain ``IdxPara`` while
+            # unindexed/full-length references keep ``idx(parent_name)``.
+            index_base = Para(parent_name) if (not is_var and isinstance(base, idx)) else base
             if sel is None:
                 if is_var and force_broadcast_matmul and n > 1 and _var_len(parent_name) == 1:
                     return _make_gather_matmul(
@@ -1245,7 +1259,11 @@ class DeviceBlock:
                     )
                 return base
             if isinstance(sel, slice):
-                return base[sel]
+                if not is_var:
+                    plen = _param_len(parent_name)
+                    if plen is not None and sel.indices(plen) == (0, plen, 1):
+                        return base
+                return index_base[sel]
             arr = np.asarray(sel, dtype=np.int64).ravel()
             if arr.size == 0:
                 return base
@@ -1253,27 +1271,28 @@ class DeviceBlock:
                 if is_var and force_broadcast_matmul and n > 1:
                     return _make_gather_matmul(local_sym.name, base, parent_name, arr)
                 # Constant scalar broadcast (e.g. omega_coi[0])
-                plen = _var_len(parent_name) if is_var else None
-                if not is_var:
-                    pobj = pparams.get(parent_name)
-                    if isinstance(pobj, ParamBase) and getattr(pobj, "v", None) is not None:
-                        plen = int(np.asarray(pobj.v).size)
+                plen = _var_len(parent_name) if is_var else _param_len(parent_name)
                 if plen == 1 and int(arr[0]) == 0:
                     return base
-                return base[int(arr[0])]
+                return index_base[int(arr[0])]
             # Check if contiguous slice a:b
             diffs = np.diff(arr)
             if arr.size > 1 and np.all(diffs == 1):
-                return base[slice(int(arr[0]), int(arr[-1]) + 1)]
+                a0, a1 = int(arr[0]), int(arr[-1]) + 1
+                if not is_var:
+                    plen = _param_len(parent_name)
+                    if plen is not None and a0 == 0 and a1 == plen:
+                        return base
+                return index_base[slice(a0, a1)]
             # General gather for Var -> sparse 0-1 gather matrix Mat_Mul(P_gather, base)
             # so Solverz FormJac / inline / module backends differentiate cleanly.
             if is_var:
                 return _make_gather_matmul(local_sym.name, base, parent_name, arr)
-            # General gather for Param via IdxParam
+            # General gather for Param / IdxParam via IdxParam selector
             aux_name = f"_db_idx_{self.name}_{local_sym.name}"
             aux_p = IdxParam(aux_name, arr.copy())
             aux_params[aux_name] = aux_p
-            return base[aux_p.symbol]
+            return index_base[aux_p.symbol]
 
         # Determine per-equation whether sparse Mat_Mul gather/scatter is used.
         # Only equations that actually contain a Mat_Mul need length-1 broadcast
@@ -1295,7 +1314,7 @@ class DeviceBlock:
         # Build replacement rules: elementwise (no broadcast Mat_Mul) and matmul-mode.
         template_syms: Dict[str, Any] = {}
         for eq in self.template.eqns:
-            for sname, sym in eq.SYMBOLS.items():
+            for sname, sym in sorted(eq.SYMBOLS.items()):
                 template_syms[sname] = sym
             if isinstance(eq, Ode):
                 template_syms[eq.diff_var.name] = eq.diff_var
