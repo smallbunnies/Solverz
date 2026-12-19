@@ -1,3 +1,4 @@
+from Solverz.solvers._solver_backend import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import *
 
 
@@ -47,6 +48,12 @@ def implicit_trapezoid(dae: nDAE,
     tspan = np.array(tspan)
     T_initial = tspan[0]
     T_end = tspan[-1]
+    if T_end >= T_initial:
+        cpp_sol = maybe_solve_dae(
+            dae, tspan, y0, method='trapezoid', opt=opt, fixed_step_size=dt
+        )
+        if cpp_sol is not None:
+            return cpp_sol
     nt = 0
     tt = T_initial
     t0 = tt
@@ -71,7 +78,7 @@ def implicit_trapezoid(dae: nDAE,
         ae._klu_cache = model_cache(dae)  # one ordering for every step
         stats.nfeval += 1
 
-        sol = nr_method(ae, y0, Opt(stats=True, ite_tol=opt.ite_tol))
+        sol = nr_method(ae, y0, Opt(stats=True, ite_tol=opt.ite_tol, solver_backend='python'))
         y1 = sol.y
         stats.ndecomp = stats.ndecomp + sol.stats.ndecomp
         stats.nfeval = stats.nfeval + sol.stats.nfeval

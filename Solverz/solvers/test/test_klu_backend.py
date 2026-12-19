@@ -15,6 +15,7 @@ from Solverz.solvers.klu_backend import (
     klu_z_decomposition,
     KLUCache,
 )
+from Solverz.solvers.linalg_backend import InPlaceLinearFactor, get_linsolver_backend
 from Solverz.solvers.laesolver import (
     lu_decomposition, sp_decomposition, solve as lae_solve,
     set_linsolver, get_linsolver, linsolver, resolve_backend,
@@ -87,7 +88,8 @@ def test_global_selection_and_context_manager():
         A, rng = _spd_like(150, 7)
         assert isinstance(lu_decomposition(A), sp_decomposition)   # global superlu
         with linsolver("klu"):
-            assert isinstance(lu_decomposition(A), klu_decomposition)
+            dec = lu_decomposition(A)
+            assert isinstance(dec, InPlaceLinearFactor) and not isinstance(dec, sp_decomposition)
     finally:
         set_linsolver(prev)
 
@@ -230,10 +232,10 @@ def test_klu_z_matches_superlu_and_shares_symbolic_with_real():
     cache = KLUCache()
     dec_r = lu_decomposition(A, backend="klu", cache=cache)
     sym = cache.symbolic
-    assert isinstance(dec_r, klu_decomposition) and sym is not None
+    assert isinstance(dec_r, InPlaceLinearFactor) and not isinstance(dec_r, sp_decomposition) and sym is not None
 
     dec_c = lu_decomposition(Ac, backend="klu", cache=cache)
-    assert isinstance(dec_c, klu_z_decomposition)
+    assert isinstance(dec_c, InPlaceLinearFactor) and not isinstance(dec_c, sp_decomposition)
     assert dec_c.symbolic is sym
     assert cache.symbolic is sym
 
@@ -266,7 +268,7 @@ def test_klu_z_row_matching_and_superlu_fallback(monkeypatch):
     # When KLU_Z_AVAILABLE is False, lu_decomposition falls back cleanly to SuperLU
     import Solverz.solvers.laesolver as laesolver_mod
     monkeypatch.setattr(laesolver_mod, "KLU_Z_AVAILABLE", False)
-    dec_fb = lu_decomposition(Ac, backend="klu")
+    dec_fb = lu_decomposition(Ac, backend="klu_ctypes")
     assert isinstance(dec_fb, sp_decomposition)
     assert np.allclose(Ac @ dec_fb.solve(b), b, atol=1e-9)
 
@@ -700,7 +702,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
 
     # Simulated C-level error (ok=0, status=-3 KLU_INVALID, sentinel rcond=-1.0) in _check_rcond
     c1 = KLUCache(use_refactor=True)
-    lae_solve(A0, b, backend="klu", cache=c1)
+    lae_solve(A0, b, backend="klu_ctypes", cache=c1)
     prev_rc = c1.stats.last_rcond
     orig_check_rcond = kb._check_rcond
     called = {"n": 0}
@@ -712,7 +714,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
         return orig_check_rcond(sym, num_ptr, common, is_complex)
 
     monkeypatch.setattr(kb, "_check_rcond", _fail_rcond_once)
-    x1 = lae_solve(A1, b, backend="klu", cache=c1)
+    x1 = lae_solve(A1, b, backend="klu_ctypes", cache=c1)
     assert np.allclose(x1, np.linalg.solve(A1.toarray(), b), atol=1e-13)
     assert c1.stats.n_fallback_status == 1
     assert c1.stats.n_fallback_rcond == 0
@@ -720,7 +722,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
 
     # Same for _check_rgrowth C-level error
     c2 = KLUCache(use_refactor=True)
-    lae_solve(A0, b, backend="klu", cache=c2)
+    lae_solve(A0, b, backend="klu_ctypes", cache=c2)
     orig_check_rgrowth = kb._check_rgrowth
     called2 = {"n": 0}
 
@@ -731,7 +733,7 @@ def test_guard_c_error_status_classified_as_status_fallback(monkeypatch):
         return orig_check_rgrowth(sym, num_ptr, ax_ptr, common, is_complex)
 
     monkeypatch.setattr(kb, "_check_rgrowth", _fail_rgrowth_once)
-    x2 = lae_solve(A1, b, backend="klu", cache=c2)
+    x2 = lae_solve(A1, b, backend="klu_ctypes", cache=c2)
     assert np.allclose(x2, np.linalg.solve(A1.toarray(), b), atol=1e-13)
     assert c2.stats.n_fallback_status == 1
     assert c2.stats.n_fallback_rgrowth == 0
@@ -1047,7 +1049,7 @@ def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
     cache = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-4)
 
     # First factor succeeds and is pooled without running rgrowth on cold start
-    lae_solve(A0, b, backend="klu", cache=cache)
+    lae_solve(A0, b, backend="klu_ctypes", cache=cache)
     assert cache.stats.n_factor_real == 1
     assert cache.stats.last_rgrowth is None
 
@@ -1057,7 +1059,7 @@ def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
     orig_check_rgrowth = kb._check_rgrowth
     monkeypatch.setattr(kb, "_check_rgrowth", lambda sym, num_ptr, ax, common, is_c: (1, 0, 1e-10))
     for _ in range(3):
-        x = lae_solve(A0, b, backend="klu", cache=cache)
+        x = lae_solve(A0, b, backend="klu_ctypes", cache=cache)
         assert np.allclose(A0 @ x, b, atol=1e-10)
     assert cache.stats.n_fallback_rgrowth == 1
     assert cache.stats.n_factor_real == 4
@@ -1065,8 +1067,8 @@ def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
 
     # Once fresh klu_factor passes rgrowth again, the cache resumes pooling & refactoring.
     monkeypatch.setattr(kb, "_check_rgrowth", orig_check_rgrowth)
-    lae_solve(A0, b, backend="klu", cache=cache)
-    lae_solve(A0, b, backend="klu", cache=cache)
+    lae_solve(A0, b, backend="klu_ctypes", cache=cache)
+    lae_solve(A0, b, backend="klu_ctypes", cache=cache)
     assert cache.stats.n_factor_real == 5
     assert cache.stats.n_refactor_real == 1
 
@@ -1076,18 +1078,18 @@ def test_rgrowth_fallback_checks_fresh_factor_to_prevent_thrashing(monkeypatch):
         Ac.data += 1j * 0.25
         bc = b + 1j * rng.standard_normal(120)
         ccache = KLUCache(rcond_tol=1e-12, rgrowth_tol=1e-4)
-        lae_solve(Ac, bc, backend="klu", cache=ccache)
+        lae_solve(Ac, bc, backend="klu_ctypes", cache=ccache)
         assert ccache.stats.n_factor_complex == 1 and ccache.stats.last_rgrowth is None
         monkeypatch.setattr(kb, "_check_rgrowth", lambda sym, num_ptr, ax, common, is_c: (1, 0, 1e-10))
         for _ in range(3):
-            xc = lae_solve(Ac, bc, backend="klu", cache=ccache)
+            xc = lae_solve(Ac, bc, backend="klu_ctypes", cache=ccache)
             assert np.allclose(Ac @ xc, bc, atol=1e-10)
         assert ccache.stats.n_fallback_rgrowth == 1
         assert ccache.stats.n_factor_complex == 4
         assert ccache.stats.n_refactor_complex == 0
         monkeypatch.setattr(kb, "_check_rgrowth", orig_check_rgrowth)
-        lae_solve(Ac, bc, backend="klu", cache=ccache)
-        lae_solve(Ac, bc, backend="klu", cache=ccache)
+        lae_solve(Ac, bc, backend="klu_ctypes", cache=ccache)
+        lae_solve(Ac, bc, backend="klu_ctypes", cache=ccache)
         assert ccache.stats.n_factor_complex == 5
         assert ccache.stats.n_refactor_complex == 1
 
@@ -1416,17 +1418,19 @@ def test_rgrowth_periodic_check_and_solver_defaults():
     pre_cache = model_cache(ndae)
     assert pre_cache.rgrowth_check_every == 1
     seen_rg = []
-    orig_fwc = kb._factor_with_cache
+    klu_be = get_linsolver_backend("klu")
+    orig_factor = klu_be.factor
 
-    def _spy_fwc(A, cache, *args, **kwargs):
-        seen_rg.append(cache.rgrowth_check_every)
-        return orig_fwc(A, cache, *args, **kwargs)
+    def _spy_factor(A, cache=None, *args, **kwargs):
+        if cache is not None:
+            seen_rg.append(cache.rgrowth_check_every)
+        return orig_factor(A, cache=cache, *args, **kwargs)
 
-    kb._factor_with_cache = _spy_fwc
+    klu_be.factor = _spy_factor
     try:
         Radau(ndae, [0.0, 1.0], y0, Opt(rtol=1e-5, atol=1e-8, hinit=0.1, linsolver="klu"))
     finally:
-        kb._factor_with_cache = orig_fwc
+        klu_be.factor = orig_factor
     assert seen_rg and all(v == 5 for v in seen_rg)
     assert model_cache(ndae) is pre_cache and pre_cache.rgrowth_check_every == 1
 

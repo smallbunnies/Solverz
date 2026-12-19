@@ -30,6 +30,7 @@ from typing import List
 import numpy as np
 
 from Solverz.solvers import sparse_ops
+from Solverz.solvers._solver_backend import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import (
     nDAE, Opt, dae_io_parser, Stats, daesol, DaeIc, getyp0, tqdm,
 )
@@ -169,6 +170,15 @@ def Radau(dae: nDAE,
     """
     if opt is None:
         opt = Opt()
+    tspan = np.array(tspan)
+    t0 = float(tspan[0])
+    tend = float(tspan[-1])
+    if t0 > tend:
+        raise ValueError(f't0: {t0} > tend: {tend}')
+    cpp_sol = maybe_solve_dae(dae, tspan, y0, method='radau', opt=opt)
+    if cpp_sol is not None:
+        return cpp_sol
+
     stats = Stats('Radau5')
 
     # SciML uses transformed tolerances for Radau5:

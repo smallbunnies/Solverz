@@ -1,4 +1,4 @@
-from typing import Callable
+from typing import Callable, Literal
 
 
 class Opt:
@@ -26,7 +26,8 @@ class Opt:
                  numJac=False,
                  max_it=100,
                  profile=False,
-                 linsolver=None):
+                 linsolver=None,
+                 solver_backend: Literal['auto', 'cpp', 'python'] = 'auto'):
         self.atol = atol
         self.rtol = rtol
         self.f_savety = f_savety
@@ -56,3 +57,13 @@ class Opt:
         # register_linsolver) overrides this solve, degrading along
         # requested -> 'klu' -> 'superlu' when unavailable.
         self.linsolver = linsolver
+        if not isinstance(solver_backend, str):
+            raise ValueError(
+                f"solver_backend must be 'auto', 'cpp', or 'python'; got {solver_backend!r}"
+            )
+        normalized_backend = solver_backend.lower()
+        if normalized_backend not in ('auto', 'cpp', 'python'):
+            raise ValueError(
+                f"solver_backend must be 'auto', 'cpp', or 'python'; got {solver_backend!r}"
+            )
+        self.solver_backend = normalized_backend

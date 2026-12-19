@@ -130,6 +130,24 @@ def _differential_rows(M, n):
     return D
 
 
+def _try_solver_backend(dae, tspan, y0, alg, opt, callbacks=(), tstops=()):
+    if opt is not None:
+        sb = getattr(opt, 'solver_backend', 'auto')
+        if isinstance(sb, str) and sb.lower() == 'python':
+            return None
+    from Solverz.solvers._solver_backend import maybe_solve_integrator
+    return maybe_solve_integrator(
+        dae,
+        tspan,
+        y0,
+        alg,
+        opt,
+        callbacks=callbacks,
+        tstops=tstops,
+        validate=lambda: (check_style(alg), IntegratorOptions.from_opt(opt, alg, tspan)),
+    )
+
+
 def solve(dae, tspan, y0, alg=None, opt=None, *, callbacks=(), tstops=()):
     """Integrate ``dae`` over ``tspan`` from ``y0`` and return a ``daesol``.
 
@@ -147,9 +165,14 @@ def solve(dae, tspan, y0, alg=None, opt=None, *, callbacks=(), tstops=()):
     _warn_scheme(opt, alg)
     if opt is not None and opt.profile:
         start = perf_counter()
-        sol = Integrator(dae, tspan, y0, alg, opt, callbacks, tstops).solve()
+        sol = _try_solver_backend(dae, tspan, y0, alg, opt, callbacks, tstops)
+        if sol is None:
+            sol = Integrator(dae, tspan, y0, alg, opt, callbacks, tstops).solve()
         end = perf_counter()
         print(f"Time elapsed: {end - start}s")
+        return sol
+    sol = _try_solver_backend(dae, tspan, y0, alg, opt, callbacks, tstops)
+    if sol is not None:
         return sol
     return Integrator(dae, tspan, y0, alg, opt, callbacks, tstops).solve()
 

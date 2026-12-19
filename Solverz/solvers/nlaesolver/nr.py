@@ -2,6 +2,7 @@ import inspect
 
 from scipy.sparse import issparse
 
+from Solverz.solvers._solver_backend import maybe_solve_nr
 from Solverz.solvers.block_lu import BlockTriangularSolver
 from Solverz.solvers.nlaesolver.utilities import *
 
@@ -53,6 +54,10 @@ def nr_method(eqn: nAE,
     """
     if opt is None:
         opt = Opt()
+
+    cpp_sol = maybe_solve_nr(eqn, y, opt)
+    if cpp_sol is not None:
+        return cpp_sol
 
     stats = Stats('Newton')
     tol = opt.ite_tol

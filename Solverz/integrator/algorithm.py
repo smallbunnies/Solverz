@@ -98,13 +98,18 @@ class Algorithm:
         unchanged.
         """
         # integrator.py imports this module, so the Integrator is imported here
-        from Solverz.integrator.integrator import Integrator
+        from Solverz.integrator.integrator import Integrator, _try_solver_backend
         _warn_scheme(opt, self)
         if opt is not None and opt.profile:
             start = perf_counter()
-            sol = Integrator(dae, tspan, y0, self, opt).solve()
+            sol = _try_solver_backend(dae, tspan, y0, self, opt)
+            if sol is None:
+                sol = Integrator(dae, tspan, y0, self, opt).solve()
             end = perf_counter()
             print(f"Time elapsed: {end - start}s")
+            return sol
+        sol = _try_solver_backend(dae, tspan, y0, self, opt)
+        if sol is not None:
             return sol
         return Integrator(dae, tspan, y0, self, opt).solve()
 

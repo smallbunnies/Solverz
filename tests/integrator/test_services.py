@@ -33,6 +33,7 @@ from Solverz.integrator.nlsolve import KAPPA
 from Solverz.num_api.num_eqn import nDAE
 from Solverz.solvers import klu_backend
 from Solverz.solvers.klu_backend import KLU_AVAILABLE, klu_decomposition, set_klu_matching
+from Solverz.solvers.linalg_backend import InPlaceLinearFactor
 from Solverz.solvers.laesolver import linsolver
 from Solverz.solvers.option import Opt
 
@@ -596,7 +597,7 @@ def test_a_klu_solve_into_out_allocates_no_array(matching):
             integ = Integrator(dae, [0, 1], y0, _Formula(lambda s: None), Opt())
         W = integ.W(0.5)
         # the guard: the analysis holds a non-identity matching exactly when asked for
-        assert isinstance(W.lu, klu_decomposition) and (W.lu.symbolic.perm is not None) == matching
+        assert isinstance(W.lu, InPlaceLinearFactor) and (W.lu.symbolic.perm is not None) == matching
         b, out = y0 * 1.5, np.empty(N_BIG)
         size = 8 * N_BIG
         assert _byte_equal(W.solve(b, out=out), W.solve(b))

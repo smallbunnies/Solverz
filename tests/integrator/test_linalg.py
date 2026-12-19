@@ -31,6 +31,7 @@ from Solverz.integrator.linalg import DenseLU, IterationMatrix
 from Solverz.solvers import klu_backend
 from Solverz.solvers.daesolver.rodas.param import Rodas_param
 from Solverz.solvers.klu_backend import KLU_AVAILABLE, KLUCache, klu_decomposition, set_klu_matching
+from Solverz.solvers.linalg_backend import InPlaceLinearFactor
 from Solverz.solvers.laesolver import linsolver, lu_decomposition, model_cache, resolve_backend
 from Solverz.solvers.option import Opt
 from Solverz.solvers.stats import Stats
@@ -216,7 +217,7 @@ def _check_solve(model, backend, name, variant, args, matching):
     im = IterationMatrix(_integ(n))
     W = im.factorize(dae.M, J, 0.1, GAMMAS[0])
     if backend == 'klu' and issparse(J):
-        assert isinstance(W.lu, klu_decomposition)
+        assert isinstance(W.lu, InPlaceLinearFactor)
         # Identity matchings (dae_test, ladder) are short-circuited to perm=None;
         # permuted has a genuinely non-identity row matching.
         expects_perm = matching and name == 'permuted'
@@ -293,7 +294,7 @@ def test_a_klu_solve_goes_through_solve_into(model, monkeypatch):
     dae, y0 = model('ladder', 'inline_sparse', 12)
     n = y0.size
     t, y, J = _point(dae, y0)
-    with linsolver('klu'):
+    with linsolver('klu_ctypes'):
         im = IterationMatrix(_integ(n))
     W = im.factorize(dae.M, J, 0.1, GAMMAS[0])
     assert isinstance(W.lu, klu_decomposition)
@@ -341,7 +342,7 @@ def test_a_singular_W_rejects_the_attempt(backend):
 def test_a_failing_klu_solve_rejects_the_attempt(model):
     dae, y0 = model('dae_test')
     t, y, J = _point(dae, y0)
-    with linsolver('klu'):
+    with linsolver('klu_ctypes'):
         im = IterationMatrix(_integ(y0.size))
     W = im.factorize(dae.M, J, 0.1, GAMMAS[0])
     lu = W.lu

@@ -1,3 +1,4 @@
+from Solverz.solvers._solver_backend import maybe_solve_dae
 from Solverz.solvers.daesolver.utilities import *
 
 
@@ -48,6 +49,12 @@ def backward_euler(dae: nDAE,
     tspan = np.array(tspan)
     T_initial = tspan[0]
     T_end = tspan[-1]
+    if T_end >= T_initial:
+        cpp_sol = maybe_solve_dae(
+            dae, tspan, y0, method='implicit_euler', opt=opt, fixed_step_size=dt
+        )
+        if cpp_sol is not None:
+            return cpp_sol
     nt = 0
     tt = T_initial
     t0 = tt
@@ -70,7 +77,7 @@ def backward_euler(dae: nDAE,
                  p)
         ae._klu_cache = model_cache(dae)  # one ordering for every step
 
-        sol = nr_method(ae, y0, Opt(stats=True))
+        sol = nr_method(ae, y0, Opt(stats=True, solver_backend='python'))
         y1 = sol.y
         stats.ndecomp = stats.ndecomp + sol.stats.nstep
         stats.nfeval = stats.nfeval + sol.stats.nstep
