@@ -222,3 +222,143 @@ def test_nested_sparse_bounds_are_checked_before_skipping():
     with pytest.raises(IndexError, match="outside axis"):
         LoopEqn("f", outer_index=i,
                 body=Sum(Sum(m.A[k, j] * m.x[j], j), k), model=m)
+
+
+@pytest.mark.parametrize("offset", [-1, 3])
+def test_gather_offset_bounds_rejected_in_sparse_read_and_reduction_sparsity(offset):
+    from Solverz.equation.reduce import reduction_sparsity
+
+    m = Model()
+    m.x = Var("x", np.arange(3.))
+    m.order = Param("order", [2, 0, 1], dtype=int)
+    m.A = Param("A", csc_array(np.eye(3)), dim=2, sparse=True)
+    i, j, k = Idx("i", 3), Idx("j", 3), Idx("k", 3)
+
+    # LoopEqn construction / check_sparse_read must reject both negative
+    # wraparound (k - 1) and overflow (k + 3) offsets into order.
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_sparse", outer_index=i,
+                body=Sum(Sum(m.A[m.order[k + offset], j] * m.x[j], j), k),
+                model=m)
+
+    # Jacobian generation / reduction_sparsity on a gathered Var must also
+    # reject out-of-bounds gather offsets rather than wrapping to order[-1].
+    m_var = Model()
+    m_var.x = Var("x", np.arange(3.))
+    m_var.order = Param("order", [2, 0, 1], dtype=int)
+    m_var.f = LoopEqn("f_var", outer_index=i,
+                      body=Sum(Sum(m_var.x[m_var.order[k + offset]], j), k),
+                      model=m_var)
+    with pytest.raises(IndexError, match="outside axis"):
+        m_var.create_instance()
+
+    # Direct reduction_sparsity call on both a gathered delta and a negative
+    # sparse matrix index must raise IndexError instead of wrapping.
+    dk = sp.Idx("_sz_loop_dk")
+    order_b = sp.IndexedBase("order")
+    A_b = sp.IndexedBase("A")
+    var_map = {"order": m.order, "A": m.A}
+    expr = sp.Sum(sp.KroneckerDelta(order_b[k + offset], dk), (k, 0, 2))
+    with pytest.raises(IndexError, match="outside axis"):
+        list(reduction_sparsity(expr, i, dk, var_map, 3, 3))
+    if offset < 0:
+        bad_sparse = sp.Sum(A_b[k + offset, dk], (k, 0, 2))
+        with pytest.raises(IndexError, match="outside pattern shape"):
+            list(reduction_sparsity(bad_sparse, i, dk, var_map, 3, 3))
+
+
+def test_gather_valid_shifted_and_empty_domains_remain_accepted():
+    m = Model()
+    m.x = Var("x", np.array([1., 2., 3.]))
+    m.order = Param("order", [2, 0, 1], dtype=int)
+    m.A = Param("A", csc_array(np.eye(3)), dim=2, sparse=True)
+    i, j, k = Idx("i", 3), Idx("j", 3), Idx("k")
+
+    # k in [1, 3] shifts k - 1 into [0, 2], which is completely in bounds.
+    m.f_ok = LoopEqn("f_ok", outer_index=i,
+                     body=Sum(Sum(m.A[m.order[k - 1], j] * m.x[j], j), (k, 1, 3)),
+                     model=m)
+    # Empty k range [0, -1] never indexes order[k - 1].
+    m.f_empty = LoopEqn("f_empty", outer_index=i,
+                        body=Sum(Sum(m.A[m.order[k - 1], j] * m.x[j], j), (k, 0, -1)),
+                        model=m)
+    eqs, y = m.create_instance()
+    np.testing.assert_allclose(eqs.g(y), np.r_[np.full(3, 6.), np.zeros(3)])
+
+
+def test_gather_integral_float_accepted_and_non_integral_rejected():
+    from Solverz.equation.reduce import _index, check_sparse_read, reduction_sparsity
+
+    order_vals = [2.0, 0.0, 1.0]
+    iset = Set("order_set", order_vals)
+    p_int = Param("order", [2, 0, 1], dtype=int)
+    p_float = Param("order", order_vals)  # default Param dtype is float64
+    p_frac = Param("order", [0.5, 1.0, 2.0])
+    p_nan = Param("order", [np.nan, 1.0, 2.0])
+    p_inf = Param("order", [np.inf, 1.0, 2.0])
+    A = Param("A", csc_array(np.eye(3)), dim=2, sparse=True)
+
+    i, j, k, dk = Idx("i", 3), Idx("j", 3), Idx("k", 3), sp.Idx("_sz_loop_dk")
+    order_b, A_b = sp.IndexedBase("order"), sp.IndexedBase("A")
+    domains = {"i": (0, 0, 3), "k": (3, 0, 3)}
+
+    # Exact integral float array matches integer gather and IndexSet values.
+    axis_int, vals_int = _index(order_b[k], domains, {"order": p_int})
+    axis_flt, vals_flt = _index(order_b[k], domains, {"order": p_float})
+    assert axis_flt == axis_int
+    assert vals_flt.dtype == np.int64
+    np.testing.assert_array_equal(vals_flt, vals_int)
+    np.testing.assert_array_equal(vals_flt, iset.values)
+
+    # check_sparse_read accepts exact integral float gathers and still rejects
+    # out-of-bounds negative/overflow offsets on them.
+    check_sparse_read(A_b[order_b[k], j], {"j": (0, 2), "k": (0, 2)},
+                      "i", 3, {"order": p_float, "A": A}, (3, 3))
+    with pytest.raises(IndexError, match="outside axis"):
+        check_sparse_read(A_b[order_b[k - 1], j], {"j": (0, 2), "k": (0, 2)},
+                          "i", 3, {"order": p_float, "A": A}, (3, 3))
+
+    # reduction_sparsity yields identical sparse support for integral float.
+    expr = sp.Sum(A_b[i, k] * sp.KroneckerDelta(order_b[k], dk), (k, 0, 2))
+    coords_int = [(r.tolist(), c.tolist())
+                  for r, c in reduction_sparsity(expr, i, dk, {"order": p_int, "A": A}, 3, 3)]
+    coords_flt = [(r.tolist(), c.tolist())
+                  for r, c in reduction_sparsity(expr, i, dk, {"order": p_float, "A": A}, 3, 3)]
+    assert coords_flt == coords_int
+    assert sum(len(r) for r, _ in coords_flt) == 3
+
+    # Fractional, NaN, and Inf float arrays are rejected as static gathers.
+    for bad in (p_frac, p_nan, p_inf):
+        assert _index(order_b[k], domains, {"order": bad}) is None
+        with pytest.raises(NotImplementedError, match="static axis map"):
+            check_sparse_read(A_b[order_b[k], j], {"j": (0, 2), "k": (0, 2)},
+                              "i", 3, {"order": bad, "A": A}, (3, 3))
+
+
+@pytest.mark.parametrize("case", ["linear", "nonlinear", "sparse"])
+def test_empty_nested_reduction_jit_module_loop_eqn_diff(case, tmp_path):
+    from Solverz.equation.eqn import LoopEqnDiff
+
+    m = Model()
+    m.x = Var("x", np.array([1.0, -2.0, 0.5, 3.0]))
+    i, j, k = Idx("i", 4), Idx("j"), Idx("k", 2)
+    if case == "linear":
+        inner = Sum(m.x[i], (j, 0, -1))
+    elif case == "nonlinear":
+        inner = Sum(m.x[i] ** 2, (j, 0, -1))
+    else:
+        m.A = Param("A", csc_array(np.eye(4)), dim=2, sparse=True)
+        inner = Sum(m.A[i, j] * m.x[j], (j, 0, -1))
+    m.f = LoopEqn("f", outer_index=i, body=Sum(inner, k), model=m)
+    eqs, y = m.create_instance()
+    (ed,) = m.f.derivatives.values()
+    assert isinstance(ed, LoopEqnDiff)
+    assert ed._nnz == 0
+
+    num = made_numerical(eqs, y, backend="module", directory=str(tmp_path), jit=True)
+    for x in (y.array, np.array([0.2, -0.4, 1.1, -0.8])):
+        np.testing.assert_array_equal(num.F(x, num.p), np.zeros(4))
+        jac = num.J(x, num.p)
+        assert jac.shape == (4, 4)
+        assert jac.nnz == 0
+        np.testing.assert_array_equal(jac.toarray(), np.zeros((4, 4)))

@@ -152,6 +152,23 @@ def _intersection(left, right):
     return _union(out)
 
 
+def _as_int_gather(value):
+    """Return a 1-D int64 array for integer or exact integral float values."""
+    if value is None:
+        return None
+    arr = np.asarray(value).reshape(-1)
+    if np.issubdtype(arr.dtype, np.integer):
+        return arr.astype(np.int64, copy=False)
+    if np.issubdtype(arr.dtype, np.floating):
+        if not (np.all(np.isfinite(arr)) and np.all(arr == np.floor(arr))):
+            return None
+        i64 = np.iinfo(np.int64)
+        if arr.size and (arr.min() < i64.min or arr.max() >= float(i64.max)):
+            return None
+        return arr.astype(np.int64)
+    return None
+
+
 def _index(expr, domains, var_map):
     """Resolve one static axis, including offsets and composed integer gathers."""
     from Solverz.equation.param import ParamBase, TimeSeriesParam
@@ -166,12 +183,18 @@ def _index(expr, domains, var_map):
         if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
                 or obj.triggerable or obj.dim != 1):
             return None
-        gather = np.asarray(obj.v)
+        gather = _as_int_gather(obj.v)
+        if gather is None:
+            return None
         inner = _index(expr.indices[0], domains, var_map)
-        if inner is None or not np.issubdtype(gather.dtype, np.integer):
+        if inner is None:
             return None
         axis, offsets = inner
-        return axis, gather[offsets].astype(np.int64, copy=False)
+        if offsets.size and (int(offsets.min()) < 0 or int(offsets.max()) >= gather.size):
+            raise IndexError(
+                f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                f"outside axis of length {gather.size}")
+        return axis, gather[offsets]
     if isinstance(expr, (sp.Add, sp.Mul)):
         operands = [_index(arg, domains, var_map) for arg in expr.args]
         if any(o is None for o in operands):
@@ -247,6 +270,11 @@ def _relation(left, right, pattern=None):
         return [{}]
     a, x = left
     b, y = right
+    if pattern is not None:
+        if ((x.size and (int(x.min()) < 0 or int(x.max()) >= pattern.shape[0]))
+                or (y.size and (int(y.min()) < 0 or int(y.max()) >= pattern.shape[1]))):
+            raise IndexError(
+                f"LoopEqn sparse read index outside pattern shape {pattern.shape}")
     if a == b:
         mask = (x == y if pattern is None
                 else np.asarray(pattern[x, y]).reshape(-1))

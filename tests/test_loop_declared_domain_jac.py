@@ -115,3 +115,72 @@ def test_polar_power_and_jacobian_with_different_patterns(tmp_path):
         actual = num.J(state, num.p)
         np.testing.assert_allclose(actual.toarray(), jac, atol=1e-13)
         assert actual.nnz == 4 * np.count_nonzero((G != 0) | (B != 0) | np.eye(3, dtype=bool))
+
+
+def test_param_support_stride_avoids_aliasing_for_rows_ge_n_outer():
+    """Intersecting multiple sparse factors with rows >= n_outer must not alias."""
+    import sympy as sp
+    from Solverz.equation.loop_jac_kernel import _param_support, compute_loop_jac_sparsity
+
+    i, k = Idx('i', 3), Idx('k')
+    row_map = sp.IndexedBase('row_map')
+    g_node = sp.IndexedBase('G')[k, row_map[i]]
+    b_node = sp.IndexedBase('B')[k, row_map[i]]
+    term = g_node * b_node
+
+    # With n_outer = 3, (row=2, col=1) and (row=5, col=0) both produced key 5
+    # when linearized as cols * n_outer + rows.
+    entries_disjoint = {
+        g_node: (np.array([2], dtype=np.int64), np.array([1], dtype=np.int64)),
+        b_node: (np.array([5], dtype=np.int64), np.array([0], dtype=np.int64)),
+    }
+    res_disjoint = _param_support(term, entries_disjoint, n_outer=3)
+    assert len(res_disjoint) == 1
+    assert res_disjoint[0][0].size == 0
+    assert res_disjoint[0][1].size == 0
+
+    # Shared coordinate (row=5, col=0) with rows.max() >= n_outer must decode
+    # back to (5, 0) rather than aliasing to (2, 1).
+    entries_shared = {
+        g_node: (np.array([2, 5], dtype=np.int64), np.array([1, 0], dtype=np.int64)),
+        b_node: (np.array([5, 4], dtype=np.int64), np.array([0, 2], dtype=np.int64)),
+    }
+    res_shared = _param_support(term, entries_shared, n_outer=3)
+    assert len(res_shared) == 1
+    np.testing.assert_array_equal(res_shared[0][0], np.array([5], dtype=np.int64))
+    np.testing.assert_array_equal(res_shared[0][1], np.array([0], dtype=np.int64))
+
+    # Empty factor arrays must be handled safely without triggering dense fallback.
+    empty = np.empty(0, dtype=np.int64)
+    entries_empty = {
+        g_node: (empty, empty),
+        b_node: (np.array([5], dtype=np.int64), np.array([0], dtype=np.int64)),
+    }
+    res_empty = _param_support(term, entries_empty, n_outer=3)
+    assert len(res_empty) == 1
+    assert res_empty[0][0].size == 0
+    assert res_empty[0][1].size == 0
+
+    # End-to-end through compute_loop_jac_sparsity with transposed indirect_outer
+    # sparse Params (swapped=True) where rows.max() == 5 >= n_outer == 3.
+    g_mat = csc_array(([1.0, 2.0], ([1, 0], [2, 5])), shape=(4, 6))
+    b_mat = csc_array(([3.0, 4.0], ([0, 2], [5, 4])), shape=(4, 6))
+    var_map = {
+        'row_map': Param('row_map', [0, 1, 2], dtype=int),
+        'G': Param('G', g_mat, dim=2, sparse=True),
+        'B': Param('B', b_mat, dim=2, sparse=True),
+    }
+    r, c = compute_loop_jac_sparsity(term, i, k, var_map, n_outer=3, n_diff=6)
+    np.testing.assert_array_equal(r, np.array([5], dtype=np.int64))
+    np.testing.assert_array_equal(c, np.array([0], dtype=np.int64))
+
+    # Disjoint transposed indirect_outer Params must return empty support, not alias (2, 1).
+    g_only = csc_array(([1.0], ([1], [2])), shape=(4, 6))
+    b_only = csc_array(([3.0], ([0], [5])), shape=(4, 6))
+    var_map_disjoint = {
+        'row_map': Param('row_map', [0, 1, 2], dtype=int),
+        'G': Param('G', g_only, dim=2, sparse=True),
+        'B': Param('B', b_only, dim=2, sparse=True),
+    }
+    r0, c0 = compute_loop_jac_sparsity(term, i, k, var_map_disjoint, n_outer=3, n_diff=6)
+    assert r0.size == 0 and c0.size == 0

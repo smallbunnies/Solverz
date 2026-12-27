@@ -81,13 +81,23 @@ def _param_support(term, entries, n_outer):
         return []
     if len(required) == 1:
         return required
+    if any(rows.size == 0 for rows, _ in required):
+        empty = np.empty(0, dtype=np.int64)
+        return [(empty, empty)]
     # Intersect in column-major order, keeping the work proportional
-    # to the stored entries even when the matrices are disjoint.
+    # to the stored entries even when the matrices are disjoint. Use a
+    # stride strictly above every row across all factors so transposed
+    # indirect terms with rows >= n_outer cannot alias adjacent columns.
+    stride = max(int(n_outer), max(int(rows.max()) for rows, _ in required) + 1)
     rows, cols = required[0]
-    keys = cols * n_outer + rows
+    keys = np.asarray(cols, dtype=np.int64) * stride + np.asarray(rows, dtype=np.int64)
     for rows, cols in required[1:]:
-        keys = np.intersect1d(keys, cols * n_outer + rows)
-    return [(keys % n_outer, keys // n_outer)]
+        other = np.asarray(cols, dtype=np.int64) * stride + np.asarray(rows, dtype=np.int64)
+        keys = np.intersect1d(keys, other)
+        if keys.size == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return [(empty, empty)]
+    return [(keys % stride, keys // stride)]
 
 
 def compute_loop_jac_sparsity(canonical: sp.Expr,
