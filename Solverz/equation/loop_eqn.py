@@ -1038,6 +1038,11 @@ class LoopEqn(Eqn):
             loop_jac_to_solverz_expr,
         )
 
+        # Re-validate static read bounds against current Param values (e.g. if
+        # a caller updated an index Param before calling m.create_instance()).
+        check_loop_reads(self.reduce_body, self.outer_index.name,
+                         self.n_outer, self.var_map)
+
         # Fresh derivative index. Use a name unlikely to collide with
         # any Idx the user put in their body.
         k = sp.Idx('_sz_loop_dk')

@@ -269,6 +269,8 @@ class Equations:
                 self.PARAM[symbol_.name] = IdxParam(symbol_.name, value=symbol_.value)
 
         self.EQNs[eqn.name].derive_derivative()
+        from Solverz.num_api.num_eqn import record_structural_param_digests
+        record_structural_param_digests(self, eqn=self.EQNs[eqn.name])
         self._register_intermediates(eqn)
         self._register_kernels(eqn)
 
@@ -513,6 +515,8 @@ class Equations:
     def FormJac(self,
                 y
                 ):
+        from Solverz.num_api.num_eqn import verify_structural_param_digests
+        verify_structural_param_digests(self)
         self.assign_eqn_var_address(y)
 
         self._check_no_timevar_sparse_matrices()

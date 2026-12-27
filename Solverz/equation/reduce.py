@@ -258,61 +258,62 @@ def _target_shape(obj):
     return shape if len(shape) > 0 else None
 
 
-def _affine_step(expr, env, lo):
-    """Return a positive stride dividing every offset difference in expr, else 1."""
+def _affine_step_and_dense(expr, env, lo):
+    """Return ``(step, is_dense_affine)`` for ``expr`` over ``env``.
+
+    ``step`` divides every reachable difference ``expr - constant``.
+    ``is_dense_affine`` is True only when ``expr`` is a linear combination of
+    distinct active axes whose coefficients all have magnitude ``step``, so
+    ``range(lo, hi + 1, step)`` is the exact image (no unvisited gaps).
+    """
     constant = 0
     step = 0
+    coeffs = []
+    seen_vars = set()
+    linear = True
     for arg in sp.Add.make_args(expr):
         if isinstance(arg, sp.Integer):
             constant += int(arg)
             continue
         if isinstance(arg, (sp.Idx, sp.Symbol)) and arg.name in env:
-            return 1
+            if arg.name in seen_vars:
+                linear = False
+            seen_vars.add(arg.name)
+            coeffs.append(1)
+            step = math.gcd(step, 1)
+            continue
         if isinstance(arg, sp.Mul):
             coeff = 1
-            vars_in_mul = 0
+            vars_in_mul = []
             for f in arg.args:
                 if isinstance(f, sp.Integer):
                     coeff *= int(f)
                 elif isinstance(f, (sp.Idx, sp.Symbol)) and f.name in env:
-                    vars_in_mul += 1
+                    vars_in_mul.append(f.name)
                 else:
-                    return 1
-            if vars_in_mul == 0:
+                    return 1, False
+            if not vars_in_mul:
                 constant += coeff
                 continue
+            if len(vars_in_mul) != 1 or vars_in_mul[0] in seen_vars:
+                linear = False
+            else:
+                seen_vars.add(vars_in_mul[0])
+                coeffs.append(abs(coeff))
             step = math.gcd(step, abs(coeff))
         else:
-            return 1
-    if step > 1 and (lo - constant) % step == 0:
-        return step
-    return 1
+            return 1, False
+    if step <= 0:
+        return 1, True
+    if step > 1 and (lo - constant) % step != 0:
+        return 1, False
+    is_dense = linear and all(c == step for c in coeffs)
+    return (step if step > 1 else 1), is_dense
 
 
-def _exact_index_values(expr, env, var_map, max_points=4096):
-    """Evaluate exact reachable values of a small-domain static index expression."""
+def _eval_index_grid(expr, grid, var_map):
+    """Evaluate a static index expression over a dict of 1-D int64 axis grids."""
     from Solverz.equation.param import ParamBase, TimeSeriesParam
-
-    free = sorted(
-        s.name for s in expr.free_symbols
-        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
-    )
-    total = 1
-    ranges = []
-    for name in free:
-        _, lo, stop = env[name]
-        span = max(0, stop - lo)
-        if span == 0:
-            return np.empty(0, dtype=np.int64)
-        total *= span
-        if total > max_points:
-            return None
-        ranges.append(np.arange(lo, stop, dtype=np.int64))
-    if free:
-        meshes = np.meshgrid(*ranges, indexing='ij')
-        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
-    else:
-        grid = {}
 
     def eval_node(node):
         if isinstance(node, sp.Integer):
@@ -354,14 +355,90 @@ def _exact_index_values(expr, env, var_map, max_points=4096):
     return eval_node(expr)
 
 
-def _index_bounds(expr, env, var_map):
-    """Return (min_val, max_val) over all reachable static index combinations."""
+def _exact_index_values(expr, env, var_map, max_points=4096):
+    """Evaluate exact reachable values of a small-domain static index expression."""
+    free = sorted(
+        s.name for s in expr.free_symbols
+        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
+    )
+    total = 1
+    ranges = []
+    for name in free:
+        _, lo, stop = env[name]
+        span = max(0, stop - lo)
+        if span == 0:
+            return np.empty(0, dtype=np.int64)
+        total *= span
+        if total > max_points:
+            return None
+        ranges.append(np.arange(lo, stop, dtype=np.int64))
+    if free:
+        meshes = np.meshgrid(*ranges, indexing='ij')
+        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
+    else:
+        grid = {}
+    return _eval_index_grid(expr, grid, var_map)
+
+
+def _witness_index_values(expr, env, var_map, max_points=256):
+    """Evaluate deterministic reachable witness points (domain corners + neighbors)."""
+    free = sorted(
+        s.name for s in expr.free_symbols
+        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
+    )
+    total = 1
+    samples = []
+    for name in free:
+        _, lo, stop = env[name]
+        if stop <= lo:
+            return np.empty(0, dtype=np.int64)
+        hi = stop - 1
+        pts = sorted({lo, hi} | ({lo + 1} if lo + 1 < hi else set())
+                     | ({hi - 1} if hi - 1 > lo else set()))
+        total *= len(pts)
+        if total > max_points:
+            # Fall back to just endpoints (lo, hi) when many axes appear.
+            pts = [lo] if lo == hi else [lo, hi]
+        samples.append(np.array(pts, dtype=np.int64))
+    prod = 1
+    for s in samples:
+        prod *= s.size
+    if prod > max_points:
+        return None
+    if free:
+        meshes = np.meshgrid(*samples, indexing='ij')
+        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
+    else:
+        grid = {}
+    return _eval_index_grid(expr, grid, var_map)
+
+
+def _active_env_syms(expr, env):
+    """Return the set of active loop index names referenced by ``expr``."""
+    return {
+        s.name for s in expr.free_symbols
+        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
+    }
+
+
+def _index_bounds_ex(expr, env, var_map):
+    """Return ``(min_val, max_val, bounds_attained, range_dense)`` or None.
+
+    ``bounds_attained`` is True only when both ``min_val`` and ``max_val`` are
+    genuinely attained by reachable loop-index tuples (so an interval violation
+    is a proven out-of-bounds read rather than an interval over-approximation).
+    ``range_dense`` is True only when every integer in ``range(min_val,
+    max_val + 1, step)`` (with ``step`` from ``_affine_step_and_dense``) is
+    attained, so indexing a gather array over that slice hits no unvisited gap.
+    """
     part = _index(expr, env, var_map)
     if part is not None:
         values = part[1]
         if not values.size:
             return None
-        return int(values.min()), int(values.max())
+        lo, hi = int(values.min()), int(values.max())
+        _, dense = _affine_step_and_dense(expr, env, lo)
+        return lo, hi, True, dense
     if isinstance(expr, sp.Indexed) and len(expr.indices) == 1:
         from Solverz.equation.param import ParamBase, TimeSeriesParam
 
@@ -372,31 +449,50 @@ def _index_bounds(expr, env, var_map):
         gather = _as_int_gather(obj.v)
         if gather is None:
             return None
-        inner = _index_bounds(expr.indices[0], env, var_map)
+        inner = _index_bounds_ex(expr.indices[0], env, var_map)
         if inner is None:
             return None
-        lo, hi = inner
+        lo, hi, inner_attained, inner_dense = inner
         if lo < 0 or hi >= gather.size:
+            if inner_attained:
+                raise IndexError(
+                    f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                    f"outside axis of length {gather.size}")
             exact_off = _exact_index_values(expr.indices[0], env, var_map)
             if exact_off is not None:
                 if not exact_off.size:
                     return None
-                if int(exact_off.min()) >= 0 and int(exact_off.max()) < gather.size:
-                    vals = gather[exact_off]
-                    return int(vals.min()), int(vals.max())
-            raise IndexError(
-                f"LoopEqn index gather {expr}: index {expr.indices[0]} "
-                f"outside axis of length {gather.size}")
-        step = _affine_step(expr.indices[0], env, lo)
+                if int(exact_off.min()) < 0 or int(exact_off.max()) >= gather.size:
+                    raise IndexError(
+                        f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                        f"outside axis of length {gather.size}")
+                vals = gather[exact_off]
+                return int(vals.min()), int(vals.max()), True, False
+            wit_off = _witness_index_values(expr.indices[0], env, var_map)
+            if wit_off is not None and wit_off.size:
+                if int(wit_off.min()) < 0 or int(wit_off.max()) >= gather.size:
+                    raise IndexError(
+                        f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                        f"outside axis of length {gather.size}")
+            clamped_lo, clamped_hi = max(0, lo), min(gather.size - 1, hi)
+            if clamped_lo > clamped_hi:
+                return None
+            window = gather[clamped_lo:clamped_hi + 1]
+            return int(window.min()), int(window.max()), False, False
+        step, dense_affine = _affine_step_and_dense(expr.indices[0], env, lo)
         window = gather[lo:hi + 1:step]
         if not window.size:
             return None
-        return int(window.min()), int(window.max())
+        return int(window.min()), int(window.max()), bool(inner_dense and dense_affine), False
     if isinstance(expr, sp.Add):
         terms = {}
+        term_syms = {}
         constant = 0
         extra_lo = 0
         extra_hi = 0
+        all_attained = True
+        all_dense = True
+        extra_sym_sets = []
         for arg in expr.args:
             sub = _index(arg, env, var_map)
             if sub is not None:
@@ -407,36 +503,68 @@ def _index_bounds(expr, env, var_map):
                     constant += int(values[0])
                 else:
                     terms[axis] = terms.get(axis, 0) + values
+                    term_syms.setdefault(axis, set()).update(_active_env_syms(arg, env))
             else:
-                b = _index_bounds(arg, env, var_map)
+                b = _index_bounds_ex(arg, env, var_map)
                 if b is None:
                     return None
                 extra_lo += b[0]
                 extra_hi += b[1]
+                all_attained = all_attained and b[2]
+                all_dense = all_dense and b[3]
+                extra_sym_sets.append(_active_env_syms(arg, env))
+        seen_syms = set()
+        disjoint = True
+        for sset in (*term_syms.values(), *extra_sym_sets):
+            if seen_syms & sset:
+                disjoint = False
+                break
+            seen_syms.update(sset)
         lo = constant + extra_lo + sum(int(v.min()) for v in terms.values())
         hi = constant + extra_hi + sum(int(v.max()) for v in terms.values())
-        return lo, hi
+        _, dense_affine = _affine_step_and_dense(expr, env, lo)
+        return lo, hi, bool(all_attained and disjoint), bool(all_dense and disjoint and dense_affine)
     if isinstance(expr, sp.Mul):
         lo, hi = 1, 1
+        all_attained = True
+        seen_syms = set()
+        disjoint = True
         for arg in expr.args:
-            b = _index_bounds(arg, env, var_map)
+            b = _index_bounds_ex(arg, env, var_map)
             if b is None:
                 return None
+            sset = _active_env_syms(arg, env)
+            if seen_syms & sset:
+                disjoint = False
+            seen_syms.update(sset)
+            all_attained = all_attained and b[2]
             products = (lo * b[0], lo * b[1], hi * b[0], hi * b[1])
             lo, hi = min(products), max(products)
-        return lo, hi
+        _, dense_affine = _affine_step_and_dense(expr, env, lo)
+        return lo, hi, bool(all_attained and disjoint), bool(disjoint and dense_affine)
     if isinstance(expr, sp.Pow) and isinstance(expr.exp, sp.Integer) and int(expr.exp) >= 0:
-        b = _index_bounds(expr.base, env, var_map)
+        b = _index_bounds_ex(expr.base, env, var_map)
         if b is None:
             return None
         exp = int(expr.exp)
         if exp == 0:
-            return 1, 1
+            return 1, 1, True, True
+        if exp == 1:
+            return b
         p0, p1 = b[0] ** exp, b[1] ** exp
         if exp % 2 == 0 and b[0] <= 0 <= b[1]:
-            return 0, max(p0, p1)
-        return (p0, p1) if p0 <= p1 else (p1, p0)
+            step, _ = _affine_step_and_dense(expr.base, env, b[0])
+            zero_hit = b[3] and (b[0] % step == 0)
+            return 0, max(p0, p1), bool(b[2] and zero_hit), False
+        lo, hi = (p0, p1) if p0 <= p1 else (p1, p0)
+        return lo, hi, b[2], False
     return None
+
+
+def _index_bounds(expr, env, var_map):
+    """Return (min_val, max_val) over all reachable static index combinations."""
+    res = _index_bounds_ex(expr, env, var_map)
+    return None if res is None else (res[0], res[1])
 
 
 def check_loop_reads(body, outer, n_outer, var_map):
@@ -461,16 +589,26 @@ def check_loop_reads(body, outer, n_outer, var_map):
             shape = _target_shape(obj)
             if shape is not None and len(node.indices) == len(shape):
                 for index, extent in zip(node.indices, shape):
-                    bounds = _index_bounds(index, env, var_map)
-                    if bounds is not None and (bounds[0] < 0 or bounds[1] >= extent):
+                    res = _index_bounds_ex(index, env, var_map)
+                    if res is not None and (res[0] < 0 or res[1] >= extent):
+                        if res[2]:
+                            raise IndexError(
+                                f"LoopEqn read {node}: index {index} "
+                                f"outside axis of length {extent}")
                         exact = _exact_index_values(index, env, var_map)
                         if exact is not None:
-                            if not exact.size or (int(exact.min()) >= 0
-                                                  and int(exact.max()) < extent):
-                                continue
-                        raise IndexError(
-                            f"LoopEqn read {node}: index {index} "
-                            f"outside axis of length {extent}")
+                            if exact.size and (int(exact.min()) < 0 or int(exact.max()) >= extent):
+                                raise IndexError(
+                                    f"LoopEqn read {node}: index {index} "
+                                    f"outside axis of length {extent}")
+                            continue
+                        wit = _witness_index_values(index, env, var_map)
+                        if wit is not None and wit.size and (
+                            int(wit.min()) < 0 or int(wit.max()) >= extent
+                        ):
+                            raise IndexError(
+                                f"LoopEqn read {node}: index {index} "
+                                f"outside axis of length {extent}")
             stack.extend((ix, env) for ix in node.indices)
             continue
         stack.extend((arg, env) for arg in node.args)

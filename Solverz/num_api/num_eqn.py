@@ -14,6 +14,7 @@ import functools
 import hashlib
 import inspect
 from typing import Callable, Dict, Optional, Tuple
+import weakref
 
 import numpy as np
 from scipy.sparse import issparse
@@ -129,6 +130,14 @@ class nDAE:
         self.jac_pattern = _resolve_jac_pattern(J, jac_pattern)
 
 
+def _reject_structural_param(key):
+    raise ValueError(
+        f"Structural index parameter {key!r} determines compiled Jacobian "
+        f"sparsity and cannot be mutated at runtime; rebuild the numerical "
+        f"model after changing it."
+    )
+
+
 class _GuardedParamDict(dict):
     """Parameter dict blocking O(1) replacement or removal of structural index Params."""
 
@@ -138,11 +147,7 @@ class _GuardedParamDict(dict):
         self._frozen_id = frozen_id
 
     def _reject(self, key):
-        raise ValueError(
-            f"Structural index parameter {key!r} determines compiled Jacobian "
-            f"sparsity and cannot be mutated at runtime; rebuild the numerical "
-            f"model after changing it."
-        )
+        _reject_structural_param(key)
 
     def __setitem__(self, key, value):
         if key in self._frozen and value is not self._frozen[key]:
@@ -240,22 +245,105 @@ def structural_index_params(eqs) -> set:
     return names
 
 
+def _structural_value_digest(val) -> bytes:
+    """Compute a compact 16-byte blake2b digest for one structural index value."""
+    h = hashlib.blake2b(digest_size=16)
+    if isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val)
+        h.update(repr((arr.shape, str(arr.dtype))).encode('utf-8'))
+        h.update(b'\0')
+        h.update(memoryview(arr).cast('B'))
+    else:
+        h.update(repr(val).encode('utf-8'))
+    return h.digest()
+
+
 def _structural_content_digest(mapping, present) -> bytes:
     """Compute a build-time content digest of structural index arrays."""
     h = hashlib.blake2b(digest_size=16)
     for nm in present:
-        val = mapping[nm]
         h.update(nm.encode('utf-8'))
         h.update(b'\0')
-        if isinstance(val, np.ndarray):
-            arr = np.ascontiguousarray(val)
-            h.update(repr((arr.shape, str(arr.dtype))).encode('utf-8'))
-            h.update(b'\0')
-            h.update(memoryview(arr).cast('B'))
-        else:
-            h.update(repr(val).encode('utf-8'))
+        h.update(_structural_value_digest(mapping[nm]))
         h.update(b'\0')
     return h.digest()
+
+
+def record_structural_param_digests(eqs, eqn=None) -> None:
+    """Record lightweight blake2b digests for structural index Params on ``eqs``."""
+    from Solverz.equation.loop_eqn import LoopEqn
+
+    if eqn is not None:
+        if not isinstance(eqn, LoopEqn):
+            return
+        targets = [eqn]
+    else:
+        targets = [e for e in getattr(eqs, 'EQNs', {}).values() if isinstance(e, LoopEqn)]
+    if not targets:
+        return
+    digests = getattr(eqs, '_structural_param_digests', None)
+    if digests is None:
+        digests = {}
+        eqs._structural_param_digests = digests
+    eqs_param = getattr(eqs, 'PARAM', {})
+    for target in targets:
+        # Collect structural names for this LoopEqn only.
+        class _OneEqnView:
+            EQNs = {target.name: target}
+
+        for nm in structural_index_params(_OneEqnView()):
+            obj = target.var_map.get(nm) or eqs_param.get(nm)
+            val = getattr(obj, 'v', None) if obj is not None else None
+            if val is not None:
+                digests[nm] = _structural_value_digest(val)
+
+
+def verify_structural_param_digests(eqs) -> None:
+    """Verify structural index Params on ``eqs`` have not mutated since instantiation/FormJac."""
+    digests = getattr(eqs, '_structural_param_digests', None)
+    if not digests:
+        return
+    eqs_param = getattr(eqs, 'PARAM', {})
+    eqns = getattr(eqs, 'EQNs', {}).values()
+    for nm, expected in digests.items():
+        vals = []
+        seen_ids = set()
+        obj = eqs_param.get(nm)
+        val = getattr(obj, 'v', None) if obj is not None else None
+        if val is not None:
+            vals.append(val)
+            seen_ids.add(id(val))
+        for eqn in eqns:
+            vm = getattr(eqn, 'var_map', None)
+            if vm is not None and nm in vm:
+                v2 = getattr(vm[nm], 'v', None)
+                if v2 is not None and id(v2) not in seen_ids:
+                    vals.append(v2)
+                    seen_ids.add(id(v2))
+        if not vals or any(_structural_value_digest(v) != expected for v in vals):
+            raise ValueError(
+                f"Structural index parameter {nm!r} changed after model "
+                f"instantiation/FormJac; recreate with m.create_instance() "
+                f"before rebuilding."
+            )
+
+
+class _GuardCacheEntry:
+    """Weakly-cacheable holder for module-level structural guard wrappers.
+
+    Retains only the detached frozen structural index arrays and guarded
+    callables — never references ``num.p`` or any non-structural numeric Param.
+    """
+
+    __slots__ = ('__weakref__', 'frozen', 'frozen_id', 'F', 'J', 'J_data', 'HVP')
+
+    def __init__(self, frozen, frozen_id, F, J, J_data, HVP=None):
+        self.frozen = frozen
+        self.frozen_id = frozen_id
+        self.F = F
+        self.J = J
+        self.J_data = J_data
+        self.HVP = HVP
 
 
 def guard_structural_params(num, eqs) -> None:
@@ -266,9 +354,10 @@ def guard_structural_params(num, eqs) -> None:
     ``num.p`` in ``_GuardedParamDict`` to reject key replacement, and checks
     external parameter mappings by pointer identity only — zero per-call
     array scanning, and zero wrapper overhead when no structural index Params
-    exist. Cached module callables are keyed by both module and structural
-    content digest so identical warm cache hits preserve callable identity
-    (``m2.F is m1.F``) while different structural index values never collide.
+    exist. Cached module callables live in a ``WeakValueDictionary`` keyed by
+    both module and structural content digest so identical warm cache hits
+    preserve callable identity (``m2.F is m1.F``) while distinct values never
+    collide and deleted models release all memory on GC.
     """
     names = structural_index_params(eqs)
     if not names or not isinstance(num.p, dict):
@@ -283,15 +372,16 @@ def guard_structural_params(num, eqs) -> None:
     guards = getattr(mod, '_sz_structural_guards', None) if mod is not None else None
     cached = guards.get(cache_key) if guards is not None else None
     if cached is not None:
-        frozen = cached['frozen']
+        frozen = cached.frozen
         for nm in present:
             num.p[nm] = frozen[nm]
-        num.p = _GuardedParamDict(num.p, frozen, cached['frozen_id'])
-        num.F = cached['F']
-        num.J = cached['J']
-        num.J_data = cached['J_data']
-        if 'HVP' in cached:
-            num.HVP = cached['HVP']
+        num.p = _GuardedParamDict(num.p, frozen, cached.frozen_id)
+        num._structural_guard_entry = cached
+        num.F = cached.F
+        num.J = cached.J
+        num.J_data = cached.J_data
+        if cached.HVP is not None:
+            num.HVP = cached.HVP
         return
 
     frozen = {}
@@ -306,8 +396,7 @@ def guard_structural_params(num, eqs) -> None:
         num.p[nm] = frozen_arr
 
     frozen_id = object()
-    guarded_p = _GuardedParamDict(num.p, frozen, frozen_id)
-    num.p = guarded_p
+    num.p = _GuardedParamDict(num.p, frozen, frozen_id)
     frozen_items = tuple(frozen.items())
     p_idx = 1 if isinstance(num, nAE) else 2
 
@@ -319,7 +408,7 @@ def guard_structural_params(num, eqs) -> None:
             return
         for nm, expected in frozen_items:
             if p_arg.get(nm) is not expected:
-                guarded_p._reject(nm)
+                _reject_structural_param(nm)
 
     def _wrap(fn):
         @functools.wraps(fn)
@@ -336,18 +425,14 @@ def guard_structural_params(num, eqs) -> None:
         num.J._solverz_j_data = num.J_data
     if hasattr(orig_J, '_solverz_jac_pattern'):
         num.J._solverz_jac_pattern = orig_J._solverz_jac_pattern
-    entry = {
-        'frozen': frozen,
-        'frozen_id': frozen_id,
-        'F': num.F,
-        'J': num.J,
-        'J_data': num.J_data,
-    }
+    wrapped_hvp = None
     if hasattr(num, 'HVP'):
-        num.HVP = _wrap(num.HVP)
-        entry['HVP'] = num.HVP
+        wrapped_hvp = _wrap(num.HVP)
+        num.HVP = wrapped_hvp
+    entry = _GuardCacheEntry(frozen, frozen_id, num.F, num.J, num.J_data, wrapped_hvp)
+    num._structural_guard_entry = entry
     if mod is not None:
         if guards is None:
-            guards = {}
+            guards = weakref.WeakValueDictionary()
             mod._sz_structural_guards = guards
         guards[cache_key] = entry

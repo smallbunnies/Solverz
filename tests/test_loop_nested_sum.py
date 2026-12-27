@@ -767,3 +767,191 @@ def test_empty_nested_reduction_jit_module_loop_eqn_diff(case, tmp_path):
         assert jac.shape == (4, 4)
         assert jac.nnz == 0
         np.testing.assert_array_equal(jac.toarray(), np.zeros((4, 4)))
+
+
+def test_structural_guard_cache_releases_memory_on_gc(tmp_path):
+    """Module-level structural guard cache holds weak refs and never pins num.p or gain."""
+    import gc
+    import weakref
+
+    n_eq = 4
+    table_n = 200_000
+    cache_dir = str(tmp_path / "shared_mod")
+    x0 = np.ones(n_eq, dtype=float)
+
+    def _build(shift):
+        m = Model()
+        m.x = Var("x", x0)
+        m.gain = Param("gain", np.arange(table_n, dtype=float) + shift)
+        m.q = Param("q", (np.arange(table_n, dtype=int) + shift) % table_n, dtype=int)
+        i = Idx("i", n_eq)
+        m.f = LoopEqn("f", outer_index=i, body=m.x[i] + m.gain[m.q[i]], model=m)
+        eqs, y = m.create_instance()
+        return made_numerical(eqs, y, backend="module", directory=cache_dir, jit=False)
+
+    models = [_build(s) for s in range(6)]
+    mod = models[0].module
+    assert all(num.module is mod for num in models)
+    assert len(mod._sz_structural_guards) == 6
+
+    # Warm hit with identical structural q shares guarded callables without growing cache,
+    # and deleting models[0] frees models[0].p while keeping the shared guard entry alive.
+    num_dup = _build(0)
+    assert num_dup.module is mod
+    assert num_dup.F is models[0].F
+    assert num_dup.J is models[0].J
+    assert len(mod._sz_structural_guards) == 6
+
+    p0_ref = weakref.ref(models[0].p)
+    entry0_ref = weakref.ref(models[0]._structural_guard_entry)
+    models[0] = None
+    gc.collect()
+    assert p0_ref() is None
+    assert entry0_ref() is not None
+    assert len(mod._sz_structural_guards) == 6
+
+    all_models = models[1:] + [num_dup]
+    num_refs = [weakref.ref(m_) for m_ in all_models]
+    p_refs = [weakref.ref(m_.p) for m_ in all_models]
+    entry_refs = [weakref.ref(m_._structural_guard_entry) for m_ in all_models]
+    fn_refs = [weakref.ref(m_.F) for m_ in all_models]
+
+    del all_models, models, num_dup
+    gc.collect()
+
+    assert len(mod._sz_structural_guards) == 0
+    assert all(r() is None for r in num_refs)
+    assert all(r() is None for r in p_refs)
+    assert all(r() is None for r in entry_refs)
+    assert all(r() is None for r in fn_refs)
+
+
+def test_stale_eqs_reuse_after_view_mutation_rejected(tmp_path):
+    """Mutating a structural Param via a pre-existing view invalidates stale eqs reuse."""
+    x0 = np.array([1.0, 2.0, 3.0])
+    gain0 = np.array([1.0, 2.0, 3.0])
+    q0 = np.array([0.0, 1.0, 2.0])
+
+    m = Model()
+    m.x = Var("x", x0)
+    m.gain = Param("gain", gain0)
+    m.q = Param("q", q0)
+    q_view = m.q.v.view()
+    i, j, k = Idx("i", 3), Idx("j", 2), Idx("k", 2)
+    m.f = LoopEqn(
+        "f",
+        outer_index=i,
+        body=m.gain[i] * Sum(Sum(m.x[m.q[i]], j), k),
+        model=m,
+    )
+    eqs, y = m.create_instance()
+
+    c1 = str(tmp_path / "c1")
+    c2 = str(tmp_path / "c2")
+    num1 = made_numerical(eqs, y, backend="module", directory=c1, jit=True)
+    j1_ref = np.diag(4.0 * gain0)
+    np.testing.assert_allclose(num1.F(x0, num1.p), 4.0 * gain0 * x0[[0, 1, 2]])
+    np.testing.assert_allclose(num1.J(x0, num1.p).toarray(), j1_ref)
+
+    # Mutate backing buffer through pre-captured view.
+    q_view[:] = [1.0, 2.0, 0.0]
+
+    # num1 remains isolated on its detached read-only snapshot.
+    np.testing.assert_allclose(num1.F(x0, num1.p), 4.0 * gain0 * x0[[0, 1, 2]])
+    np.testing.assert_allclose(num1.J(x0, num1.p).toarray(), j1_ref)
+
+    # Reusing the stale eqs must fail on warm cache, cold cache, and direct FormJac.
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        made_numerical(eqs, y, backend="module", directory=c1, jit=True)
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        made_numerical(eqs, y, backend="module", directory=c2, jit=True)
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        eqs.FormJac(y)
+
+    # Re-instantiating from m picks up the mutated q and matches finite differences.
+    eqs2, y2 = m.create_instance()
+    num2 = made_numerical(eqs2, y2, backend="module", directory=c1, jit=True)
+    q_new = np.array([1, 2, 0], dtype=int)
+    f2_ref = 4.0 * gain0 * x0[q_new]
+    j2_ref = np.diag(4.0 * gain0) @ np.eye(3)[q_new]
+    np.testing.assert_allclose(num2.F(x0, num2.p), f2_ref, atol=1e-13)
+    jac2 = num2.J(x0, num2.p).toarray()
+    np.testing.assert_allclose(jac2, j2_ref, atol=1e-13)
+
+    eps = 1e-7
+    j_fd = np.zeros((3, 3))
+    for col in range(3):
+        xp, xm = x0.copy(), x0.copy()
+        xp[col] += eps
+        xm[col] -= eps
+        j_fd[:, col] = (num2.F(xp, num2.p) - num2.F(xm, num2.p)) / (2 * eps)
+    np.testing.assert_allclose(jac2, j_fd, atol=1e-8)
+
+    # Mutating q to an out-of-bounds value is caught on re-instantiation.
+    q_view[:] = [0.0, 1.0, 9.0]
+    with pytest.raises(IndexError, match="outside axis"):
+        m.create_instance()
+
+
+def test_large_nonlinear_gather_domain_avoids_false_rejection():
+    """Large (>4096) nonlinear index expressions must not falsely reject unreachable gaps."""
+    n = 65  # 65 * 65 = 4225 > 4096
+    i = Idx("i", 1)
+    j = Idx("j", n)
+    k = Idx("k", n)
+
+    # 67 is prime > 64 and not a perfect square, so neither j*k nor (j-k)**2 reaches 67.
+    q_gap = np.zeros(4097, dtype=int)
+    q_gap[67] = -1
+
+    for expr_kind in ("prod", "sqdiff"):
+        m = Model()
+        m.x = Var("x", np.array([2.5]))
+        m.q = Param("q", q_gap.copy(), dtype=int)
+        idx_expr = j * k if expr_kind == "prod" else (j - k) ** 2
+        m.f = LoopEqn("f", outer_index=i, body=Sum(Sum(m.x[m.q[idx_expr]], j), k), model=m)
+        eqs, y = m.create_instance()
+        np.testing.assert_allclose(eqs.g(y), [4225 * 2.5], atol=1e-12)
+
+    # Reachable witness (j=1, k=1 for j*k; j=1, k=0 for (j-k)**2) still raises IndexError.
+    q_hit = np.zeros(4097, dtype=int)
+    q_hit[1] = -1
+    for expr_kind in ("prod", "sqdiff"):
+        m = Model()
+        m.x = Var("x", np.array([2.5, -1.0]))
+        m.q = Param("q", q_hit.copy(), dtype=int)
+        idx_expr = j * k if expr_kind == "prod" else (j - k) ** 2
+        with pytest.raises(IndexError, match="outside axis"):
+            LoopEqn("f", outer_index=i, body=Sum(Sum(m.x[m.q[idx_expr]], j), k), model=m)
+
+    # Genuine gather overflow (4096 >= 4000 attained at j=64, k=64) still raises IndexError.
+    m_short = Model()
+    m_short.x = Var("x", np.array([2.5, -1.0]))
+    m_short.q = Param("q", np.zeros(4000, dtype=int), dtype=int)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f", outer_index=i, body=Sum(Sum(m_short.x[m_short.q[j * k]], j), k), model=m_short)
+
+    # Disjoint-axis gather sum with interior OOB peak (not at corners) still raises IndexError.
+    m_disjoint = Model()
+    m_disjoint.x = Var("x", np.ones(40))
+    a_arr = np.zeros(n, dtype=int)
+    a_arr[32] = 50
+    m_disjoint.a = Param("a", a_arr, dtype=int)
+    m_disjoint.b = Param("b", np.zeros(n, dtype=int), dtype=int)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f", outer_index=i, body=Sum(Sum(m_disjoint.x[m_disjoint.a[j] + m_disjoint.b[k]], j), k), model=m_disjoint)
+
+    # Small domain (<= 4096) exact evaluation distinguishes reachable vs unreachable entries.
+    j2, k2 = Idx("j", 2), Idx("k", 2)
+    m_ok = Model()
+    m_ok.x = Var("x", np.array([1.0, 2.0]))
+    m_ok.q = Param("q", np.array([0, 1, -1, 0], dtype=int), dtype=int)
+    m_ok.f = LoopEqn("f", outer_index=i, body=Sum(Sum(m_ok.x[m_ok.q[j2 * k2]], j2), k2), model=m_ok)
+    eqs_ok, y_ok = m_ok.create_instance()
+    np.testing.assert_allclose(eqs_ok.g(y_ok), [5.0])
+
+    m_bad = Model()
+    m_bad.x = Var("x", np.array([1.0, 2.0]))
+    m_bad.q = Param("q", np.array([0, -1, 0, 0], dtype=int), dtype=int)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f", outer_index=i, body=Sum(Sum(m_bad.x[m_bad.q[j2 * k2]], j2), k2), model=m_bad)

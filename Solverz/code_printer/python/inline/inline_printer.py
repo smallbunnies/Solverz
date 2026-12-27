@@ -251,7 +251,9 @@ def made_numerical(eqs: SymEquations,
     factory method of numerical equations
     """
     from Solverz.equation.equations import _guard_loopeqn_not_supported
+    from Solverz.num_api.num_eqn import verify_structural_param_digests
     _guard_loopeqn_not_supported(eqs, 'made_numerical')
+    verify_structural_param_digests(eqs)
     print(f"Printing numerical codes of {eqs.name}")
     eqs.FormJac(y)
     code_F = print_F(eqs.__class__.__name__,
