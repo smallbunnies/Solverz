@@ -9,7 +9,9 @@ The functions of ``made_numerical`` and of a rendered module accept ``out``
 themselves; any other callable, such as a user's lambda or a module rendered
 by an older Solverz, is given the keyword here by copying.
 """
+from collections.abc import Mapping
 import functools
+import hashlib
 import inspect
 from typing import Callable, Dict, Optional, Tuple
 
@@ -170,15 +172,24 @@ class _GuardedParamDict(dict):
         super().clear()
 
     def update(self, other=(), **kwargs):
+        items = None
         if other:
-            items = other.items() if hasattr(other, 'items') else other
+            if isinstance(other, Mapping):
+                items = other.items()
+            elif hasattr(other, 'keys'):
+                items = [(k, other[k]) for k in other.keys()]
+            else:
+                items = list(other)
             for k, v in items:
                 if k in self._frozen and v is not self._frozen[k]:
                     self._reject(k)
         for k, v in kwargs.items():
             if k in self._frozen and v is not self._frozen[k]:
                 self._reject(k)
-        super().update(other, **kwargs)
+        if items is not None:
+            super().update(items, **kwargs)
+        elif kwargs:
+            super().update(**kwargs)
 
     def setdefault(self, key, default=None):
         if key in self._frozen:
@@ -229,15 +240,35 @@ def structural_index_params(eqs) -> set:
     return names
 
 
+def _structural_content_digest(mapping, present) -> bytes:
+    """Compute a build-time content digest of structural index arrays."""
+    h = hashlib.blake2b(digest_size=16)
+    for nm in present:
+        val = mapping[nm]
+        h.update(nm.encode('utf-8'))
+        h.update(b'\0')
+        if isinstance(val, np.ndarray):
+            arr = np.ascontiguousarray(val)
+            h.update(repr((arr.shape, str(arr.dtype))).encode('utf-8'))
+            h.update(b'\0')
+            h.update(memoryview(arr).cast('B'))
+        else:
+            h.update(repr(val).encode('utf-8'))
+        h.update(b'\0')
+    return h.digest()
+
+
 def guard_structural_params(num, eqs) -> None:
     """Attach an O(1) mutation guard for structural index Params on ``num``.
 
-    Marks each structural index array read-only in place (O(1), zero copy),
-    wraps ``num.p`` in ``_GuardedParamDict`` to reject key replacement, and
-    checks external parameter dicts by pointer identity only — zero per-call
+    Copies each structural index array once at build time into a detached
+    read-only snapshot (so pre-existing NumPy views cannot mutate it), wraps
+    ``num.p`` in ``_GuardedParamDict`` to reject key replacement, and checks
+    external parameter mappings by pointer identity only — zero per-call
     array scanning, and zero wrapper overhead when no structural index Params
-    exist. Cached module callables share one guarded wrapper on the module so
-    warm cache hits preserve callable identity (``m2.F is m1.F``).
+    exist. Cached module callables are keyed by both module and structural
+    content digest so identical warm cache hits preserve callable identity
+    (``m2.F is m1.F``) while different structural index values never collide.
     """
     names = structural_index_params(eqs)
     if not names or not isinstance(num.p, dict):
@@ -247,14 +278,13 @@ def guard_structural_params(num, eqs) -> None:
         return
 
     mod = getattr(num, 'module', None)
-    cache_key = (present, isinstance(num, nAE), hasattr(num, 'HVP'))
-    cached = getattr(mod, '_sz_structural_guard', None) if mod is not None else None
-    if cached is not None and cached['key'] == cache_key:
+    digest = _structural_content_digest(num.p, present)
+    cache_key = (present, isinstance(num, nAE), hasattr(num, 'HVP'), digest)
+    guards = getattr(mod, '_sz_structural_guards', None) if mod is not None else None
+    cached = guards.get(cache_key) if guards is not None else None
+    if cached is not None:
         frozen = cached['frozen']
         for nm in present:
-            arr = num.p[nm]
-            if isinstance(arr, np.ndarray):
-                arr.flags.writeable = False
             num.p[nm] = frozen[nm]
         num.p = _GuardedParamDict(num.p, frozen, cached['frozen_id'])
         num.F = cached['F']
@@ -268,8 +298,12 @@ def guard_structural_params(num, eqs) -> None:
     for nm in present:
         arr = num.p[nm]
         if isinstance(arr, np.ndarray):
-            arr.flags.writeable = False
-        frozen[nm] = arr
+            frozen_arr = np.array(arr, copy=True)
+            frozen_arr.setflags(write=False)
+        else:
+            frozen_arr = arr
+        frozen[nm] = frozen_arr
+        num.p[nm] = frozen_arr
 
     frozen_id = object()
     guarded_p = _GuardedParamDict(num.p, frozen, frozen_id)
@@ -281,7 +315,7 @@ def guard_structural_params(num, eqs) -> None:
         p_arg = args[p_idx] if len(args) > p_idx else kwargs.get('p_')
         if getattr(p_arg, '_frozen_id', None) is frozen_id:
             return
-        if not isinstance(p_arg, dict):
+        if not isinstance(p_arg, Mapping):
             return
         for nm, expected in frozen_items:
             if p_arg.get(nm) is not expected:
@@ -303,7 +337,6 @@ def guard_structural_params(num, eqs) -> None:
     if hasattr(orig_J, '_solverz_jac_pattern'):
         num.J._solverz_jac_pattern = orig_J._solverz_jac_pattern
     entry = {
-        'key': cache_key,
         'frozen': frozen,
         'frozen_id': frozen_id,
         'F': num.F,
@@ -314,4 +347,7 @@ def guard_structural_params(num, eqs) -> None:
         num.HVP = _wrap(num.HVP)
         entry['HVP'] = num.HVP
     if mod is not None:
-        mod._sz_structural_guard = entry
+        if guards is None:
+            guards = {}
+            mod._sz_structural_guards = guards
+        guards[cache_key] = entry

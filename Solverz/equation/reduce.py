@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from itertools import combinations
+import math
 
 import numpy as np
 import sympy as sp
@@ -257,6 +258,102 @@ def _target_shape(obj):
     return shape if len(shape) > 0 else None
 
 
+def _affine_step(expr, env, lo):
+    """Return a positive stride dividing every offset difference in expr, else 1."""
+    constant = 0
+    step = 0
+    for arg in sp.Add.make_args(expr):
+        if isinstance(arg, sp.Integer):
+            constant += int(arg)
+            continue
+        if isinstance(arg, (sp.Idx, sp.Symbol)) and arg.name in env:
+            return 1
+        if isinstance(arg, sp.Mul):
+            coeff = 1
+            vars_in_mul = 0
+            for f in arg.args:
+                if isinstance(f, sp.Integer):
+                    coeff *= int(f)
+                elif isinstance(f, (sp.Idx, sp.Symbol)) and f.name in env:
+                    vars_in_mul += 1
+                else:
+                    return 1
+            if vars_in_mul == 0:
+                constant += coeff
+                continue
+            step = math.gcd(step, abs(coeff))
+        else:
+            return 1
+    if step > 1 and (lo - constant) % step == 0:
+        return step
+    return 1
+
+
+def _exact_index_values(expr, env, var_map, max_points=4096):
+    """Evaluate exact reachable values of a small-domain static index expression."""
+    from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+    free = sorted(
+        s.name for s in expr.free_symbols
+        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
+    )
+    total = 1
+    ranges = []
+    for name in free:
+        _, lo, stop = env[name]
+        span = max(0, stop - lo)
+        if span == 0:
+            return np.empty(0, dtype=np.int64)
+        total *= span
+        if total > max_points:
+            return None
+        ranges.append(np.arange(lo, stop, dtype=np.int64))
+    if free:
+        meshes = np.meshgrid(*ranges, indexing='ij')
+        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
+    else:
+        grid = {}
+
+    def eval_node(node):
+        if isinstance(node, sp.Integer):
+            return np.array([int(node)], dtype=np.int64)
+        if isinstance(node, (sp.Idx, sp.Symbol)) and node.name in grid:
+            return grid[node.name]
+        if isinstance(node, sp.Indexed) and len(node.indices) == 1:
+            obj = var_map.get(node.base.name)
+            if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
+                    or obj.triggerable or obj.dim != 1):
+                return None
+            gather = _as_int_gather(obj.v)
+            if gather is None:
+                return None
+            offsets = eval_node(node.indices[0])
+            if offsets is None:
+                return None
+            if offsets.size and (int(offsets.min()) < 0 or int(offsets.max()) >= gather.size):
+                raise IndexError(
+                    f"LoopEqn index gather {node}: index {node.indices[0]} "
+                    f"outside axis of length {gather.size}")
+            return gather[offsets]
+        if isinstance(node, (sp.Add, sp.Mul)):
+            op = np.add if node.is_Add else np.multiply
+            vals = None
+            for arg in node.args:
+                part = eval_node(arg)
+                if part is None:
+                    return None
+                vals = part if vals is None else op(vals, part)
+            return vals
+        if isinstance(node, sp.Pow) and isinstance(node.exp, sp.Integer) and int(node.exp) >= 0:
+            base = eval_node(node.base)
+            if base is None:
+                return None
+            return np.power(base, int(node.exp))
+        return None
+
+    return eval_node(expr)
+
+
 def _index_bounds(expr, env, var_map):
     """Return (min_val, max_val) over all reachable static index combinations."""
     part = _index(expr, env, var_map)
@@ -280,10 +377,18 @@ def _index_bounds(expr, env, var_map):
             return None
         lo, hi = inner
         if lo < 0 or hi >= gather.size:
+            exact_off = _exact_index_values(expr.indices[0], env, var_map)
+            if exact_off is not None:
+                if not exact_off.size:
+                    return None
+                if int(exact_off.min()) >= 0 and int(exact_off.max()) < gather.size:
+                    vals = gather[exact_off]
+                    return int(vals.min()), int(vals.max())
             raise IndexError(
                 f"LoopEqn index gather {expr}: index {expr.indices[0]} "
                 f"outside axis of length {gather.size}")
-        window = gather[lo:hi + 1]
+        step = _affine_step(expr.indices[0], env, lo)
+        window = gather[lo:hi + 1:step]
         if not window.size:
             return None
         return int(window.min()), int(window.max())
@@ -312,21 +417,25 @@ def _index_bounds(expr, env, var_map):
         hi = constant + extra_hi + sum(int(v.max()) for v in terms.values())
         return lo, hi
     if isinstance(expr, sp.Mul):
-        coeff = 1
-        inner_bounds = None
+        lo, hi = 1, 1
         for arg in expr.args:
-            if isinstance(arg, sp.Integer):
-                coeff *= int(arg)
-            elif inner_bounds is None:
-                inner_bounds = _index_bounds(arg, env, var_map)
-                if inner_bounds is None:
-                    return None
-            else:
+            b = _index_bounds(arg, env, var_map)
+            if b is None:
                 return None
-        if inner_bounds is None:
-            return coeff, coeff
-        a, b = coeff * inner_bounds[0], coeff * inner_bounds[1]
-        return (a, b) if a <= b else (b, a)
+            products = (lo * b[0], lo * b[1], hi * b[0], hi * b[1])
+            lo, hi = min(products), max(products)
+        return lo, hi
+    if isinstance(expr, sp.Pow) and isinstance(expr.exp, sp.Integer) and int(expr.exp) >= 0:
+        b = _index_bounds(expr.base, env, var_map)
+        if b is None:
+            return None
+        exp = int(expr.exp)
+        if exp == 0:
+            return 1, 1
+        p0, p1 = b[0] ** exp, b[1] ** exp
+        if exp % 2 == 0 and b[0] <= 0 <= b[1]:
+            return 0, max(p0, p1)
+        return (p0, p1) if p0 <= p1 else (p1, p0)
     return None
 
 
@@ -354,6 +463,11 @@ def check_loop_reads(body, outer, n_outer, var_map):
                 for index, extent in zip(node.indices, shape):
                     bounds = _index_bounds(index, env, var_map)
                     if bounds is not None and (bounds[0] < 0 or bounds[1] >= extent):
+                        exact = _exact_index_values(index, env, var_map)
+                        if exact is not None:
+                            if not exact.size or (int(exact.min()) >= 0
+                                                  and int(exact.max()) < extent):
+                                continue
                         raise IndexError(
                             f"LoopEqn read {node}: index {index} "
                             f"outside axis of length {extent}")

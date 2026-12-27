@@ -534,8 +534,57 @@ def test_compound_and_non_nested_gather_bounds_rejected():
     assert list(reduction_sparsity(expr, i3, dk, {"q": mn_ok.q}, 0, 3)) == []
 
 
+def test_multi_axis_mul_and_reachable_offset_fallback():
+    """Multi-axis Mul (q[j*k]) catches OOB while strided/sparse reachable offsets pass."""
+    # P1-4: q[j * k] visits offset 1 -> q[1] == -1 must be rejected.
+    m_mul = Model()
+    m_mul.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    m_mul.q = Param("q", [2, -1, 1], dtype=int)
+    i, j, k = Idx("i", 1), Idx("j", 2), Idx("k", 2)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_mul_bad", outer_index=i,
+                body=Sum(Sum(m_mul.x[m_mul.q[j * k]], j), k), model=m_mul)
+
+    # P2-1: q[2*j + 2*k] only visits even offsets {0, 2, 4} -> values {2, 0, 1}.
+    m_stride = Model()
+    m_stride.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    m_stride.q = Param("q", [2, -1, 0, -1, 1], dtype=int)
+    m_stride.f = LoopEqn("f_stride", outer_index=i,
+                         body=Sum(Sum(m_stride.x[m_stride.q[2 * j + 2 * k]], j), k),
+                         model=m_stride)
+    eqs, y = m_stride.create_instance()
+    # (j, k) -> offsets (0, 2, 2, 4) -> q=(2, 0, 0, 1) -> 30 + 10 + 10 + 20 = 70.
+    np.testing.assert_allclose(eqs.g(y), [70.0])
+
+    # Large-domain GCD stride (> 4096 pairs) still passes without Cartesian blowup.
+    m_big = Model()
+    m_big.x = Var("x", np.ones(3))
+    q_big = np.full(401, -1, dtype=int)
+    q_big[::2] = np.arange(201) % 3
+    m_big.q = Param("q", q_big, dtype=int)
+    jb, kb = Idx("j", 100), Idx("k", 100)
+    m_big.f = LoopEqn("f_big_stride", outer_index=i,
+                      body=Sum(Sum(m_big.x[m_big.q[2 * jb + 2 * kb]], jb), kb),
+                      model=m_big)
+    eqs_b, y_b = m_big.create_instance()
+    np.testing.assert_allclose(eqs_b.g(y_b), [10_000.0])
+
+    # Small-domain nonlinear expression j * (1 - j) only visits offset 0 -> q[0]=2.
+    m_nl = Model()
+    m_nl.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    m_nl.q = Param("q", [2, -1, 0], dtype=int)
+    m_nl.f = LoopEqn("f_nl", outer_index=i,
+                     body=Sum(Sum(m_nl.x[m_nl.q[j * (1 - j)]], j), k),
+                     model=m_nl)
+    eqs_nl, y_nl = m_nl.create_instance()
+    np.testing.assert_allclose(eqs_nl.g(y_nl), [120.0])
+
+
 def test_structural_index_param_mutation_guard_allows_numeric_hot_update(tmp_path):
     """Mutating a structural index Param fails in O(1); numeric Params stay hot-mutable."""
+    from collections import UserDict
+    from types import MappingProxyType
+
     cache_dir = str(tmp_path)
     x0 = np.array([1.0, 2.5, -0.4])
 
@@ -548,13 +597,21 @@ def test_structural_index_param_mutation_guard_allows_numeric_hot_update(tmp_pat
         m.f = LoopEqn("f", outer_index=i,
                       body=m.gain[i] * Sum(Sum(m.x[m.q[i]], j), k), model=m)
         eqs, y = m.create_instance()
+        # Capture an external view BEFORE build (P1-3).
+        q_view = m.q.v.view()
         num = made_numerical(eqs, y, backend="module", directory=cache_dir, jit=True)
-        return m, eqs, y, num
+        return m, eqs, y, num, q_view
 
-    _, _, y, num = _build([2.0, 0.0, 1.0], [1.0, 2.0, 3.0])
+    _, _, y, num, q_view = _build([2.0, 0.0, 1.0], [1.0, 2.0, 3.0])
     q_idx = np.array([2, 0, 1])
     gain0 = np.array([1.0, 2.0, 3.0])
     j0 = 4.0 * gain0[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, num.p), j0 @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j0, atol=1e-14)
+
+    # P1-3: mutating a pre-existing NumPy view cannot alter the detached frozen snapshot.
+    q_view[:] = [1.0, 2.0, 0.0]
+    np.testing.assert_array_equal(num.p["q"], [2.0, 0.0, 1.0])
     np.testing.assert_allclose(num.F(x0, num.p), j0 @ x0, atol=1e-14)
     np.testing.assert_allclose(num.J(x0, num.p).toarray(), j0, atol=1e-14)
 
@@ -566,21 +623,31 @@ def test_structural_index_param_mutation_guard_allows_numeric_hot_update(tmp_pat
     with pytest.raises(ValueError, match="Structural index parameter"):
         num.p.update({"q": np.array([1.0, 2.0, 0.0])})
     with pytest.raises(ValueError, match="Structural index parameter"):
+        num.p.update((k, v) for k, v in [("q", np.array([1.0, 2.0, 0.0]))])
+    with pytest.raises(ValueError, match="Structural index parameter"):
         num.p |= {"q": np.array([1.0, 2.0, 0.0])}
-    p_bad = dict(num.p)
-    p_bad["q"] = np.array([1.0, 2.0, 0.0])
-    with pytest.raises(ValueError, match="Structural index parameter"):
-        num.F(x0, p_bad)
-    with pytest.raises(ValueError, match="Structural index parameter"):
-        num.J(x0, p_bad)
-    with pytest.raises(ValueError, match="Structural index parameter"):
-        num.J_data(x0, p_bad)
+    for bad_map in (
+        dict(num.p, q=np.array([1.0, 2.0, 0.0])),
+        UserDict({**num.p, "q": np.array([1.0, 2.0, 0.0])}),
+        MappingProxyType({**num.p, "q": np.array([1.0, 2.0, 0.0])}),
+    ):
+        with pytest.raises(ValueError, match="Structural index parameter"):
+            num.F(x0, bad_map)
+        with pytest.raises(ValueError, match="Structural index parameter"):
+            num.J(x0, bad_map)
+        with pytest.raises(ValueError, match="Structural index parameter"):
+            num.J_data(x0, bad_map)
 
-    # Ordinary numeric Param gain remains freely hot-mutable in place, by key, and via dict copy.
+    # Ordinary numeric Param gain remains freely hot-mutable (including via generator update).
     num.p["gain"][:] = [4.0, 5.0, 6.0]
     j1 = 4.0 * np.array([4.0, 5.0, 6.0])[:, None] * np.eye(3)[q_idx]
     np.testing.assert_allclose(num.F(x0, num.p), j1 @ x0, atol=1e-14)
     np.testing.assert_allclose(num.J(x0, num.p).toarray(), j1, atol=1e-14)
+
+    num.p.update((k, v) for k, v in [("gain", np.array([3.0, 4.0, 5.0]))])
+    j_gen = 4.0 * np.array([3.0, 4.0, 5.0])[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, num.p), j_gen @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j_gen, atol=1e-14)
 
     num.p["gain"] = np.array([0.5, -1.5, 2.0])
     j2 = 4.0 * np.array([0.5, -1.5, 2.0])[:, None] * np.eye(3)[q_idx]
@@ -594,10 +661,38 @@ def test_structural_index_param_mutation_guard_allows_numeric_hot_update(tmp_pat
     np.testing.assert_allclose(num.J(x0, p_gain_copy).toarray(), j3, atol=1e-14)
 
     # Rebuilding with a new structural q in the same cache directory works cleanly.
-    _, _, _, num2 = _build([1.0, 2.0, 0.0], [1.0, 2.0, 3.0])
+    _, _, _, num2, _ = _build([1.0, 2.0, 0.0], [1.0, 2.0, 3.0])
     j_rebuilt = 4.0 * gain0[:, None] * np.eye(3)[[1, 2, 0]]
     np.testing.assert_allclose(num2.F(x0, num2.p), j_rebuilt @ x0, atol=1e-14)
     np.testing.assert_allclose(num2.J(x0, num2.p).toarray(), j_rebuilt, atol=1e-14)
+
+
+def test_guard_cache_distinguishes_different_q_sharing_same_module(tmp_path):
+    """P1-2: two models sharing one module with different q values must not collide."""
+    cache_dir = str(tmp_path)
+    x0 = np.array([10.0, 20.0, 30.0])
+    gain0 = np.array([1.0, 2.0, 3.0])
+
+    def _build_gain_q(q_vals):
+        m = Model()
+        m.x = Var("x", x0)
+        m.gain = Param("gain", gain0)
+        m.q = Param("q", q_vals, dtype=int)
+        i = Idx("i", 3)
+        m.f = LoopEqn("f", outer_index=i, body=m.x[i] + m.gain[m.q[i]], model=m)
+        eqs, y = m.create_instance()
+        return made_numerical(eqs, y, backend="module", directory=cache_dir, jit=False)
+
+    num1 = _build_gain_q([2, 0, 1])
+    num2 = _build_gain_q([1, 2, 0])
+    num3 = _build_gain_q([2, 0, 1])
+
+    assert num1.module is num2.module
+    assert num3.F is num1.F
+    assert num3.J is num1.J
+    np.testing.assert_allclose(num1.F(x0, num1.p), [13.0, 21.0, 32.0])
+    np.testing.assert_allclose(num2.F(x0, num2.p), [12.0, 23.0, 31.0])
+    np.testing.assert_allclose(num3.F(x0, num3.p), [13.0, 21.0, 32.0])
 
 
 def test_nonlinear_sin_with_integral_float_gather_jit(tmp_path):
