@@ -30,56 +30,115 @@ def numba_freezes(arr: np.ndarray) -> bool:
             and (arr.flags.c_contiguous or arr.flags.f_contiguous))
 
 
-def _find_sum_sparse_walker(sum_node, var_map, outer_name):
-    """Return ``(walker_name, walker_param, row_expr)`` if the ``Sum``
-    body has exactly one sparse 2-D ``Param`` whose column index is
-    the sum dummy and whose row index is either the outer index or
-    ``P[outer]`` for some 1-D int ``Param`` ``P``; ``None`` otherwise.
+def _zero_when_absent(expr, sparse_entries):
+    """Prove a term zero when the given indexed reads are absent.
 
-    Mirrors the logic in :meth:`LoopEqn._collect_sparse_walkers` but
-    operates on a single ``Sum`` node for the per-Sum per-call check
-    the translator needs. The stricter invariants (no non-walker
-    sparse access anywhere in the body, full-column range, 1-D int
-    Param for indirect row map) are enforced at ``LoopEqn.__init__``
-    time, so this helper can trust that any sparse Param it finds is
-    already a valid walker and just needs to recover the ``row_expr``
-    so the translator can emit the right CSR row lookup.
+    This is a structural test on the expression, independent of the current
+    state. Unknown operations keep the full domain. Arithmetic is assumed
+    finite and defined at all points of the declared sum.
     """
+    if expr in sparse_entries or expr == sp.S.Zero:
+        return True
+    if isinstance(expr, sp.Mul):
+        return any(_zero_when_absent(a, sparse_entries) for a in expr.args)
+    if isinstance(expr, sp.Add):
+        return all(_zero_when_absent(a, sparse_entries) for a in expr.args)
+    if isinstance(expr, sp.Pow):
+        return (expr.exp.is_positive is True
+                and _zero_when_absent(expr.base, sparse_entries))
+    if isinstance(expr, sp.Function) and len(expr.args) == 1:
+        if expr.func.__name__ in ('sin', 'tan', 'sinh', 'tanh', 'Abs', 'abs'):
+            return _zero_when_absent(expr.args[0], sparse_entries)
+    return False
+
+
+def _sum_sparse_reads(sum_node, var_map, outer_name):
+    """Return exact row reads in deterministic order, including indirect rows."""
     from Solverz.equation.param import ParamBase
 
-    dummy, _lo, _hi = sum_node.args[1]
-    dummy_name = dummy.name
-    inner = sum_node.args[0]
-    found = None
-    for idx_node in inner.atoms(sp.Indexed):
-        base = idx_node.base.name
-        obj = var_map.get(base)
-        if not isinstance(obj, ParamBase):
+    dummy, lo, hi = sum_node.args[1]
+    reads = []
+    for node in sum_node.function.atoms(sp.Indexed):
+        obj = var_map.get(node.base.name)
+        if not (isinstance(obj, ParamBase) and getattr(obj, 'sparse', False) and obj.dim == 2
+                and len(node.indices) == 2 and str(node.indices[1]) == str(dummy)):
             continue
-        if not (getattr(obj, 'sparse', False) and obj.dim == 2):
-            continue
-        indices = idx_node.indices
-        if len(indices) != 2 or str(indices[1]) != dummy_name:
-            continue
-        row_idx = indices[0]
-        # Direct outer: row is the outer index itself.
-        if isinstance(row_idx, sp.Idx) and str(row_idx) == outer_name:
-            row_expr = row_idx
-        elif (isinstance(row_idx, sp.Indexed)
-              and len(row_idx.indices) == 1
-              and isinstance(row_idx.indices[0], sp.Idx)
-              and str(row_idx.indices[0]) == outer_name):
-            # Indirect outer: row = <map_param>[outer]. Validation
-            # that map_param is a 1-D int Param already happened in
-            # _collect_sparse_walkers.
-            row_expr = row_idx
-        else:
-            continue
-        if found is None:
-            found = (base, obj, row_expr)
-        elif found[0] != base:
-            return None
-    return found
+        row = node.indices[0]
+        idx = row.indices[0] if isinstance(row, sp.Indexed) and len(row.indices) == 1 else row
+        if (isinstance(idx, sp.Idx) and str(idx) == outer_name
+                and lo == 0 and hi == obj.v.shape[1] - 1):
+            reads.append(node)
+    return sorted(reads, key=str)
+
+
+def _find_sum_sparse_walker(sum_node, var_map, outer_name):
+    """Compatibility hook for printers that can walk only one CSR row."""
+    reads = _sum_sparse_reads(sum_node, var_map, outer_name)
+    if len(reads) == 1 and _zero_when_absent(sum_node.function, set(reads)):
+        node = reads[0]
+        base = node.base.name
+        return base, var_map[base], node.indices[0]
+    return None
+
+
+def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
+    """Merge sorted rows in column order, with no dense row temporary.
+
+    An absent coefficient is zero. Only skip absent *columns* when the
+    entire summand is zero there. Otherwise advance the same cursors in
+    the declared range, including empty rows. This also handles two
+    different row gathers into the same matrix.
+    """
+    dummy, lo, hi = expr.args[1]
+    column = dummy.name
+    lines = state['prelude']
+    lines.append(f"{acc_name} = 0.0")
+    values = {}
+    cursors = []
+    for k, node in enumerate(reads):
+        prefix = f"_sz_merge_{acc_idx}_{k}"
+        csr = f"_sz_csr_{node.base.name}"
+        row = _translate_loop_body_njit(node.indices[0], state)
+        pos, end, col = prefix + "_p", prefix + "_end", prefix + "_col"
+        lines.append(f"{pos} = {csr}_indptr[{row}]")
+        lines.append(f"{end} = {csr}_indptr[{row} + 1]")
+        values[node] = prefix + "_value"
+        cursors.append((pos, end, col, csr))
+
+    sparse = _zero_when_absent(expr.function, set(reads))
+    if sparse:
+        active = ' or '.join(f"{p} < {end}" for p, end, _, _ in cursors)
+        lines.append(f"while {active}:")
+    else:
+        lines.append(f"for {column} in range({int(lo)}, {int(hi) + 1}):")
+    for pos, end, col, csr in cursors:
+        lines.append(f"    {col} = {csr}_indices[{pos}] if {pos} < {end} else {int(hi)+1}")
+    if sparse:
+        # Generated modules can bind min to numpy.min.
+        lines.append(f"    {column} = {cursors[0][2]}")
+        for _, _, col, _ in cursors[1:]:
+            lines.append(f"    if {col} < {column}:")
+            lines.append(f"        {column} = {col}")
+
+    required = []
+    for node, (pos, _, col, csr) in zip(reads, cursors):
+        value = values[node]
+        lines.append(f"    {value} = 0.0")
+        lines.append(f"    if {col} == {column}:")
+        lines.append(f"        {value} = {csr}_data[{pos}]")
+        lines.append(f"        {pos} += 1")
+        if sparse and _zero_when_absent(expr.function, {node}):
+            required.append(f"{col} == {column}")
+
+    # Multiplicative factors can reduce the union to an intersection.
+    indent = '    '
+    if required:
+        lines.append(f"    if {' and '.join(required)}:")
+        indent *= 2
+    inner_state = dict(state, csr_values=values)
+    term = _translate_loop_body_njit(expr.function, inner_state)
+    lines.append(f"{indent}{acc_name} += {term}")
+    return acc_name
 
 
 def _csr_point_args(base_name: str, walker_args) -> List[str]:
@@ -121,14 +180,13 @@ def _translate_loop_body_njit(expr, state) -> str:
           walker detection)
         - ``outer_name`` (str — the LoopEqn outer index name, used to
           recognise the walker access pattern ``M[outer, dummy]``)
-        - ``sparse_walker_ctx`` (None or dict with ``base_name`` and
-          ``kk_var``; when set, any ``Indexed`` node whose base matches
-          ``base_name`` is rewritten to ``_sz_csr_<base>_data[kk_var]``)
+        - ``sparse_walker_ctx`` (None or dict with ``node`` and
+          ``kk_var``; when set, the exact matching indexed read is rewritten to ``_sz_csr_<base>_data[kk_var]``)
 
     Sparse walker rewrite
     ---------------------
-    When a ``Sum``'s body contains a sparse 2-D ``Param`` accessed as
-    ``M[outer, dummy]``, the Sum is rewritten from::
+    When the summand vanishes in the absence of a single sparse
+    coefficient ``M[outer, dummy]``, the Sum is rewritten from::
 
         _sz_loop_acc_N = 0.0
         for j in range(0, n_cols):
@@ -171,15 +229,13 @@ def _translate_loop_body_njit(expr, state) -> str:
             )
         dummy, lo, hi = expr.args[1]
 
-        # Detect sparse walker for this Sum.
-        walker = _find_sum_sparse_walker(expr, state['var_map'],
-                                         state['outer_name'])
+        reads = _sum_sparse_reads(expr, state['var_map'], state['outer_name'])
 
         acc_idx = state['acc_counter']
         state['acc_counter'] += 1
         acc_name = f"_sz_loop_acc_{acc_idx}"
 
-        if walker is None:
+        if not reads:
             # Dense path — identical to the original behaviour.
             inner_expr_code = _translate_loop_body_njit(inner_body, state)
             state['prelude'].append(f"{acc_name} = 0.0")
@@ -189,8 +245,12 @@ def _translate_loop_body_njit(expr, state) -> str:
             state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
             return acc_name
 
-        # Sparse-walker path.
-        walker_name, _walker_param, row_expr = walker
+        if len(reads) > 1 or not _zero_when_absent(inner_body, set(reads)):
+            return _emit_merged_sum(expr, reads, state, acc_name, acc_idx)
+
+        # Retain the direct, branch-free CSR loop for a single coefficient.
+        walker_name = reads[0].base.name
+        row_expr = reads[0].indices[0]
         kk_name = f"_sz_kk_{acc_idx}"
         row_name = f"_sz_row_{acc_idx}"
 
@@ -200,7 +260,7 @@ def _translate_loop_body_njit(expr, state) -> str:
         # next sibling Sum must see a clean context.
         prev_ctx = state['sparse_walker_ctx']
         state['sparse_walker_ctx'] = {
-            'base_name': walker_name,
+            'node': reads[0],
             'kk_var': kk_name,
         }
         try:
@@ -311,7 +371,9 @@ def _translate_loop_body_njit(expr, state) -> str:
     if isinstance(expr, sp.Indexed):
         base_name = expr.base.name
         ctx = state.get('sparse_walker_ctx')
-        if ctx is not None and base_name == ctx['base_name']:
+        if expr in state.get('csr_values', {}):
+            return state['csr_values'][expr]
+        if ctx is not None and expr == ctx['node']:
             # Rewrite sparse walker access to a CSR data load. Index
             # correctness (must be [outer, dummy]) is guaranteed by
             # ``_collect_sparse_walkers`` at __init__ time.

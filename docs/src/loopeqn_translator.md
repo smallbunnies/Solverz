@@ -33,7 +33,9 @@ this grammar, `module_printer(jit=True).render()` succeeds.
 | Indirect gather | `m.x[m.map[i]]`, `m.G[m.ns[i], j]` | `map` / `ns` are 1-D int Params; equivalent to `m.x[i]` when `i` came from a non-identity `Set.idx(...)` |
 | Bare scalar Param | `m.Cp`, `m.Cp * something` | scalar Param used as coefficient |
 | Nested `Sum` over `Idx` | `Sum(body, j)` with `j = Idx('j', n)` | printer emits `for j in range(n)` |
-| Sparse 2-D Param walker | `Sum(m.G[i, j] * m.x[j], j)` with `G` declared `sparse=True` | CSR row walk emitted automatically |
+| Sparse 2-D Param walker | `Sum(m.G[i, j] * m.x[j], j)` with `G` declared `sparse=True` | Direct CSR row walk |
+| Multiple sparse coefficients | `Sum((m.G[i, j] + m.B[i, j]) * m.x[j], j)` | Sorted union of stored columns with zeros for absent entries |
+| Full column contribution | `Sum(m.G[i, j] + m.x[j], j)` | Keep every declared column, advancing a CSR cursor for G |
 | Arithmetic | `+`, `-`, `*`, `/`, `**` | element-wise in the loop body |
 | Unary functions | `sin`, `cos`, `exp`, `log`, `sqrt`, `Abs`, `Sign`, `heaviside`, `atan2` | dispatched to `np.*` / `SolCF.*` |
 

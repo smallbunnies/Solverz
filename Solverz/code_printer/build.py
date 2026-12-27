@@ -511,7 +511,8 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
     from Solverz._version import __version__
 
     h = hashlib.sha256()
-    h.update(b'pre_formjac_v2\0')
+    # Earlier kernels may have dropped nonzero terms on sparse row holes.
+    h.update(b'pre_formjac_v3\0')
     h.update(str(__version__).encode('utf-8'))
     _feed(h, (base_name, bool(jit), bool(make_hvp), bool(cse),
               bool(shared_intermediates), get_chunk_limits()))

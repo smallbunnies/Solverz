@@ -60,6 +60,34 @@ def _csr_row_entries(indptr: np.ndarray, rows: np.ndarray):
     return owner, pos
 
 
+def _param_support(term, entries, n_outer):
+    """Bound one derivative term by its indexed matrix entries, if safe.
+
+    A missing G[i, k] makes sin(G[i, k]) zero, but cos(G[i, k]) is
+    then one. A product needs every factor that vanishes independently,
+    while a sum may require the union of several matrices' patterns.
+    """
+    from Solverz.equation.loop_translator import _zero_when_absent
+
+    if not entries:
+        return []
+    required = [pattern for node, pattern in entries.items()
+                if _zero_when_absent(term, {node})]
+    if not required:
+        if len(entries) > 1 and _zero_when_absent(term, set(entries)):
+            return list(entries.values())
+        return []
+    if len(required) == 1:
+        return required
+    # Intersect in column-major order, keeping the work proportional
+    # to the stored entries even when the matrices are disjoint.
+    rows, cols = required[0]
+    keys = cols * n_outer + rows
+    for rows, cols in required[1:]:
+        keys = np.intersect1d(keys, cols * n_outer + rows)
+    return [(keys % n_outer, keys // n_outer)]
+
+
 def compute_loop_jac_sparsity(canonical: sp.Expr,
                                 outer_idx: sp.Idx,
                                 diff_idx: sp.Idx,
@@ -77,7 +105,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
       diff)`` (possibly multiplied by other factors) contributes
       only to the diagonal positions ``(i, i)`` for each ``i``
       where both indices are valid.
-    - **Param sparsity**: a term containing
+    - **Param sparsity**: a term that vanishes in the absence of
       ``Indexed(Param, outer, diff)`` or
       ``Indexed(Param, diff, outer)`` with ``Param`` a 2-D
       ``ParamBase`` contributes at the Param's stored nnz
@@ -155,10 +183,14 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
     frag_cols: List[np.ndarray] = []
     has_dense_fallback = False
 
-    if isinstance(canonical, sp.Add):
-        terms = list(canonical.args)
-    else:
-        terms = [canonical]
+    # Collapsing a differentiated Sum can introduce an Add underneath
+    # an outer factor, e.g. v[i] * (G[i, k] * f + delta(i,k) * Sum(...)).
+    # Its diagonal and its matrix entries have independent supports.
+    terms = []
+    for term in sp.Add.make_args(canonical):
+        if term.is_Mul and sum(f.is_Add for f in term.args) == 1:
+            term = sp.expand_mul(term, deep=False)
+        terms.extend(sp.Add.make_args(term))
 
     for term in terms:
         factors = list(term.args) if isinstance(term, sp.Mul) else [term]
@@ -211,7 +243,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
         # of the Param's rows and emits entries at
         # ``(i, col)`` for every col where
         # ``Param[row_map.v[i], col]`` is structurally nonzero.
-        param_hits = []
+        param_entries = {}
         for idx_node in term.atoms(sp.Indexed):
             base_name = idx_node.base.name
             sol = var_map.get(base_name)
@@ -247,7 +279,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                 # entries that fall inside the block.
                 keep = (r < n_outer) & (c < n_diff)
                 r, c = r[keep], c[keep]
-                param_hits.append((r, c))
+                param_entries[idx_node] = r, c
             elif kinds == {'indirect_outer', 'diff'}:
                 # Indirect outer: the row axis is an index expression
                 # over the outer index, already resolved to concrete
@@ -288,7 +320,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                     r, c = rows_i, cols_i
                 if swapped:
                     r, c = c, r
-                param_hits.append((r, c))
+                param_entries[idx_node] = r, c
             else:
                 continue
 
@@ -309,6 +341,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
             frag_rows.append(entries[:, 0])
             frag_cols.append(entries[:, 1])
 
+        param_hits = _param_support(term, param_entries, n_outer)
         for r, c in param_hits:
             frag_rows.append(r)
             frag_cols.append(c)
@@ -327,22 +360,25 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
             if len(sum_lim) != 1:
                 continue
             sdummy, slo, shi = sum_lim[0]
-            s_range = int(shi) - int(slo) + 1
             # Find KD(diff_idx, expr_of_dummy) inside the Sum body
             sbody_factors = (list(sum_body.args)
                              if isinstance(sum_body, sp.Mul)
                              else [sum_body])
             col_map_name = None
+            direct_column = False
             for sf in sbody_factors:
                 if not isinstance(sf, KroneckerDelta):
                     continue
                 sa0, sa1 = sf.args
-                # One side must be the diff_idx, the other an
-                # Indexed(param, dummy).
+                # One side is the diff_idx. The other can be the dummy
+                # itself when its range covers only part of the variable.
                 for sarg_d, sarg_m in [(sa0, sa1), (sa1, sa0)]:
                     if not (isinstance(sarg_d, sp.Idx)
                             and _name_of(sarg_d) == diff_name):
                         continue
+                    if _index_matches(sarg_m, sdummy):
+                        direct_column = True
+                        break
                     if not isinstance(sarg_m, sp.Indexed):
                         continue
                     if len(sarg_m.indices) != 1:
@@ -355,15 +391,15 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                     if isinstance(mobj, ParamBase) and mobj.dim == 1:
                         col_map_name = mname
                         break
-                if col_map_name is not None:
+                if direct_column or col_map_name is not None:
                     break
-            if col_map_name is None:
+            if not direct_column and col_map_name is None:
                 continue
             # We found the column-map param.  Now look for a 2-D
             # Param with axes (outer_expr, dummy) inside the Sum
             # body to restrict which dummy values contribute per
             # row.
-            col_map = _map_values(col_map_name)
+            col_map = None if direct_column else _map_values(col_map_name)
             sparse_param = None
             sp_row_map = None
             for sf in sbody_factors:
@@ -399,14 +435,19 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                            if sp_row_map is not None else
                            np.arange(n_outer, dtype=np.int64))
                 owner, pos = _csr_row_entries(csr.indptr, row_map)
-                mapped = col_map[csr.indices[pos]]
+                cols = csr.indices[pos]
+                mapped = cols if direct_column else col_map[cols]
                 keep = (mapped >= 0) & (mapped < n_diff)
                 frag_rows.append(owner[keep])
                 frag_cols.append(mapped[keep])
             else:
                 # No 2-D Param filter — every dummy value
                 # contributes to every row.
-                unique_cols = np.unique(col_map[(col_map >= 0) & (col_map < n_diff)])
+                if direct_column:
+                    unique_cols = np.arange(max(0, int(slo)), min(n_diff, int(shi) + 1),
+                                            dtype=np.int64)
+                else:
+                    unique_cols = np.unique(col_map[(col_map >= 0) & (col_map < n_diff)])
                 frag_rows.append(np.repeat(np.arange(n_outer, dtype=np.int64),
                                            unique_cols.size))
                 frag_cols.append(np.tile(unique_cols, n_outer))
@@ -446,9 +487,9 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
     rows = np.concatenate(frag_rows) if frag_rows else np.empty(0, dtype=np.int64)
     cols = np.concatenate(frag_cols) if frag_cols else np.empty(0, dtype=np.int64)
     if rows.size == 0:
-        # Defensive: no terms produced structural positions. Fall
-        # back to dense to guarantee correctness.
-        return _dense_fallback()
+        # Every term was classified, but its support was empty (for
+        # example, a product of two disjoint sparse matrices).
+        return rows, cols
 
     # Sort by (col, row) — column-major, matching csc_array's
     # internal storage so ``csc_array((data, (row, col)), shape)

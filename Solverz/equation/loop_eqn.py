@@ -172,7 +172,9 @@ class LoopEqnDiff(EqnDiff):
             csc_val = sol_obj.v
             if not hasattr(csc_val, 'tocsr'):
                 continue
-            csr = csc_val.tocsr()
+            csr = csc_val.tocsr(copy=True)
+            csr.sum_duplicates()
+            csr.sort_indices()
             csr_arrays[f'_sz_csr_{nm}_data'] = np.ascontiguousarray(
                 csr.data, dtype=float)
             csr_arrays[f'_sz_csr_{nm}_indices'] = np.ascontiguousarray(
@@ -687,22 +689,9 @@ class LoopEqn(Eqn):
         capture (inline path) and numba-compatible module globals
         (JIT path).
 
-        Enforces the Phase 1 constraints:
-
-        - A sparse 2-D ``Param`` referenced anywhere in the body must
-          be accessed *only* as ``M[outer_index, dummy]`` inside a
-          ``Sum``. Any other access pattern raises
-          ``NotImplementedError`` (we'd need different CSR plumbing to
-          support partial-row / transposed / out-of-Sum accesses).
-        - A single ``Sum`` body may contain at most ONE sparse 2-D
-          ``Param``. Multiple sparse walkers sharing the same
-          skeleton ("Case B") is Phase 2 work. Split into separate
-          ``Sum``s, one per sparse walker.
-        - The ``Sum``'s ``(dummy, lo, hi)`` range must span the full
-          column extent of the walker (``lo == 0`` and
-          ``hi == n_cols - 1``). Partial inner ranges with sparse
-          walkers are not yet supported because the rewritten loop
-          iterates stored non-zeros, not the user's range.
+        Validate the full column range for every matrix, independently
+        of how the translator will iterate the summand. Several matrices
+        may use different row maps and different sparsity patterns.
         """
         from Solverz.equation.param import ParamBase
 
@@ -759,32 +748,21 @@ class LoopEqn(Eqn):
                     base, row_idx, outer_name)
                 sum_sparse_refs[base] = row_expr
 
-            if not sum_sparse_refs:
-                continue
-            if len(sum_sparse_refs) > 1:
-                raise NotImplementedError(
-                    f"LoopEqn {self.name!r}: ``Sum`` body contains "
-                    f"{sorted(sum_sparse_refs)} — multiple sparse "
-                    f"2-D Params sharing the same inner skeleton "
-                    f"(\"Case B\") is not yet supported. Split into "
-                    f"separate ``Sum``s, one per sparse walker."
-                )
-            walker_name = next(iter(sum_sparse_refs))
-            row_expr = sum_sparse_refs[walker_name]
-            param_obj = self.var_map[walker_name]
-            n_cols = param_obj.v.shape[1]
-            if int(lo) != 0 or int(hi) != n_cols - 1:
-                raise NotImplementedError(
-                    f"LoopEqn {self.name!r}: ``Sum`` over {dummy_name!r} "
-                    f"with range ({int(lo)}, {int(hi)}) does not span "
-                    f"the full column extent ({n_cols}) of sparse "
-                    f"walker {walker_name!r}. Partial-column sparse "
-                    f"walkers are not yet supported."
-                )
-            seen_in_sum[walker_name] = {
-                'param': param_obj,
-                'row_expr': row_expr,
-            }
+            for walker_name, row_expr in sum_sparse_refs.items():
+                param_obj = self.var_map[walker_name]
+                n_cols = param_obj.v.shape[1]
+                if int(lo) != 0 or int(hi) != n_cols - 1:
+                    raise NotImplementedError(
+                        f"LoopEqn {self.name!r}: ``Sum`` over {dummy_name!r} "
+                        f"with range ({int(lo)}, {int(hi)}) does not span "
+                        f"the full column extent ({n_cols}) of sparse "
+                        f"walker {walker_name!r}. Partial-column sparse "
+                        f"walkers are not yet supported."
+                    )
+                seen_in_sum[walker_name] = {
+                    'param': param_obj,
+                    'row_expr': row_expr,
+                }
 
         # Second pass: every sparse 2-D Param referenced at all in the
         # body must appear only through the Sum walker pattern. Catch
@@ -814,7 +792,9 @@ class LoopEqn(Eqn):
                     f"{walker_name!r} has sparse=True but .v is not a "
                     f"scipy sparse object (type={type(csc).__name__})"
                 )
-            csr = csc.tocsr()
+            csr = csc.tocsr(copy=True)
+            csr.sum_duplicates()
+            csr.sort_indices()
             walkers[walker_name] = {
                 'data': np.ascontiguousarray(csr.data, dtype=float),
                 'indices': np.ascontiguousarray(csr.indices, dtype=np.int64),
@@ -1094,9 +1074,10 @@ class LoopEqn(Eqn):
             if is_zero(raw_deriv):
                 continue
 
+            n_diff = sol_obj.value.shape[0]
             try:
                 canonical = canonicalize_kronecker(
-                    raw_deriv, self.outer_index, k
+                    raw_deriv, self.outer_index, k, n_diff=n_diff
                 )
             except UnsoundLoopJacobianError as err:
                 # The check runs deep inside the canonicalization, where
@@ -1107,7 +1088,6 @@ class LoopEqn(Eqn):
             if is_zero(canonical):
                 continue
 
-            n_diff = sol_obj.value.shape[0]
             try:
                 sz_expr = loop_jac_to_solverz_expr(
                     canonical, self.outer_index, k,

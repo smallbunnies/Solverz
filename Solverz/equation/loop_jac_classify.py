@@ -109,9 +109,14 @@ def loop_jac_to_solverz_expr(expr: sp.Expr,
             for t in expr.args
         ))
 
-    # Numeric constant — pass through.
+    # After collapsing Sum_j delta(j, k), a number is the value at
+    # *every* (i, k). A scalar EqnDiff would instead mean a diagonal
+    # block, and adding one to a sparse Param would fail outright.
     if isinstance(expr, (sp.Integer, sp.Float, sp.Rational, sp.Number)):
-        return expr
+        if expr.is_zero:
+            return expr
+        raise NotImplementedError(
+            "A constant LoopEqn entry needs a full Jacobian block")
 
     # Single-atom cases that don't need the Mul-splitting classifier.
     if isinstance(expr, KroneckerDelta):

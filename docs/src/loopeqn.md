@@ -149,8 +149,8 @@ F^P_i \;=\; V_i \sum_{k=0}^{n_b-1} V_k \bigl(G_{ik}\cos(\theta_i - \theta_k)
 \qquad i \in \text{PV} \cup \text{PQ}.
 :::
 
-The cookbook's implementation declares bus subsets via `int` Params
-and drives the outer index through an indirect-index pattern:
+The outer index can use an integer parameter to select the corresponding
+row of the full bus matrix.
 
 ```python
 m.pv_pq_idx = Param('pv_pq_idx', pv_pq_arr, dtype=int)   # free buses
@@ -198,8 +198,8 @@ i = m.PVPQ.idx('i')   # sp.Idx with range [0, len(PVPQ))
 
 When the body uses such an `Idx`, `LoopEqn` automatically rewrites
 every access `m.Var[i]` to `m.Var[PVPQ_param[i]]` — the indirect-
-outer pattern that the sparsity analyser recognises. The cookbook's
-P-balance body written with `Set` becomes:
+outer pattern that the sparsity analyser recognises. Use the same bound-index syntax for a
+single sum containing both conductance and susceptance.
 
 ```python
 m.Bus  = Set('Bus', nb)
@@ -208,27 +208,33 @@ m.PVPQ = Set('PVPQ', np.array(pv + pq, dtype=int))
 i = m.PVPQ.idx('i')
 j = m.Bus.idx('j')
 
+d = m.Va_full[i] - m.Va_full[j]
 body_P = (
-    m.Vm_full[i]
-    * Sum(m.Vm_full[j] * m.Gbus[i, j]
-          * cos(m.Va_full[i] - m.Va_full[j]), j)
-    + m.Vm_full[i]
-    * Sum(m.Vm_full[j] * m.Bbus[i, j]
-          * sin(m.Va_full[i] - m.Va_full[j]), j)
+    m.Vm_full[i] * Sum(
+        m.Vm_full[j] * (m.Gbus[i, j] * cos(d) + m.Bbus[i, j] * sin(d)), j
+    )
     + m.Pd[i] - m.Pg[i]
 )
 m.P_eqn = LoopEqn('P_eqn', outer_index=i, body=body_P, model=m)
 ```
 
-Two declarations (`m.Bus`, `m.PVPQ`) replace the three-object dance
-(`Param` + `Idx` + five `m.pv_pq_idx[i_p]` expansions). Runtime
-behaviour is identical — the `Set` is sugar that lowers to the same
-indirect-outer CSR walk.
+**One modeling language across execution modes.** Write the same equation
+for direct evaluation and generated modules. The outer index `i` selects
+PV and PQ buses. The bound index `j` always denotes all `nb` buses,
+including the slack bus and the diagonal. Both sparse matrices must have
+that full column extent.
 
-`m.Bus = Set('Bus', nb)` is an **identity** set — its values are
-exactly `[0, nb)`, so no auxiliary Param is materialised and the
-translator emits the direct `for j in range(nb):` loop (zero
-overhead vs the plain `Idx('j', nb)` form).
+The generated loop merges the sorted column lists of the two rows. A column
+present in only one row contributes a zero for the other matrix. For a
+product of sparse coefficients, the loop can also skip the calculation
+when a required coefficient is missing. The single-matrix product keeps
+its direct CSR loop.
+
+The whole summand determines whether a column can be skipped. For example,
+`Sum(m.Gbus[i, j] * m.Vm_full[j] + 1, j)` adds `nb` even if row `i` is
+empty. Similarly, `cos(0)` contributes one. These expressions retain the
+full column range. Structural tests assume finite, defined arithmetic and
+do not depend on voltage values at the initial state.
 
 ## 6. Worked example — integrated energy system
 
