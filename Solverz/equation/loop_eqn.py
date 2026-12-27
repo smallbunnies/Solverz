@@ -25,7 +25,13 @@ from Solverz.equation.loop_translator import (
     expand_trig_differences,
     numba_freezes,
 )
-from Solverz.equation.reduce import Reduce, as_sums, check_sparse_read, lower_reductions
+from Solverz.equation.reduce import (
+    Reduce,
+    as_sums,
+    check_nested_reads,
+    check_sparse_read,
+    lower_reductions,
+)
 from Solverz.sym_algebra.intermediate import direct_children
 from Solverz.sym_algebra.symbols import IdxVar, Para, iVar
 from Solverz.utilities.type_checker import is_zero
@@ -608,6 +614,9 @@ class LoopEqn(Eqn):
         # the user to densify the sparse Param and (b) iterate zeros
         # in the inner loop).
         self._sparse_csr = self._collect_sparse_walkers()
+        if _has_nested_sum(self.body):
+            check_nested_reads(self.reduce_body, self.outer_index.name,
+                               self.n_outer, self.var_map)
 
         # Custom numerical evaluator (bypasses sympy.lambdify).
         self.NUM_EQN = self._build_num_eqn()
@@ -792,6 +801,7 @@ class LoopEqn(Eqn):
         outer_idx_name = self.outer_index.name
 
         hoisted: Dict[str, tuple] = {}
+        float_gathers: set = set()
         state = {
             'acc_counter': 0,
             'prelude': [],
@@ -799,6 +809,7 @@ class LoopEqn(Eqn):
             'outer_name': outer_idx_name,
             'sparse_walker_ctx': None,
             'hoist': _hoisting(self.var_map, hoisted),
+            'float_gathers': float_gathers,
         }
         body_expr = _translate_loop_body_njit(self._lowered_body(), state)
         # the vectors of ``hoisted_vectors``, which this function computes
@@ -808,6 +819,8 @@ class LoopEqn(Eqn):
         indent = '    '
         inner_indent = indent * 2
         lines = [f"def _loop_eqn_func({', '.join(arg_names)}):"]
+        lines += [f"{indent}{name} = {name}.astype(np.int64)"
+                  for name in sorted(float_gathers) if name in arg_names]
         lines += [f"{indent}{name} = {np_func}({var})"
                   for name, (np_func, var) in hoisted.items()]
         lines += [
@@ -957,6 +970,7 @@ class LoopEqn(Eqn):
         n_outer = self.n_outer
 
         hoisted: Dict[str, tuple] = {}
+        float_gathers: set = set()
         state = {
             'acc_counter': 0,
             'prelude': [],
@@ -965,6 +979,7 @@ class LoopEqn(Eqn):
             'sparse_walker_ctx': None,
             'walker_args': frozenset(walker_args),
             'hoist': _hoisting(self.var_map, hoisted),
+            'float_gathers': float_gathers,
         }
         body_expr = _translate_loop_body_njit(self._lowered_body(), state)
         if list(hoisted) != list(self._hoisted):
@@ -977,6 +992,8 @@ class LoopEqn(Eqn):
         inner_indent = indent * 2
         lines = [
             f"def {func_name}({', '.join(arg_names)}):",
+            *[f"{indent}{name} = {name}.astype(np.int64)"
+              for name in sorted(float_gathers) if name in arg_names],
             f"{indent}out = np.empty({n_outer})",
             f"{indent}for {outer_name} in range({n_outer}):",
         ]

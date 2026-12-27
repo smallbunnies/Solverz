@@ -212,6 +212,8 @@ def _index(expr, domains, var_map):
 
 def check_sparse_read(node, bounds, outer, n_outer, var_map, shape):
     """Check all static nested subscripts before enabling a CSR traversal."""
+    if n_outer <= 0 or any(int(lo) > int(hi) for lo, hi in bounds.values()):
+        return
     env = {outer: (_ROW, 0, n_outer)}
     for name, (lo, hi) in bounds.items():
         env[name] = len(env) + 2, int(lo), int(hi) + 1
@@ -224,6 +226,87 @@ def check_sparse_read(node, bounds, outer, n_outer, var_map, shape):
         if values.size and (values.min() < 0 or values.max() >= extent):
             raise IndexError(f"LoopEqn nested sparse read {node}: index {index} "
                              f"outside axis of length {extent}")
+
+
+def _target_shape(obj):
+    """Return the indexable array shape of a Var or ParamBase, or None."""
+    from Solverz.equation.param import ParamBase
+    from Solverz.variable.ssymbol import Var
+
+    if isinstance(obj, Var):
+        arr = obj.value
+    elif isinstance(obj, ParamBase):
+        arr = obj.v
+    else:
+        return None
+    if arr is None:
+        return None
+    shape = getattr(arr, 'shape', None)
+    if shape is None:
+        shape = np.asarray(arr).shape
+    return shape if len(shape) > 0 else None
+
+
+def _index_bounds(expr, env, var_map):
+    """Return (min_val, max_val) over all reachable static index combinations."""
+    part = _index(expr, env, var_map)
+    if part is not None:
+        values = part[1]
+        if not values.size:
+            return None
+        return int(values.min()), int(values.max())
+    if isinstance(expr, sp.Add):
+        terms = {}
+        constant = 0
+        for arg in expr.args:
+            sub = _index(arg, env, var_map)
+            if sub is None:
+                return None
+            axis, values = sub
+            if not values.size:
+                return None
+            if axis == _ONE:
+                constant += int(values[0])
+            else:
+                terms[axis] = terms.get(axis, 0) + values
+        if not terms:
+            return constant, constant
+        lo = constant + sum(int(v.min()) for v in terms.values())
+        hi = constant + sum(int(v.max()) for v in terms.values())
+        return lo, hi
+    return None
+
+
+def check_nested_reads(body, outer, n_outer, var_map):
+    """Validate static indices of reachable Var/Param reads in nested reductions."""
+    if n_outer <= 0:
+        return
+    stack = [(body, {outer: (_ROW, 0, n_outer)})]
+    while stack:
+        node, env = stack.pop()
+        if isinstance(node, Reduce):
+            dummy, lo, hi = node.limit
+            if dummy.name in env:
+                raise NotImplementedError(
+                    f"LoopEqn Sum requires distinct active index names, got {dummy}")
+            if int(lo) > int(hi):
+                continue
+            axis = len(env) + 2
+            stack.append((node.body, {**env, dummy.name: (axis, int(lo), int(hi) + 1)}))
+            continue
+        if isinstance(node, sp.Indexed):
+            obj = var_map.get(node.base.name)
+            shape = _target_shape(obj)
+            if shape is not None and len(node.indices) == len(shape):
+                for index, extent in zip(node.indices, shape):
+                    bounds = _index_bounds(index, env, var_map)
+                    if bounds is not None and (bounds[0] < 0 or bounds[1] >= extent):
+                        raise IndexError(
+                            f"LoopEqn nested read {node}: index {index} "
+                            f"outside axis of length {extent}")
+            stack.extend((ix, env) for ix in node.indices)
+            continue
+        stack.extend((arg, env) for arg in node.args)
 
 
 def _shifted_delta(expr, env, var_map, n_diff):

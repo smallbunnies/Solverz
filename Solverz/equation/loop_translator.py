@@ -7,7 +7,12 @@ import numpy as np
 import sympy as sp
 from sympy.functions.special.tensor_functions import KroneckerDelta
 
-from Solverz.equation.reduce import Reduce, lower_reductions, zero_preserving_arg
+from Solverz.equation.reduce import (
+    Reduce,
+    _as_int_gather,
+    lower_reductions,
+    zero_preserving_arg,
+)
 
 
 # Numba compiles a global NumPy array into a function as a constant only when
@@ -134,7 +139,7 @@ def _emit_merged_sum(body, limit, reads, state, acc_name, acc_idx):
     for k, node in enumerate(reads):
         prefix = f"_sz_merge_{acc_idx}_{k}"
         csr = f"_sz_csr_{node.base.name}"
-        row = _translate_loop_body_njit(node.indices[0], state)
+        row = _translate_index_njit(node.indices[0], state)
         pos, end, col = prefix + "_p", prefix + "_end", prefix + "_col"
         lines.append(f"{pos} = {csr}_indptr[{row}]")
         lines.append(f"{end} = {csr}_indptr[{row} + 1]")
@@ -187,6 +192,38 @@ def _csr_point_args(base_name: str, walker_args) -> List[str]:
     """
     return [f'_sz_csr_{base_name}_{part}' for part in ('data', 'indices', 'indptr')
             if f'_sz_csr_{base_name}_{part}' in walker_args]
+
+
+def _is_integral_float_gather(expr, state) -> bool:
+    """True when expr reads a 1-D floating Param whose entries are exact integers."""
+    from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+    var_map = state.get('var_map')
+    if var_map is None or not isinstance(expr, sp.Indexed) or len(expr.indices) != 1:
+        return False
+    name = expr.base.name
+    cache = state.setdefault('_float_gather_cache', {})
+    if name in cache:
+        return cache[name]
+    obj = var_map.get(name)
+    result = False
+    if (isinstance(obj, ParamBase) and not isinstance(obj, TimeSeriesParam)
+            and not obj.triggerable and obj.dim == 1 and obj.v is not None):
+        arr = np.asarray(obj.v)
+        result = bool(np.issubdtype(arr.dtype, np.floating)
+                      and _as_int_gather(arr) is not None)
+    cache[name] = result
+    return result
+
+
+def _translate_index_njit(expr, state) -> str:
+    """Translate an array-subscript expression, casting integral-float gathers to int."""
+    prev = state.get('in_index', False)
+    state['in_index'] = True
+    try:
+        return _translate_loop_body_njit(expr, state)
+    finally:
+        state['in_index'] = prev
 
 
 def _translate_loop_body_njit(expr, state) -> str:
@@ -291,7 +328,7 @@ def _translate_loop_body_njit(expr, state) -> str:
         else:
             row_code = row_name
             state['prelude'].append(
-                f"{row_name} = {_translate_loop_body_njit(row_expr, state)}"
+                f"{row_name} = {_translate_index_njit(row_expr, state)}"
             )
             state['prelude'].append(f"{acc_name} = 0.0")
         state['prelude'].append(
@@ -338,8 +375,8 @@ def _translate_loop_body_njit(expr, state) -> str:
             other_code = " * ".join(other_parts)
             conds = []
             for d in delta_factors:
-                ac = _translate_loop_body_njit(d.args[0], state)
-                bc = _translate_loop_body_njit(d.args[1], state)
+                ac = _translate_index_njit(d.args[0], state)
+                bc = _translate_index_njit(d.args[1], state)
                 conds.append(f"{ac} == {bc}")
             cond_code = " and ".join(conds)
             if guarded:
@@ -377,8 +414,8 @@ def _translate_loop_body_njit(expr, state) -> str:
         # index that numpy refuses. Downstream arithmetic with the
         # float bodies of ``sp.Sum`` / ``sp.Mul`` still promotes to
         # float as needed via Python's own int→float coercion.
-        a_code = _translate_loop_body_njit(expr.args[0], state)
-        b_code = _translate_loop_body_njit(expr.args[1], state)
+        a_code = _translate_index_njit(expr.args[0], state)
+        b_code = _translate_index_njit(expr.args[1], state)
         return f"(1 if {a_code} == {b_code} else 0)"
     if isinstance(expr, sp.Indexed):
         base_name = expr.base.name
@@ -404,9 +441,9 @@ def _translate_loop_body_njit(expr, state) -> str:
             if (isinstance(sol_obj, ParamBase)
                     and getattr(sol_obj, 'sparse', False)
                     and sol_obj.dim == 2):
-                row_code = _translate_loop_body_njit(
+                row_code = _translate_index_njit(
                     expr.indices[0], state)
-                col_code = _translate_loop_body_njit(
+                col_code = _translate_index_njit(
                     expr.indices[1], state)
                 if 'sparse_point_helpers' not in state and state.get('bound_indices'):
                     # In Sum_k Sum_j A[i,j]*B[j,k], row j is unavailable
@@ -441,9 +478,16 @@ def _translate_loop_body_njit(expr, state) -> str:
                     base_name, state.get('walker_args', ()))
                 return (f"_sz_csr_{base_name}_point("
                         f"{', '.join(call_args)})")
-        index_strs = [_translate_loop_body_njit(idx, state)
+        index_strs = [_translate_index_njit(idx, state)
                       for idx in expr.indices]
-        return f"{base_name}[{', '.join(index_strs)}]"
+        code = f"{base_name}[{', '.join(index_strs)}]"
+        if state.get('in_index') and _is_integral_float_gather(expr, state):
+            gathers = state.get('float_gathers')
+            if gathers is not None:
+                gathers.add(base_name)
+            else:
+                return f"int({code})"
+        return code
     if isinstance(expr, sp.Idx):
         return expr.name
     if isinstance(expr, sp.Symbol):
@@ -485,7 +529,7 @@ def _translate_loop_body_njit(expr, state) -> str:
                     and isinstance(arg, sp.Indexed) and len(arg.indices) == 1):
                 vector = hoist(mapped, arg.base.name)
                 if vector is not None:
-                    index_code = _translate_loop_body_njit(arg.indices[0], state)
+                    index_code = _translate_index_njit(arg.indices[0], state)
                     return f"{vector}[{index_code}]"
             args_code = [_translate_loop_body_njit(a, state)
                          for a in expr.args]

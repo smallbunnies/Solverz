@@ -302,10 +302,12 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                 r, c = r[keep], c[keep]
                 param_entries[idx_node] = r, c
             elif kinds == {'indirect_outer', 'diff'}:
-                # Indirect outer: the row axis is an index expression
-                # over the outer index, already resolved to concrete
-                # rows. Look up the Param's stored columns for each
-                # ``row = row_map[i]`` and emit ``(i, col)``.
+                # Indirect outer: one axis is a resolved index expression over
+                # the outer loop and the other is the diff index. For
+                # ``Param[row_map[i], k]`` (``swapped=False``) slice rows of
+                # ``val``; for ``Param[k, col_map[i]]`` (``swapped=True``)
+                # slice columns of ``val`` (CSC). In both cases the Jacobian
+                # coordinates are ``(row = i, col = k)``.
                 if kind0 == 'indirect_outer':
                     row_map_ref = map0
                     swapped = False
@@ -314,33 +316,29 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                     swapped = True
                 row_map = _map_values(row_map_ref)
                 val = sol.v
-                n_src_rows = int(val.shape[0])
+                n_src_axis = int(val.shape[1] if swapped else val.shape[0])
                 if (row_map.size
                         and (int(row_map.min()) < 0
-                             or int(row_map.max()) >= n_src_rows)):
-                    # Row map addresses outside the Param — cannot
+                             or int(row_map.max()) >= n_src_axis)):
+                    # Index map addresses outside the Param — cannot
                     # derive a pattern; leave the term unclassified so
                     # the conservative dense path takes over.
                     continue
                 if hasattr(val, 'tocsr'):
-                    csr = val.tocsr()
-                    r, pos = _csr_row_entries(csr.indptr, row_map)
-                    c = csr.indices[pos].astype(np.int64)
+                    mat = val.tocsc() if swapped else val.tocsr()
+                    r, pos = _csr_row_entries(mat.indptr, row_map)
+                    c = mat.indices[pos].astype(np.int64)
                 else:
-                    # Dense 2-D Param: every column of each selected
-                    # row is a candidate structural nonzero. This is
-                    # still better than the full ``n_outer * n_diff``
-                    # dense fallback because we only include the
-                    # subset rows the outer index actually visits.
+                    # Dense 2-D Param: every diff-axis entry of each
+                    # selected outer slice is a candidate structural nonzero.
                     arr = np.asarray(val)
-                    n_cols_v = arr.shape[1]
-                    rows_i = np.repeat(
-                        np.arange(len(row_map), dtype=np.int64), n_cols_v)
-                    cols_i = np.tile(
-                        np.arange(n_cols_v, dtype=np.int64), len(row_map))
-                    r, c = rows_i, cols_i
-                if swapped:
-                    r, c = c, r
+                    n_diff_axis = arr.shape[0] if swapped else arr.shape[1]
+                    r = np.repeat(
+                        np.arange(len(row_map), dtype=np.int64), n_diff_axis)
+                    c = np.tile(
+                        np.arange(n_diff_axis, dtype=np.int64), len(row_map))
+                keep = (r < n_outer) & (c < n_diff)
+                r, c = r[keep], c[keep]
                 param_entries[idx_node] = r, c
             else:
                 continue
@@ -644,7 +642,12 @@ def build_loop_jac_kernel_source(func_name: str,
         transcendental function of a Var entry is evaluated once per entry
         and not once per use (issue #183).
     """
-    from Solverz.equation.loop_translator import _csr_point_args, _hoisting, _translate_loop_body_njit
+    from Solverz.equation.loop_translator import (
+        _csr_point_args,
+        _hoisting,
+        _translate_index_njit,
+        _translate_loop_body_njit,
+    )
 
     outer_name = _name_of(outer_idx)
     diff_name = _name_of(diff_idx)
@@ -658,23 +661,30 @@ def build_loop_jac_kernel_source(func_name: str,
     point_positions: List[np.ndarray] = []
     point_codes: Dict[Tuple[str, str, str], object] = {}
     hoisted: Dict[str, Tuple[str, str]] = {}
+    float_gathers: set = set()
     hoist = _hoisting(var_map, hoisted)
     index_values = None
     if row_arr is not None and col_arr is not None and csr_arrays is not None:
         # An index expression of the body is evaluated at every position
         # against the outer and the diff index there and against the
         # integer Params, which determine the pattern as the body does.
-        from Solverz.equation.param import ParamBase
+        from Solverz.equation.param import ParamBase, TimeSeriesParam
+        from Solverz.equation.reduce import _as_int_gather
         index_values = {outer_name: np.asarray(row_arr, dtype=np.int64),
                         diff_name: np.asarray(col_arr, dtype=np.int64)}
         for nm, obj in var_map.items():
             if (isinstance(obj, ParamBase)
+                    and not isinstance(obj, TimeSeriesParam)
                     and not getattr(obj, 'triggerable', False)
                     and not getattr(obj, 'sparse', False)
                     and obj.v is not None):
                 value = np.asarray(obj.v)
                 if np.issubdtype(value.dtype, np.integer):
                     index_values.setdefault(nm, value)
+                elif obj.dim == 1:
+                    int_val = _as_int_gather(value)
+                    if int_val is not None:
+                        index_values.setdefault(nm, int_val)
 
     def _point_position(base_name, row_code, col_code):
         key = (base_name, row_code, col_code)
@@ -710,6 +720,7 @@ def build_loop_jac_kernel_source(func_name: str,
             'point_position': _point_position if index_values is not None else None,
             'hoist': hoist,
             'walker_args': frozenset(walker_names),
+            'float_gathers': float_gathers,
         }
 
     # Try to decompose the canonical Add into per-δ branches so the
@@ -737,8 +748,8 @@ def build_loop_jac_kernel_source(func_name: str,
                 st = _make_state()
                 conds = []
                 for d in deltas:
-                    ac = _translate_loop_body_njit(d.args[0], st)
-                    bc = _translate_loop_body_njit(d.args[1], st)
+                    ac = _translate_index_njit(d.args[0], st)
+                    bc = _translate_index_njit(d.args[1], st)
                     conds.append(f"{ac} == {bc}")
                 cond_key = " and ".join(sorted(conds))
                 val_expr = sp.Mul(*others) if len(others) > 1 else others[0]
@@ -773,6 +784,8 @@ def build_loop_jac_kernel_source(func_name: str,
                 + [f'_sz_pos_{n}' for n in range(len(point_positions))] + list(hoisted))
     lines = [
         f"def {func_name}({', '.join(arg_list)}):",
+        *[f"{indent}{name} = {name}.astype(np.int64)"
+          for name in sorted(float_gathers) if name in symbols_list],
         f"{indent}data = np.empty({nnz})",
         f"{indent}for _sz_idx in range({nnz}):",
         f"{body_indent}{outer_name} = {row_arr_param}[_sz_idx]",

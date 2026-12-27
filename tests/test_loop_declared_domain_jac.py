@@ -120,7 +120,7 @@ def test_polar_power_and_jacobian_with_different_patterns(tmp_path):
 def test_param_support_stride_avoids_aliasing_for_rows_ge_n_outer():
     """Intersecting multiple sparse factors with rows >= n_outer must not alias."""
     import sympy as sp
-    from Solverz.equation.loop_jac_kernel import _param_support, compute_loop_jac_sparsity
+    from Solverz.equation.loop_jac_kernel import _param_support
 
     i, k = Idx('i', 3), Idx('k')
     row_map = sp.IndexedBase('row_map')
@@ -161,26 +161,109 @@ def test_param_support_stride_avoids_aliasing_for_rows_ge_n_outer():
     assert res_empty[0][0].size == 0
     assert res_empty[0][1].size == 0
 
-    # End-to-end through compute_loop_jac_sparsity with transposed indirect_outer
-    # sparse Params (swapped=True) where rows.max() == 5 >= n_outer == 3.
-    g_mat = csc_array(([1.0, 2.0], ([1, 0], [2, 5])), shape=(4, 6))
-    b_mat = csc_array(([3.0, 4.0], ([0, 2], [5, 4])), shape=(4, 6))
+
+def test_transposed_indirect_outer_sparsity_and_jacobian(tmp_path):
+    """Transposed indirect_outer terms ``G[k, q[i]]`` slice columns ``q[i]`` and emit ``(i, k)``."""
+    import sympy as sp
+    from Solverz.equation.loop_jac_kernel import compute_loop_jac_sparsity
+
+    i, k = Idx('i', 3), Idx('k')
+    q_sym = sp.IndexedBase('q')
+    g_node = sp.IndexedBase('G')[k, q_sym[i]]
+    b_node = sp.IndexedBase('B')[k, q_sym[i]]
+    term = g_node * b_node
+
+    # Sparse (6, 4) matrices: q selects columns [0, 1, 2], k ranges over rows [0..5].
+    # Entry (5, 0) in both G and B maps to Jacobian coordinate (row=0, col=5).
+    q_vals = np.array([0, 1, 2], dtype=np.int64)
+    g_mat = csc_array(([1.5, 2.0], ([2, 5], [1, 0])), shape=(6, 4))
+    b_mat = csc_array(([3.0, 4.0], ([5, 4], [0, 2])), shape=(6, 4))
     var_map = {
-        'row_map': Param('row_map', [0, 1, 2], dtype=int),
+        'q': Param('q', q_vals, dtype=int),
         'G': Param('G', g_mat, dim=2, sparse=True),
         'B': Param('B', b_mat, dim=2, sparse=True),
     }
     r, c = compute_loop_jac_sparsity(term, i, k, var_map, n_outer=3, n_diff=6)
-    np.testing.assert_array_equal(r, np.array([5], dtype=np.int64))
-    np.testing.assert_array_equal(c, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(r, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(c, np.array([5], dtype=np.int64))
 
-    # Disjoint transposed indirect_outer Params must return empty support, not alias (2, 1).
-    g_only = csc_array(([1.0], ([1], [2])), shape=(4, 6))
-    b_only = csc_array(([3.0], ([0], [5])), shape=(4, 6))
-    var_map_disjoint = {
-        'row_map': Param('row_map', [0, 1, 2], dtype=int),
-        'G': Param('G', g_only, dim=2, sparse=True),
-        'B': Param('B', b_only, dim=2, sparse=True),
-    }
-    r0, c0 = compute_loop_jac_sparsity(term, i, k, var_map_disjoint, n_outer=3, n_diff=6)
+    # Evaluate the LoopEqnDiff kernel directly and compare against the exact matrix.
+    x_var = Var('x', np.arange(1.0, 7.0))
+    ed = LoopEqnDiff(
+        name='Diff swapped w.r.t. x',
+        diff_var=x_var.symbol,
+        canonical=term,
+        outer_idx=i,
+        diff_idx=k,
+        n_outer=3,
+        n_diff=6,
+        var_map=var_map,
+    )
+    data = ed.NUM_EQN(q_vals)
+    jac = csc_array((data, (ed._sparsity_row, ed._sparsity_col)), shape=(3, 6))
+    expected = (g_mat.toarray() * b_mat.toarray())[:, q_vals].T
+    np.testing.assert_allclose(jac.toarray(), expected, atol=1e-14)
+    assert ed._nnz == 1
+
+    # Disjoint entries at (2, 1) and (5, 0) yield empty support.
+    g_only = csc_array(([1.5], ([2], [1])), shape=(6, 4))
+    b_only = csc_array(([3.0], ([5], [0])), shape=(6, 4))
+    r0, c0 = compute_loop_jac_sparsity(
+        term, i, k,
+        {'q': Param('q', q_vals, dtype=int),
+         'G': Param('G', g_only, dim=2, sparse=True),
+         'B': Param('B', b_only, dim=2, sparse=True)},
+        n_outer=3, n_diff=6,
+    )
     assert r0.size == 0 and c0.size == 0
+
+    # Entry at (0, 5) in (4, 6) matrices: unselected when q=[0, 1, 2], maps to
+    # (row=0, col=0) when q=[5, 1, 2].
+    g_wide = csc_array(([2.0], ([0], [5])), shape=(4, 6))
+    b_wide = csc_array(([3.0], ([0], [5])), shape=(4, 6))
+    r_none, c_none = compute_loop_jac_sparsity(
+        term, i, k,
+        {'q': Param('q', [0, 1, 2], dtype=int),
+         'G': Param('G', g_wide, dim=2, sparse=True),
+         'B': Param('B', b_wide, dim=2, sparse=True)},
+        n_outer=3, n_diff=4,
+    )
+    assert r_none.size == 0 and c_none.size == 0
+    r_hit, c_hit = compute_loop_jac_sparsity(
+        term, i, k,
+        {'q': Param('q', [5, 1, 2], dtype=int),
+         'G': Param('G', g_wide, dim=2, sparse=True),
+         'B': Param('B', b_wide, dim=2, sparse=True)},
+        n_outer=3, n_diff=4,
+    )
+    np.testing.assert_array_equal(r_hit, np.array([0], dtype=np.int64))
+    np.testing.assert_array_equal(c_hit, np.array([0], dtype=np.int64))
+
+    # End-to-end LoopEqn with dense transposed indirect-outer product verified
+    # against analytic Jacobian and central finite differences under jit=True.
+    m = Model()
+    x0 = np.array([0.2, -0.3, 0.5, -0.1, 0.4, 0.7])
+    g_dense = g_mat.toarray()
+    b_dense = b_mat.toarray()
+    m.x = Var('x', x0)
+    m.q = Param('q', [3, 0, 1], dtype=int)
+    m.G = Param('G', g_dense, dim=2, sparse=False)
+    m.B = Param('B', b_dense, dim=2, sparse=False)
+    ii, jj = Idx('i', 3), Idx('j', 6)
+    m.f = LoopEqn('f', outer_index=ii,
+                  body=Sum(m.G[jj, m.q[ii]] * m.B[jj, m.q[ii]] * sin(m.x[jj]), jj),
+                  model=m)
+    eqs, y = m.create_instance()
+    num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=True)
+    f_ref = (g_dense * b_dense)[:, m.q.v].T @ np.sin(x0)
+    j_ref = (g_dense * b_dense)[:, m.q.v].T * np.cos(x0)[None, :]
+    np.testing.assert_allclose(num.F(x0, num.p), f_ref, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j_ref, atol=1e-14)
+    eps = 1e-7
+    j_fd = np.zeros_like(j_ref)
+    for col in range(x0.size):
+        xp, xm = x0.copy(), x0.copy()
+        xp[col] += eps
+        xm[col] -= eps
+        j_fd[:, col] = (num.F(xp, num.p) - num.F(xm, num.p)) / (2 * eps)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j_fd, atol=1e-8)

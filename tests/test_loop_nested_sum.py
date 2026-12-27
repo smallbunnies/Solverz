@@ -241,16 +241,15 @@ def test_gather_offset_bounds_rejected_in_sparse_read_and_reduction_sparsity(off
                 body=Sum(Sum(m.A[m.order[k + offset], j] * m.x[j], j), k),
                 model=m)
 
-    # Jacobian generation / reduction_sparsity on a gathered Var must also
-    # reject out-of-bounds gather offsets rather than wrapping to order[-1].
+    # LoopEqn construction on a gathered Var must also reject out-of-bounds
+    # gather offsets before either residual or Jacobian evaluation can wrap.
     m_var = Model()
     m_var.x = Var("x", np.arange(3.))
     m_var.order = Param("order", [2, 0, 1], dtype=int)
-    m_var.f = LoopEqn("f_var", outer_index=i,
-                      body=Sum(Sum(m_var.x[m_var.order[k + offset]], j), k),
-                      model=m_var)
     with pytest.raises(IndexError, match="outside axis"):
-        m_var.create_instance()
+        LoopEqn("f_var", outer_index=i,
+                body=Sum(Sum(m_var.x[m_var.order[k + offset]], j), k),
+                model=m_var)
 
     # Direct reduction_sparsity call on both a gathered delta and a negative
     # sparse matrix index must raise IndexError instead of wrapping.
@@ -265,6 +264,34 @@ def test_gather_offset_bounds_rejected_in_sparse_read_and_reduction_sparsity(off
         bad_sparse = sp.Sum(A_b[k + offset, dk], (k, 0, 2))
         with pytest.raises(IndexError, match="outside pattern shape"):
             list(reduction_sparsity(bad_sparse, i, dk, var_map, 3, 3))
+
+
+@pytest.mark.parametrize("bad_order", [[2, 0, -1], [2, 0, 3]])
+def test_nested_var_and_param_gather_target_bounds_rejected(bad_order):
+    """Gathered indices that land outside target Var/Param bounds must fail at build time."""
+    m = Model()
+    m.x = Var("x", np.array([1., 2., 3.]))
+    m.a = Param("a", np.array([10., 20., 30.]))
+    m.order = Param("order", bad_order, dtype=int)
+    i, j, k = Idx("i", 3), Idx("j", 3), Idx("k", 3)
+
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_var", outer_index=i,
+                body=Sum(Sum(m.x[m.order[k]], j), k), model=m)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_param", outer_index=i,
+                body=Sum(Sum(m.x[i] + m.a[m.order[k]], j), k), model=m)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_affine", outer_index=i,
+                body=Sum(Sum(m.x[m.order[k] + i], j), k), model=m)
+
+
+def test_nested_direct_negative_var_index_rejected():
+    m = Model()
+    m.x = Var("x", np.array([1., 2., 3.]))
+    i, j, k = Idx("i", 3), Idx("j", 2), Idx("k", 3)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_neg", outer_index=i, body=Sum(Sum(m.x[k - 1], j), k), model=m)
 
 
 def test_gather_valid_shifted_and_empty_domains_remain_accepted():
@@ -284,6 +311,48 @@ def test_gather_valid_shifted_and_empty_domains_remain_accepted():
                         model=m)
     eqs, y = m.create_instance()
     np.testing.assert_allclose(eqs.g(y), np.r_[np.full(3, 6.), np.zeros(3)])
+
+
+def test_empty_nested_scope_skips_unreachable_oob_reads(tmp_path):
+    """Empty inner/outer scopes must skip unreachable out-of-range gathers."""
+    from Solverz.equation.reduce import check_sparse_read
+
+    m = Model()
+    m.x = Var("x", np.array([1., 2., 3.]))
+    m.order = Param("order", [2, 0, 1], dtype=int)
+    m.order_neg = Param("order_neg", [2, 0, -1], dtype=int)
+    m.A = Param("A", csc_array(np.eye(3)), dim=2, sparse=True)
+    i, j, k = Idx("i", 3), Idx("j"), Idx("k", 3)
+
+    # Empty inner sum (j, 0, -1) makes all inner reads unreachable.
+    m.f_var = LoopEqn("f_var", outer_index=i,
+                      body=Sum(Sum(m.x[m.order[k - 1]], (j, 0, -1)), k), model=m)
+    m.f_neg = LoopEqn("f_neg", outer_index=i,
+                      body=Sum(Sum(m.x[m.order_neg[k]], (j, 0, -1)), k), model=m)
+    m.f_sp = LoopEqn("f_sp", outer_index=i,
+                     body=Sum(Sum(m.A[m.order[k - 1], j] * m.x[j], (j, 0, -1)), k),
+                     model=m)
+    eqs, y = m.create_instance()
+    np.testing.assert_array_equal(eqs.g(y), np.zeros(9))
+
+    num = made_numerical(eqs, y, backend="module", directory=str(tmp_path), jit=True)
+    np.testing.assert_array_equal(num.F(y.array, num.p), np.zeros(9))
+    jac = num.J(y.array, num.p)
+    assert jac.shape == (9, 3)
+    assert jac.nnz == 0
+
+    # Direct check_sparse_read skips empty bounds and n_outer == 0.
+    A_b, order_b = sp.IndexedBase("A"), sp.IndexedBase("order")
+    check_sparse_read(A_b[order_b[k - 1], j], {"j": (0, -1), "k": (0, 2)},
+                      "i", 3, {"order": m.order, "A": m.A}, (3, 3))
+    check_sparse_read(A_b[order_b[k - 1], j], {"j": (0, 2), "k": (0, 2)},
+                      "i", 0, {"order": m.order, "A": m.A}, (3, 3))
+
+    # A reachable out-of-bounds read outside the empty inner sum is still rejected.
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_sibling", outer_index=i,
+                body=Sum(m.x[m.order[k - 1]] + Sum(m.x[i], (j, 0, -1)), k),
+                model=m)
 
 
 def test_gather_integral_float_accepted_and_non_integral_rejected():
@@ -333,6 +402,53 @@ def test_gather_integral_float_accepted_and_non_integral_rejected():
         with pytest.raises(NotImplementedError, match="static axis map"):
             check_sparse_read(A_b[order_b[k], j], {"j": (0, 2), "k": (0, 2)},
                               "i", 3, {"order": bad, "A": A}, (3, 3))
+
+
+@pytest.mark.parametrize("case", ["nested_var", "nested_sparse", "merged_sparse", "composed"])
+def test_integral_float_gather_runtime_and_jit(case, tmp_path):
+    """Exact integral float gather Params execute cleanly in eqs.g and jit=True modules."""
+    x0 = np.array([1.2, -0.5, 2.4])
+    order = np.array([2, 0, 1], dtype=int)
+    p2 = np.array([1, 2, 0], dtype=int)
+    g = np.array([[2., 0., -1.], [0., 3., 0.], [1., 0., 4.]])
+    b = np.array([[0., 1., 0.], [-2., 0., 5.], [0., 2., 0.]])
+
+    m = Model()
+    m.x = Var("x", x0)
+    m.order = Param("order", order.astype(float))  # float64 exact integers
+    i, j, k = Idx("i", 3), Idx("j", 3), Idx("k", 2)
+    if case == "nested_var":
+        m.f = LoopEqn("f", outer_index=i,
+                      body=Sum(Sum(m.x[m.order[k]], j), k), model=m)
+        jac_ref = np.tile(np.array([3., 0., 3.]), (3, 1))
+    elif case == "nested_sparse":
+        m.A = Param("A", csc_array(g), dim=2, sparse=True)
+        m.f = LoopEqn("f", outer_index=i,
+                      body=Sum(Sum(m.A[m.order[k], j] * m.x[j], j), k), model=m)
+        jac_ref = np.tile(g[order[:2]].sum(axis=0), (3, 1))
+    elif case == "merged_sparse":
+        m.G = Param("G", csc_array(g), dim=2, sparse=True)
+        m.B = Param("B", csc_array(b), dim=2, sparse=True)
+        m.f = LoopEqn("f", outer_index=i,
+                      body=Sum((m.G[m.order[i], j] + m.B[m.order[i], j]) * m.x[j], j),
+                      model=m)
+        jac_ref = (g + b)[order]
+    else:
+        m.p2 = Param("p2", p2.astype(float))
+        m.f = LoopEqn("f", outer_index=i,
+                      body=Sum(Sum(m.x[m.p2[m.order[k]]], j), k), model=m)
+        row = np.zeros(3)
+        for kk in range(2):
+            row[p2[order[kk]]] += 3.0
+        jac_ref = np.tile(row, (3, 1))
+
+    f_ref = jac_ref @ x0
+    eqs, y = m.create_instance()
+    np.testing.assert_allclose(eqs.g(y), f_ref, atol=1e-14)
+    num = made_numerical(eqs, y, backend="module", directory=str(tmp_path), jit=True)
+    for x in (x0, np.array([-0.3, 1.7, 0.8])):
+        np.testing.assert_allclose(num.F(x, num.p), jac_ref @ x, atol=1e-14)
+        np.testing.assert_allclose(num.J(x, num.p).toarray(), jac_ref, atol=1e-14)
 
 
 @pytest.mark.parametrize("case", ["linear", "nonlinear", "sparse"])
