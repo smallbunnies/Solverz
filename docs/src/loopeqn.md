@@ -135,6 +135,23 @@ instead of a dense `for j in range(n)` loop. You don't have to do
 anything special — the per-row loop iterates only the non-zeros of
 row `i`, which matters a lot for admittance-matrix-sized problems.
 
+### Nested sums
+
+Each bounded index contributes its entire range, even if the summand
+does not depend on that index. For example, with `a = [1, 2, 3]`,
+
+```python
+j, k = Idx("j", 3), Idx("k", 2)
+offset = Sum(Sum(m.a[j], j), k)  # (1 + 2 + 3) twice, giving 12
+weighted = Sum(m.x[k] * Sum(m.a[j] * m.x[j], j), k)
+```
+
+Both forms generate nested loops. Give active indices distinct names and
+use static integer bounds. A sparse matrix still requires the equation
+row (or its row map) and a sum over its full column range. When a
+derivative retains nested sums, the entry kernel conservatively reserves
+a dense Jacobian block, which can be expensive for large systems.
+
 ## 4. Worked example — polar power-flow P/Q balance
 
 The Solverz Cookbook at

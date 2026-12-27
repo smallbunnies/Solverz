@@ -10,6 +10,7 @@ from sympy.functions.special.tensor_functions import KroneckerDelta
 
 from Solverz.equation.loop_jac_canon import _index_matches, _name_of, _references_index
 from Solverz.equation.loop_jac_classify import resolve_outer_index_values
+from Solverz.equation.loop_translator import _has_nested_sum
 
 
 def _probe_kron_entries(expr: sp.Expr,
@@ -193,6 +194,11 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
         terms.extend(sp.Add.make_args(term))
 
     for term in terms:
+        # A delta inside an inner Sum need not constrain other terms in
+        # its enclosing reduction. Never infer support from just that delta.
+        if _has_nested_sum(term):
+            has_dense_fallback = True
+            break
         factors = list(term.args) if isinstance(term, sp.Mul) else [term]
 
         # Look for a top-level KroneckerDelta factor whose two

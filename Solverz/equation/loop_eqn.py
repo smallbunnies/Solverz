@@ -19,6 +19,7 @@ from Solverz.equation.index_set import (
 )
 from Solverz.equation.loop_translator import (
     _csr_point_args,
+    _has_nested_sum,
     _hoisting,
     _translate_loop_body_njit,
     expand_trig_differences,
@@ -707,80 +708,43 @@ class LoopEqn(Eqn):
         outer_name = self.outer_index.name
         walkers: Dict[str, Dict[str, np.ndarray]] = {}
 
-        # First pass: collect walker assignments from each Sum body.
-        # A walker access is either
-        #   1. direct:   M[outer_index, dummy]     — row == outer
-        #   2. indirect: M[P[outer_index], dummy]  — row == P[outer]
-        # where P is a 1-D int Param mapping the LoopEqn's outer
-        # position onto a "real" row of M. Case 2 shows up when the
-        # LoopEqn only iterates a subset of buses (e.g. PV+PQ in a
-        # polar power flow) but still needs to walk the full
-        # connectivity of the admittance matrix M.
+        # Match a coefficient to the enclosing limit that binds its column.
+        # Looking at the first limit, or only the nearest Sum, loses scope
+        # for G[i,j] and B[i,k] in a nested reduction.
         seen_in_sum: Dict[str, Dict] = {}
-        for sum_node in self.body.atoms(sp.Sum):
-            dummy, lo, hi = sum_node.args[1]
-            dummy_name = dummy.name
-            inner = sum_node.args[0]
-
-            sum_sparse_refs: Dict[str, sp.Expr] = {}
-            for idx_node in inner.atoms(sp.Indexed):
-                base = idx_node.base.name
-                if base not in sparse_names:
-                    continue
-                indices = idx_node.indices
-                if len(indices) != 2:
+        stack = [(self.body, {})]
+        while stack:
+            node, bounds = stack.pop()
+            if isinstance(node, sp.Sum):
+                inner = bounds.copy()
+                for dummy, lo, hi in reversed(node.limits):
+                    inner[dummy.name] = (lo, hi)
+                stack.append((node.function, inner))
+                continue
+            if isinstance(node, sp.Indexed) and node.base.name in sparse_names:
+                base = node.base.name
+                if len(node.indices) != 2:
                     raise NotImplementedError(
-                        f"LoopEqn {self.name!r}: sparse 2-D Param "
-                        f"{base!r} accessed with {len(indices)} "
-                        f"indices — expected exactly 2"
-                    )
-                row_idx = indices[0]
-                col_idx = indices[1]
-                if str(col_idx) != dummy_name:
+                        f"LoopEqn {self.name!r}: sparse 2-D Param {base!r} "
+                        "requires exactly two indices")
+                row_idx, col_idx = node.indices
+                if str(col_idx) not in bounds:
                     raise NotImplementedError(
-                        f"LoopEqn {self.name!r}: sparse 2-D Param "
-                        f"{base!r} column index inside the ``Sum`` over "
-                        f"{dummy_name!r} must be the sum dummy itself, "
-                        f"got {col_idx}. Non-walker access to sparse "
-                        f"2-D Params is not yet supported."
-                    )
-                row_expr = self._classify_walker_row(
-                    base, row_idx, outer_name)
-                sum_sparse_refs[base] = row_expr
-
-            for walker_name, row_expr in sum_sparse_refs.items():
-                param_obj = self.var_map[walker_name]
+                        f"LoopEqn {self.name!r}: sparse 2-D Param {base!r} "
+                        f"column {col_idx} must be bound by an enclosing Sum "
+                        "over its full column range.")
+                row_expr = self._classify_walker_row(base, row_idx, outer_name)
+                lo, hi = bounds[str(col_idx)]
+                param_obj = self.var_map[base]
                 n_cols = param_obj.v.shape[1]
-                if int(lo) != 0 or int(hi) != n_cols - 1:
+                if lo != 0 or hi != n_cols - 1:
                     raise NotImplementedError(
-                        f"LoopEqn {self.name!r}: ``Sum`` over {dummy_name!r} "
-                        f"with range ({int(lo)}, {int(hi)}) does not span "
-                        f"the full column extent ({n_cols}) of sparse "
-                        f"walker {walker_name!r}. Partial-column sparse "
-                        f"walkers are not yet supported."
-                    )
-                seen_in_sum[walker_name] = {
-                    'param': param_obj,
-                    'row_expr': row_expr,
-                }
-
-        # Second pass: every sparse 2-D Param referenced at all in the
-        # body must appear only through the Sum walker pattern. Catch
-        # bare/outer-Sum accesses here.
-        referenced = set()
-        for idx_node in self.body.atoms(sp.Indexed):
-            if idx_node.base.name in sparse_names:
-                referenced.add(idx_node.base.name)
-        missing = referenced - set(seen_in_sum.keys())
-        if missing:
-            raise NotImplementedError(
-                f"LoopEqn {self.name!r}: sparse 2-D Params "
-                f"{sorted(missing)} are referenced outside a "
-                f"``Sum(..., (dummy, 0, n-1))`` walker, or with a "
-                f"non-matching access pattern. Every sparse 2-D "
-                f"Param must appear only as the walker of a ``Sum`` "
-                f"over its full column range."
-            )
+                        f"LoopEqn {self.name!r}: Sum over {col_idx} with range "
+                        f"({lo}, {hi}) does not span the full column extent "
+                        f"({n_cols}) of sparse walker {base!r}. "
+                        "Partial-column sparse walkers are not yet supported.")
+                seen_in_sum[base] = {'param': param_obj, 'row_expr': row_expr}
+            stack.extend((arg, bounds) for arg in node.args)
 
         # Materialise CSR arrays.
         for walker_name, info in seen_in_sum.items():
@@ -972,12 +936,8 @@ class LoopEqn(Eqn):
         :meth:`walker_arg_names`, and to the module-level global for
         the rest.
 
-        Raises ``NotImplementedError`` for nested ``Sum``s — the inner
-        Sum's accumulator would need to reset on each iteration of the
-        outer Sum's dummy, which the linear prelude approach does not
-        express. SolMuseum's network modules don't (currently) need
-        nested Sums; if a real use case appears, the right answer is
-        to emit explicit nested ``for`` loops.
+        Each nested Sum initializes its own accumulator at the point
+        of use, including when SymPy combines several limits in one node.
         """
         walker_args = self.walker_arg_names()
         outer_name = self.outer_index.name
@@ -1075,10 +1035,14 @@ class LoopEqn(Eqn):
                 continue
 
             n_diff = sol_obj.value.shape[0]
+            # Single-limit delta collapse and classification assume one
+            # active dummy. Retain nested deltas in their original scopes
+            # and evaluate them with the same nested loops as the residual.
+            nested = _has_nested_sum(raw_deriv)
             try:
-                canonical = canonicalize_kronecker(
+                canonical = (raw_deriv if nested else canonicalize_kronecker(
                     raw_deriv, self.outer_index, k, n_diff=n_diff
-                )
+                ))
             except UnsoundLoopJacobianError as err:
                 # The check runs deep inside the canonicalization, where
                 # the equation and the variable are unknown. Name them.
@@ -1088,13 +1052,17 @@ class LoopEqn(Eqn):
             if is_zero(canonical):
                 continue
 
-            try:
-                sz_expr = loop_jac_to_solverz_expr(
-                    canonical, self.outer_index, k,
-                    self.n_outer, self.var_map,
-                    n_diff=n_diff,
-                )
-            except NotImplementedError:
+            sz_expr = None
+            if not nested:
+                try:
+                    sz_expr = loop_jac_to_solverz_expr(
+                        canonical, self.outer_index, k,
+                        self.n_outer, self.var_map,
+                        n_diff=n_diff,
+                    )
+                except NotImplementedError:
+                    pass
+            if sz_expr is None:
                 # Phase J3 fallback: the Phase J1/J2 classifier
                 # couldn't express this block as a pure Solverz
                 # Diag / Mat_Mul / Para combination. Fall back to

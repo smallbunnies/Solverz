@@ -32,7 +32,7 @@ this grammar, `module_printer(jit=True).render()` succeeds.
 | Direct Var / Param reference | `m.x[i]`, `m.G[i, j]` | `i` / `j` are bounded `Idx` |
 | Indirect gather | `m.x[m.map[i]]`, `m.G[m.ns[i], j]` | `map` / `ns` are 1-D int Params; equivalent to `m.x[i]` when `i` came from a non-identity `Set.idx(...)` |
 | Bare scalar Param | `m.Cp`, `m.Cp * something` | scalar Param used as coefficient |
-| Nested `Sum` over `Idx` | `Sum(body, j)` with `j = Idx('j', n)` | printer emits `for j in range(n)` |
+| Bounded `Sum` over `Idx` | `Sum(body, j)` with `j = Idx('j', n)` | printer emits `for j in range(n)` |
 | Sparse 2-D Param walker | `Sum(m.G[i, j] * m.x[j], j)` with `G` declared `sparse=True` | Direct CSR row walk |
 | Multiple sparse coefficients | `Sum((m.G[i, j] + m.B[i, j]) * m.x[j], j)` | Sorted union of stored columns with zeros for absent entries |
 | Full column contribution | `Sum(m.G[i, j] + m.x[j], j)` | Keep every declared column, advancing a CSR cursor for G |
@@ -123,10 +123,12 @@ body to avoid them when the inner loop is on the hot path:
   *names*. The SolMuseum solution is the "flatten" refactor that
   fuses per-pipe states into a single flat `Tsp_all` Var with
   explicit `(pipe_offset, segment)` addressing.
-- **Nested `Sum` with reset** is not supported. A body like
-  `Sum(Sum(body, (inner, …)), (outer, …))` where the inner sum
-  resets each outer iteration cannot be expressed as a flat
-  linear-prelude. Split into two bodies or flatten the sum algebra.
+- **Nested sums** require distinct active index names and static integer
+  bounds. The translator consumes the last SymPy limit first and emits
+  the next accumulator initialization inside that loop. The same rule
+  applies when arithmetic separates the two sums. Derivatives that still
+  contain nested sums keep their deltas in scope and use a conservative
+  dense block instead of a single-index sparsity shortcut.
 
 ## Debugging a fall-to-J3
 

@@ -52,11 +52,17 @@ def _zero_when_absent(expr, sparse_entries):
     return False
 
 
+def _has_nested_sum(expr):
+    """SymPy may flatten directly nested reductions into one multi-limit Sum."""
+    return any(len(s.limits) > 1 or s.function.has(sp.Sum)
+               for s in expr.atoms(sp.Sum))
+
+
 def _sum_sparse_reads(sum_node, var_map, outer_name):
     """Return exact row reads in deterministic order, including indirect rows."""
     from Solverz.equation.param import ParamBase
 
-    dummy, lo, hi = sum_node.args[1]
+    dummy, lo, hi = sum_node.limits[-1]
     reads = []
     for node in sum_node.function.atoms(sp.Indexed):
         obj = var_map.get(node.base.name)
@@ -73,6 +79,8 @@ def _sum_sparse_reads(sum_node, var_map, outer_name):
 
 def _find_sum_sparse_walker(sum_node, var_map, outer_name):
     """Compatibility hook for printers that can walk only one CSR row."""
+    if _has_nested_sum(sum_node):
+        return None
     reads = _sum_sparse_reads(sum_node, var_map, outer_name)
     if len(reads) == 1 and _zero_when_absent(sum_node.function, set(reads)):
         node = reads[0]
@@ -81,7 +89,18 @@ def _find_sum_sparse_walker(sum_node, var_map, outer_name):
     return None
 
 
-def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
+def _emit_loop_term(body, dummy, state, acc_name, indent, **bindings):
+    """Emit inner initializers and loops *inside* their enclosing iteration."""
+    child = dict(state, prelude=[], **bindings)
+    child['bound_indices'] = state.get('bound_indices', ()) + (dummy.name,)
+    term = _translate_loop_body_njit(body, child)
+    state['acc_counter'] = child['acc_counter']
+    lines = state['prelude']
+    lines.extend(indent + stmt for stmt in child['prelude'])
+    lines.append(f"{indent}{acc_name} += {term}")
+
+
+def _emit_merged_sum(body, limit, reads, state, acc_name, acc_idx):
     """Merge sorted rows in column order, with no dense row temporary.
 
     An absent coefficient is zero. Only skip absent *columns* when the
@@ -89,11 +108,11 @@ def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
     the declared range, including empty rows. This also handles two
     different row gathers into the same matrix.
     """
-    dummy, lo, hi = expr.args[1]
+    dummy, lo, hi = limit
     column = dummy.name
     lines = state['prelude']
     lines.append(f"{acc_name} = 0.0")
-    values = {}
+    values = dict(state.get('csr_values', {}))
     cursors = []
     for k, node in enumerate(reads):
         prefix = f"_sz_merge_{acc_idx}_{k}"
@@ -105,7 +124,7 @@ def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
         values[node] = prefix + "_value"
         cursors.append((pos, end, col, csr))
 
-    sparse = _zero_when_absent(expr.function, set(reads))
+    sparse = not body.has(sp.Sum) and _zero_when_absent(body, set(reads))
     if sparse:
         active = ' or '.join(f"{p} < {end}" for p, end, _, _ in cursors)
         lines.append(f"while {active}:")
@@ -127,7 +146,7 @@ def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
         lines.append(f"    if {col} == {column}:")
         lines.append(f"        {value} = {csr}_data[{pos}]")
         lines.append(f"        {pos} += 1")
-        if sparse and _zero_when_absent(expr.function, {node}):
+        if sparse and _zero_when_absent(body, {node}):
             required.append(f"{col} == {column}")
 
     # Multiplicative factors can reduce the union to an intersection.
@@ -135,9 +154,7 @@ def _emit_merged_sum(expr, reads, state, acc_name, acc_idx):
     if required:
         lines.append(f"    if {' and '.join(required)}:")
         indent *= 2
-    inner_state = dict(state, csr_values=values)
-    term = _translate_loop_body_njit(expr.function, inner_state)
-    lines.append(f"{indent}{acc_name} += {term}")
+    _emit_loop_term(body, dummy, state, acc_name, indent, csr_values=values)
     return acc_name
 
 
@@ -207,28 +224,23 @@ def _translate_loop_body_njit(expr, state) -> str:
 
     Notes
     -----
-    Nested ``Sum``s (Sum inside the body of another Sum) are rejected:
-    the inner Sum's accumulator would need to reset on each iteration
-    of the outer Sum's dummy, which the linear ``prelude`` approach
-    does not capture. SolMuseum's network modules don't currently use
-    nested Sums; if a real use case appears, the right answer is to
-    emit a properly nested for-loop block instead of the flat prelude.
+    SymPy stores the outermost limit last. Peel one binder at a time,
+    preserving both flattened limits and nested sums within arithmetic.
     """
     if isinstance(expr, sp.Sum):
-        if len(expr.args) < 2 or len(expr.args[1]) != 3:
+        limit = expr.limits[-1]
+        dummy, lo, hi = limit
+        if not isinstance(lo, sp.Integer) or not isinstance(hi, sp.Integer):
             raise NotImplementedError(
-                f"LoopEqn njit body translator only supports single-"
-                f"index Sum with explicit (dummy, lo, hi); got {expr}"
-            )
-        inner_body = expr.args[0]
-        if inner_body.has(sp.Sum):
+                f"LoopEqn Sum requires static integer bounds, got {limit}")
+        if int(hi) < int(lo) - 1:
+            raise NotImplementedError(f"LoopEqn Sum has reversed bounds: {limit}")
+        if (dummy.name == state['outer_name']
+                or dummy.name in state.get('bound_indices', ())):
             raise NotImplementedError(
-                f"LoopEqn njit body translator: nested Sum (Sum "
-                f"inside the body of another Sum) is not yet "
-                f"supported; got {expr}"
-            )
-        dummy, lo, hi = expr.args[1]
-
+                f"LoopEqn Sum requires distinct active index names, got {dummy}")
+        inner_body = (sp.Sum(expr.function, *expr.limits[:-1])
+                      if len(expr.limits) > 1 else expr.function)
         reads = _sum_sparse_reads(expr, state['var_map'], state['outer_name'])
 
         acc_idx = state['acc_counter']
@@ -237,16 +249,16 @@ def _translate_loop_body_njit(expr, state) -> str:
 
         if not reads:
             # Dense path — identical to the original behaviour.
-            inner_expr_code = _translate_loop_body_njit(inner_body, state)
             state['prelude'].append(f"{acc_name} = 0.0")
             state['prelude'].append(
                 f"for {dummy.name} in range({int(lo)}, {int(hi) + 1}):"
             )
-            state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+            _emit_loop_term(inner_body, dummy, state, acc_name, '    ')
             return acc_name
 
-        if len(reads) > 1 or not _zero_when_absent(inner_body, set(reads)):
-            return _emit_merged_sum(expr, reads, state, acc_name, acc_idx)
+        if (inner_body.has(sp.Sum) or len(reads) > 1
+                or not _zero_when_absent(inner_body, set(reads))):
+            return _emit_merged_sum(inner_body, limit, reads, state, acc_name, acc_idx)
 
         # Retain the direct, branch-free CSR loop for a single coefficient.
         walker_name = reads[0].base.name
