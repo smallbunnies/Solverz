@@ -642,12 +642,7 @@ def build_loop_jac_kernel_source(func_name: str,
         transcendental function of a Var entry is evaluated once per entry
         and not once per use (issue #183).
     """
-    from Solverz.equation.loop_translator import (
-        _csr_point_args,
-        _hoisting,
-        _translate_index_njit,
-        _translate_loop_body_njit,
-    )
+    from Solverz.equation.loop_translator import _csr_point_args, _hoisting, _translate_loop_body_njit
 
     outer_name = _name_of(outer_idx)
     diff_name = _name_of(diff_idx)
@@ -661,10 +656,9 @@ def build_loop_jac_kernel_source(func_name: str,
     point_positions: List[np.ndarray] = []
     point_codes: Dict[Tuple[str, str, str], object] = {}
     hoisted: Dict[str, Tuple[str, str]] = {}
-    float_gathers: set = set()
     hoist = _hoisting(var_map, hoisted)
     index_values = None
-    if row_arr is not None and col_arr is not None and csr_arrays is not None:
+    if row_arr is not None and col_arr is not None and csr_arrays:
         # An index expression of the body is evaluated at every position
         # against the outer and the diff index there and against the
         # integer Params, which determine the pattern as the body does.
@@ -720,7 +714,6 @@ def build_loop_jac_kernel_source(func_name: str,
             'point_position': _point_position if index_values is not None else None,
             'hoist': hoist,
             'walker_args': frozenset(walker_names),
-            'float_gathers': float_gathers,
         }
 
     # Try to decompose the canonical Add into per-δ branches so the
@@ -748,8 +741,8 @@ def build_loop_jac_kernel_source(func_name: str,
                 st = _make_state()
                 conds = []
                 for d in deltas:
-                    ac = _translate_index_njit(d.args[0], st)
-                    bc = _translate_index_njit(d.args[1], st)
+                    ac = _translate_loop_body_njit(d.args[0], st)
+                    bc = _translate_loop_body_njit(d.args[1], st)
                     conds.append(f"{ac} == {bc}")
                 cond_key = " and ".join(sorted(conds))
                 val_expr = sp.Mul(*others) if len(others) > 1 else others[0]
@@ -784,8 +777,6 @@ def build_loop_jac_kernel_source(func_name: str,
                 + [f'_sz_pos_{n}' for n in range(len(point_positions))] + list(hoisted))
     lines = [
         f"def {func_name}({', '.join(arg_list)}):",
-        *[f"{indent}{name} = {name}.astype(np.int64)"
-          for name in sorted(float_gathers) if name in symbols_list],
         f"{indent}data = np.empty({nnz})",
         f"{indent}for _sz_idx in range({nnz}):",
         f"{body_indent}{outer_name} = {row_arr_param}[_sz_idx]",
@@ -816,8 +807,10 @@ def _eval_index_code(code: str, values, n: int):
     or is not an integer."""
     if values is None:
         return None
+    env = dict(values)
+    env.setdefault('int', lambda x: np.asarray(x, dtype=np.int64))
     try:
-        value = np.asarray(eval(code, {'__builtins__': {}}, dict(values)))
+        value = np.asarray(eval(code, {'__builtins__': {}}, env))
     except Exception:
         return None
     if not np.issubdtype(value.dtype, np.integer):

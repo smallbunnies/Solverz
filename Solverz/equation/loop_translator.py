@@ -9,7 +9,7 @@ from sympy.functions.special.tensor_functions import KroneckerDelta
 
 from Solverz.equation.reduce import (
     Reduce,
-    _as_int_gather,
+    _is_integral_float_array,
     lower_reductions,
     zero_preserving_arg,
 )
@@ -210,8 +210,7 @@ def _is_integral_float_gather(expr, state) -> bool:
     if (isinstance(obj, ParamBase) and not isinstance(obj, TimeSeriesParam)
             and not obj.triggerable and obj.dim == 1 and obj.v is not None):
         arr = np.asarray(obj.v)
-        result = bool(np.issubdtype(arr.dtype, np.floating)
-                      and _as_int_gather(arr) is not None)
+        result = bool(_is_integral_float_array(arr))
     cache[name] = result
     return result
 
@@ -375,8 +374,8 @@ def _translate_loop_body_njit(expr, state) -> str:
             other_code = " * ".join(other_parts)
             conds = []
             for d in delta_factors:
-                ac = _translate_index_njit(d.args[0], state)
-                bc = _translate_index_njit(d.args[1], state)
+                ac = _translate_loop_body_njit(d.args[0], state)
+                bc = _translate_loop_body_njit(d.args[1], state)
                 conds.append(f"{ac} == {bc}")
             cond_code = " and ".join(conds)
             if guarded:
@@ -414,8 +413,8 @@ def _translate_loop_body_njit(expr, state) -> str:
         # index that numpy refuses. Downstream arithmetic with the
         # float bodies of ``sp.Sum`` / ``sp.Mul`` still promotes to
         # float as needed via Python's own int→float coercion.
-        a_code = _translate_index_njit(expr.args[0], state)
-        b_code = _translate_index_njit(expr.args[1], state)
+        a_code = _translate_loop_body_njit(expr.args[0], state)
+        b_code = _translate_loop_body_njit(expr.args[1], state)
         return f"(1 if {a_code} == {b_code} else 0)"
     if isinstance(expr, sp.Indexed):
         base_name = expr.base.name
@@ -482,11 +481,7 @@ def _translate_loop_body_njit(expr, state) -> str:
                       for idx in expr.indices]
         code = f"{base_name}[{', '.join(index_strs)}]"
         if state.get('in_index') and _is_integral_float_gather(expr, state):
-            gathers = state.get('float_gathers')
-            if gathers is not None:
-                gathers.add(base_name)
-            else:
-                return f"int({code})"
+            return f"int({code})"
         return code
     if isinstance(expr, sp.Idx):
         return expr.name

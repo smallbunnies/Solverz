@@ -152,6 +152,21 @@ def _intersection(left, right):
     return _union(out)
 
 
+def _is_integral_float_array(arr):
+    """True when arr is a floating array of finite int64-representable integers."""
+    if not np.issubdtype(arr.dtype, np.floating):
+        return False
+    if not arr.size:
+        return True
+    first = arr.flat[0]
+    if not np.isfinite(first) or first != np.floor(first):
+        return False
+    if not (np.all(np.isfinite(arr)) and np.all(arr == np.floor(arr))):
+        return False
+    i64 = np.iinfo(np.int64)
+    return not (arr.min() < i64.min or arr.max() >= float(i64.max))
+
+
 def _as_int_gather(value):
     """Return a 1-D int64 array for integer or exact integral float values."""
     if value is None:
@@ -159,12 +174,7 @@ def _as_int_gather(value):
     arr = np.asarray(value).reshape(-1)
     if np.issubdtype(arr.dtype, np.integer):
         return arr.astype(np.int64, copy=False)
-    if np.issubdtype(arr.dtype, np.floating):
-        if not (np.all(np.isfinite(arr)) and np.all(arr == np.floor(arr))):
-            return None
-        i64 = np.iinfo(np.int64)
-        if arr.size and (arr.min() < i64.min or arr.max() >= float(i64.max)):
-            return None
+    if _is_integral_float_array(arr):
         return arr.astype(np.int64)
     return None
 

@@ -1158,7 +1158,7 @@ def test_loop_eqn_indirect_index_subset_loop():
     m = Model()
     m.Ts = Var('Ts', Ts_init)
     m.Tsource = Param('Tsource', Tsource_v)
-    m.source_idx = Param('source_idx', source_idx_v, dim=1)
+    m.source_idx = Param('source_idx', source_idx_v, dim=1, dtype=int)
 
     # Subset LoopEqn: enforces Ts[source_idx[i]] == Tsource[source_idx[i]]
     i = Idx('i', len(source_idx_v))

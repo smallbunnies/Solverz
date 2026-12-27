@@ -444,11 +444,33 @@ def test_integral_float_gather_runtime_and_jit(case, tmp_path):
 
     f_ref = jac_ref @ x0
     eqs, y = m.create_instance()
+    # Scalar int(...) cast only at subscript reads; never copy the full array.
+    f_src = m.f.print_njit_source("f_test")
+    assert ".astype(np.int64)" not in f_src
+    assert "int(order[" in f_src
+    for ed in m.f.derivatives.values():
+        ksrc = getattr(ed, "kernel_source", "")
+        assert ".astype(np.int64)" not in ksrc
+        if case == "nested_var":
+            # KroneckerDelta comparison must not cast or copy the float array.
+            assert "int(order[" not in ksrc
     np.testing.assert_allclose(eqs.g(y), f_ref, atol=1e-14)
     num = made_numerical(eqs, y, backend="module", directory=str(tmp_path), jit=True)
     for x in (x0, np.array([-0.3, 1.7, 0.8])):
         np.testing.assert_allclose(num.F(x, num.p), jac_ref @ x, atol=1e-14)
         np.testing.assert_allclose(num.J(x, num.p).toarray(), jac_ref, atol=1e-14)
+
+
+def test_integer_gather_emits_no_cast_and_no_array_copy():
+    m = Model()
+    m.x = Var("x", np.array([1.0, 2.0, 3.0]))
+    m.order = Param("order", [2, 0, 1], dtype=int)
+    i, j, k = Idx("i", 3), Idx("j", 2), Idx("k", 2)
+    m.f = LoopEqn("f", outer_index=i, body=Sum(Sum(m.x[m.order[k]], j), k), model=m)
+    src = m.f.print_njit_source("f_int")
+    assert "x[order[k]]" in src
+    assert "int(order[" not in src
+    assert ".astype(np.int64)" not in src
 
 
 @pytest.mark.parametrize("case", ["linear", "nonlinear", "sparse"])
