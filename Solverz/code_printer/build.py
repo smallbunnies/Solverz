@@ -142,7 +142,7 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
             f"DagSystem from Model(fast_dag=True) requires backend='Solarz', got {be_name!r}"
         )
     structural_digests = None
-    if not is_dag_system:
+    if not is_dag_system and be_name in ('inline', 'module'):
         from Solverz.num_api.num_eqn import verify_structural_param_digests
         structural_digests = verify_structural_param_digests(eqs)
     if be_name == 'inline':

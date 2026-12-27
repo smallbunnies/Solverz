@@ -311,7 +311,7 @@ def _affine_step_and_dense(expr, env, lo):
     return (step if step > 1 else 1), is_dense
 
 
-def _eval_index_grid(expr, grid, var_map):
+def _eval_index_grid(expr, grid, var_map, gather_cache=None):
     """Evaluate a static index expression over a dict of 1-D int64 axis grids."""
     from Solverz.equation.param import ParamBase, TimeSeriesParam
 
@@ -321,11 +321,18 @@ def _eval_index_grid(expr, grid, var_map):
         if isinstance(node, (sp.Idx, sp.Symbol)) and node.name in grid:
             return grid[node.name]
         if isinstance(node, sp.Indexed) and len(node.indices) == 1:
-            obj = var_map.get(node.base.name)
-            if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
-                    or obj.triggerable or obj.dim != 1):
-                return None
-            gather = _as_int_gather(obj.v)
+            name = node.base.name
+            if gather_cache is not None and name in gather_cache:
+                gather = gather_cache[name]
+            else:
+                obj = var_map.get(name)
+                if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
+                        or obj.triggerable or obj.dim != 1):
+                    gather = None
+                else:
+                    gather = _as_int_gather(obj.v)
+                if gather_cache is not None:
+                    gather_cache[name] = gather
             if gather is None:
                 return None
             offsets = eval_node(node.indices[0])
@@ -366,12 +373,13 @@ def _check_exact_reachable_bounds(expr, env, var_map, extent, *,
     exceeds ``max_total`` while its interval over-approximation flagged an
     invalid entry), or None if ``expr`` cannot be statically evaluated.
     """
+    gather_cache = {}
     free = sorted(
         s.name for s in expr.free_symbols
         if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
     )
     if not free:
-        vals = _eval_index_grid(expr, {}, var_map)
+        vals = _eval_index_grid(expr, {}, var_map, gather_cache)
         if vals is None:
             return None
         return not (vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent))
@@ -388,7 +396,7 @@ def _check_exact_reachable_bounds(expr, env, var_map, extent, *,
 
     if total > max_total:
         probe = {nm: rng[:1] for nm, rng in zip(free, ranges)}
-        vals = _eval_index_grid(expr, probe, var_map)
+        vals = _eval_index_grid(expr, probe, var_map, gather_cache)
         if vals is None:
             return None
         return False
@@ -407,7 +415,7 @@ def _check_exact_reachable_bounds(expr, env, var_map, extent, *,
 
     if split == 0:
         grid = {free[k]: _shape_for(k, ranges[k]) for k in range(n_axes)}
-        vals = _eval_index_grid(expr, grid, var_map)
+        vals = _eval_index_grid(expr, grid, var_map, gather_cache)
         if vals is None:
             return None
         return not (vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent))
@@ -429,7 +437,7 @@ def _check_exact_reachable_bounds(expr, env, var_map, extent, *,
             chunk_grid[free[chunk_axis]] = _shape_for(
                 chunk_axis, chunk_rng[start:start + chunk_step]
             )
-            vals = _eval_index_grid(expr, chunk_grid, var_map)
+            vals = _eval_index_grid(expr, chunk_grid, var_map, gather_cache)
             if vals is None:
                 return None
             if vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent):
@@ -579,8 +587,77 @@ def _index_bounds(expr, env, var_map):
     return None if res is None else (res[0], res[1])
 
 
+def _extract_kd_guard(factor, env):
+    """Extract static KroneckerDelta index guards from one factor of a ``Mul``.
+
+    Returns ``(eq_guards, excl_guards)`` where ``eq_guards`` is a list of
+    ``(idx_name, c)`` requiring ``idx == c`` (from ``KroneckerDelta(idx, c)``),
+    and ``excl_guards`` is a list of ``(idx_name, c)`` requiring ``idx != c``
+    (from a factor such as ``1 - KroneckerDelta(idx, c)`` that evaluates to 0
+    when ``idx == c``).
+    """
+    from sympy.functions.special.tensor_functions import KroneckerDelta
+
+    base = factor
+    if isinstance(base, sp.Pow) and isinstance(base.exp, sp.Integer) and int(base.exp) > 0:
+        base = base.base
+    eq_guards = []
+    excl_guards = []
+    if isinstance(base, KroneckerDelta) and len(base.args) == 2:
+        a, b = base.args
+        if isinstance(a, (sp.Idx, sp.Symbol)) and a.name in env and isinstance(b, sp.Integer):
+            eq_guards.append((a.name, int(b)))
+        elif isinstance(b, (sp.Idx, sp.Symbol)) and b.name in env and isinstance(a, sp.Integer):
+            eq_guards.append((b.name, int(a)))
+        return eq_guards, excl_guards
+    if isinstance(base, sp.Add):
+        candidates = []
+        for kd in base.atoms(KroneckerDelta):
+            if len(kd.args) != 2:
+                continue
+            a, b = kd.args
+            if isinstance(a, (sp.Idx, sp.Symbol)) and a.name in env and isinstance(b, sp.Integer):
+                candidates.append((a, int(b)))
+            elif isinstance(b, (sp.Idx, sp.Symbol)) and b.name in env and isinstance(a, sp.Integer):
+                candidates.append((b, int(a)))
+        for idx_sym, c in candidates:
+            if base.xreplace({idx_sym: sp.Integer(c)}) == 0:
+                excl_guards.append((idx_sym.name, c))
+    return eq_guards, excl_guards
+
+
+def _apply_kd_guards(env, eq_guards, excl_guards):
+    """Return narrowed copy of ``env``, or ``None`` if any axis becomes empty."""
+    if not eq_guards and not excl_guards:
+        return env
+    narrowed = dict(env)
+    for name, c in eq_guards:
+        axis, lo, stop = narrowed[name]
+        nlo = max(lo, c)
+        nstop = min(stop, c + 1)
+        if nlo >= nstop:
+            return None
+        narrowed[name] = (axis, nlo, nstop)
+    if excl_guards:
+        by_name = {}
+        for name, c in excl_guards:
+            by_name.setdefault(name, set()).add(c)
+        for name, excluded in by_name.items():
+            axis, lo, stop = narrowed[name]
+            while lo < stop and lo in excluded:
+                lo += 1
+            while lo < stop and (stop - 1) in excluded:
+                stop -= 1
+            if lo >= stop:
+                return None
+            narrowed[name] = (axis, lo, stop)
+    return narrowed
+
+
 def check_loop_reads(body, outer, n_outer, var_map):
     """Validate static indices of reachable Var/Param reads in a LoopEqn body."""
+    from sympy.functions.special.tensor_functions import KroneckerDelta
+
     if n_outer <= 0:
         return
     stack = [(body, {outer: (_ROW, 0, n_outer)})]
@@ -596,6 +673,21 @@ def check_loop_reads(body, outer, n_outer, var_map):
             axis = len(env) + 2
             stack.append((node.body, {**env, dummy.name: (axis, int(lo), int(hi) + 1)}))
             continue
+        if isinstance(node, sp.Mul) and node.has(KroneckerDelta):
+            factors = node.args
+            guards = [_extract_kd_guard(f, env) for f in factors]
+            if any(eq or ex for eq, ex in guards):
+                for idx_f, factor in enumerate(factors):
+                    eq_other = []
+                    ex_other = []
+                    for j_f, (eq_g, ex_g) in enumerate(guards):
+                        if j_f != idx_f:
+                            eq_other.extend(eq_g)
+                            ex_other.extend(ex_g)
+                    sub_env = _apply_kd_guards(env, eq_other, ex_other)
+                    if sub_env is not None:
+                        stack.append((factor, sub_env))
+                continue
         if isinstance(node, sp.Indexed):
             obj = var_map.get(node.base.name)
             shape = _target_shape(obj)

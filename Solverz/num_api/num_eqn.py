@@ -330,19 +330,35 @@ def record_structural_param_digests(eqs, eqn=None) -> None:
 def verify_structural_param_digests(eqs) -> Dict[str, Tuple[int, bytes]]:
     """Verify structural index Params on ``eqs`` and its derivatives have not mutated.
 
-    Returns ``{param_name: (id(val), digest_bytes)}`` for the verified current
-    values so downstream build steps can reuse the single blake2b scan.
+    Reads expected digests from each ``LoopEqn`` and its derived blocks in
+    ``eqs.EQNs`` (the single source of truth, so an external backend that
+    replaces ``eqs.EQNs`` with freshly derived copies stays consistent), falling
+    back to ``eqs._structural_param_digests`` only when no per-equation digests
+    are attached. Returns ``{param_name: (id(val), digest_bytes)}`` for the
+    verified current values so downstream build steps reuse the single blake2b
+    scan.
     """
     expected: Dict[str, bytes] = {}
-    eqs_digests = getattr(eqs, '_structural_param_digests', None)
-    if eqs_digests:
-        expected.update(eqs_digests)
     eqns = tuple(getattr(eqs, 'EQNs', {}).values())
+    has_eqn_digests = False
     for eqn in eqns:
+        ed = getattr(eqn, '_structural_param_digests', None)
+        if ed:
+            has_eqn_digests = True
+            for nm, d in ed.items():
+                if nm in expected and expected[nm] != d:
+                    raise ValueError(
+                        f"Structural index parameter {nm!r} on equation "
+                        f"{getattr(eqn, 'name', '')!r} does not match model "
+                        f"instantiation; recreate with m.create_instance() "
+                        f"before rebuilding."
+                    )
+                expected[nm] = d
         for diff in getattr(eqn, 'derivatives', {}).values():
             dd = getattr(diff, '_structural_param_digests', None)
             if not dd:
                 continue
+            has_eqn_digests = True
             for nm, d in dd.items():
                 if nm in expected and expected[nm] != d:
                     raise ValueError(
@@ -352,6 +368,10 @@ def verify_structural_param_digests(eqs) -> Dict[str, Tuple[int, bytes]]:
                         f"before rebuilding."
                     )
                 expected[nm] = d
+    if not has_eqn_digests:
+        eqs_digests = getattr(eqs, '_structural_param_digests', None)
+        if eqs_digests:
+            expected.update(eqs_digests)
     if not expected:
         return {}
     eqs_param = getattr(eqs, 'PARAM', {})

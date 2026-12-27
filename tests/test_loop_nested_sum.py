@@ -1088,3 +1088,108 @@ def test_structural_digest_single_scan_per_build(tmp_path, monkeypatch):
     calls[0] = 0
     made_numerical(eqs, y, backend="module", directory=cache_dir, jit=False)
     assert calls[0] == 1
+
+
+def test_kronecker_delta_boundary_guards_allow_guarded_shifts_and_reject_unguarded(tmp_path):
+    """KroneckerDelta boundary guards narrow sibling read domains while keeping OOB reads rejected."""
+    from sympy.functions.special.tensor_functions import KroneckerDelta
+    from Solverz.equation.loop_eqn import LoopOde
+
+    n = 4
+    x0 = np.array([2.0, 3.0, 5.0, 7.0])
+    i = Idx("i", n)
+
+    # Guarded lower shift (1 - KD(i, 0)) * x[i - 1] in LoopOde
+    m_lo = Model()
+    m_lo.x = Var("x", x0)
+    m_lo.e = LoopOde(
+        "e",
+        outer_index=i,
+        body=(1 - KroneckerDelta(i, 0)) * m_lo.x[i - 1],
+        diff_var=m_lo.x,
+        model=m_lo,
+    )
+    eqs_lo, y_lo = m_lo.create_instance()
+    num_lo = made_numerical(eqs_lo, y_lo, backend="module", directory=str(tmp_path / "lo"), jit=True)
+    np.testing.assert_allclose(num_lo.F(0.0, x0, num_lo.p), [0.0, 2.0, 3.0, 5.0])
+    np.testing.assert_allclose(
+        num_lo.J(0.0, x0, num_lo.p).toarray(),
+        [[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]],
+    )
+
+    # Guarded upper shift (1 - KD(i, n - 1)) * x[i + 1] and both-end guard pass
+    # check_loop_reads during LoopEqn construction and derive_derivative().
+    m_hi = Model()
+    m_hi.x = Var("x", x0)
+    m_hi.f = LoopEqn(
+        "f",
+        outer_index=i,
+        body=(1 - KroneckerDelta(i, n - 1)) * m_hi.x[i + 1],
+        model=m_hi,
+    )
+    m_hi.f.derive_derivative()
+
+    m_both = Model()
+    m_both.x = Var("x", x0)
+    m_both.f = LoopEqn(
+        "f",
+        outer_index=i,
+        body=(1 - KroneckerDelta(i, 0)) * (1 - KroneckerDelta(i, n - 1)) * (m_both.x[i - 1] + m_both.x[i + 1]),
+        model=m_both,
+    )
+    m_both.f.derive_derivative()
+
+    # Single-point equality guard KD(i, 1) * x[i - 1] evaluates cleanly end-to-end.
+    m_eq = Model()
+    m_eq.x = Var("x", x0)
+    m_eq.f = LoopEqn(
+        "f",
+        outer_index=i,
+        body=KroneckerDelta(i, 1) * m_eq.x[i - 1],
+        model=m_eq,
+    )
+    eqs_eq, y_eq = m_eq.create_instance()
+    np.testing.assert_allclose(eqs_eq.g(y_eq), [0.0, 2.0, 0.0, 0.0])
+
+    # Unguarded, insufficiently guarded, wrong-side guarded, and active bad gather stay rejected.
+    for bad_body in (
+        lambda m: m.x[i - 1],
+        lambda m: (1 - KroneckerDelta(i, 0)) * m.x[i - 2],
+        lambda m: KroneckerDelta(i, 0) * m.x[i - 1],
+        lambda m: (1 - KroneckerDelta(i, 0)) * m.x[m.q[i]],
+    ):
+        m_bad = Model()
+        m_bad.x = Var("x", x0)
+        m_bad.q = Param("q", np.array([0, -1, 2, 3], dtype=int), dtype=int)
+        with pytest.raises(IndexError, match="outside axis"):
+            LoopEqn("f", outer_index=i, body=bad_body(m_bad), model=m_bad)
+
+
+def test_chunked_reachability_converts_gather_once(monkeypatch):
+    """Chunked vectorized reachability converts each gather Param at most once across chunks."""
+    import sympy as sp
+    import Solverz.equation.reduce as reduce_mod
+
+    n = 300  # 90_000 combinations -> multiple chunks at chunk_target=65536
+    j, k = Idx("j", n), Idx("k", n)
+    q_arr = np.zeros(n * n, dtype=float)
+    q_arr[89989] = -1.0  # prime > 299, unreachable by j * k
+    m = Model()
+    m.q = Param("q", q_arr)
+
+    calls = [0]
+    orig = reduce_mod._as_int_gather
+
+    def _counting_gather(v):
+        calls[0] += 1
+        return orig(v)
+
+    monkeypatch.setattr(reduce_mod, "_as_int_gather", _counting_gather)
+    ok = reduce_mod._check_exact_reachable_bounds(
+        sp.IndexedBase("q")[j * k],
+        {"j": (1, 0, n), "k": (2, 0, n)},
+        {"q": m.q},
+        extent=2,
+    )
+    assert ok is True
+    assert calls[0] == 1
