@@ -28,7 +28,7 @@ from Solverz.equation.loop_translator import (
 from Solverz.equation.reduce import (
     Reduce,
     as_sums,
-    check_nested_reads,
+    check_loop_reads,
     check_sparse_read,
     lower_reductions,
 )
@@ -614,9 +614,8 @@ class LoopEqn(Eqn):
         # the user to densify the sparse Param and (b) iterate zeros
         # in the inner loop).
         self._sparse_csr = self._collect_sparse_walkers()
-        if _has_nested_sum(self.body):
-            check_nested_reads(self.reduce_body, self.outer_index.name,
-                               self.n_outer, self.var_map)
+        check_loop_reads(self.reduce_body, self.outer_index.name,
+                         self.n_outer, self.var_map)
 
         # Custom numerical evaluator (bypasses sympy.lambdify).
         self.NUM_EQN = self._build_num_eqn()

@@ -87,6 +87,8 @@ def test_sum_kd_columns_through_a_map_filtered_by_a_sparse_param():
     ``δ(k, cmap[j])`` sends each stored ``A[i, j]`` to column ``cmap[j]``.
     Map values outside ``y`` are dropped, and two stored entries of a row
     that map to one column give one position."""
+    from Solverz.equation.index_set import _rewrite_solverz_body
+
     n_y = 4
     cmap = np.array([0, 2, 2, 5, 1, 3, -1])
     A = _band(N, [-1, 0, 1])
@@ -95,9 +97,12 @@ def test_sum_kd_columns_through_a_map_filtered_by_a_sparse_param():
     m.A = Param('A', A, dim=2, sparse=True)
     m.cmap = Param('cmap', cmap, dtype=int)
     i, j = Idx('i', N), Idx('j', N)
-    m.f = LoopEqn('f', outer_index=i,
-                  body=Sum(m.A[i, j] * sin(m.y[m.cmap[j]]), j), model=m)
-    rows, cols = _pattern(m.f, 'y', n_y)
+    body, var_map = _rewrite_solverz_body(
+        Sum(m.A[i, j] * sin(m.y[m.cmap[j]]), j), m)
+    k = sp.Idx('_sz_loop_dk')
+    canonical = canonicalize_kronecker(
+        sp.diff(body, sp.IndexedBase('y')[k]), i, k)
+    rows, cols = compute_loop_jac_sparsity(canonical, i, k, var_map, N, n_y)
     expected = {(r, int(cmap[c])) for r, c in _stored(A) if 0 <= cmap[c] < n_y}
     _assert_pattern(rows, cols, expected)
 
@@ -105,6 +110,8 @@ def test_sum_kd_columns_through_a_map_filtered_by_a_sparse_param():
 def test_sum_kd_without_a_sparse_param_reaches_every_row():
     """Without a 2-D Param in the ``Sum`` every row reaches every column
     the map sends into ``y``."""
+    from Solverz.equation.index_set import _rewrite_solverz_body
+
     n_y = 4
     cmap = np.array([3, 0, 7, 3, -2])
     m = Model()
@@ -113,7 +120,10 @@ def test_sum_kd_without_a_sparse_param_reaches_every_row():
     m.w = Param('w', np.linspace(1.0, 2.0, cmap.size))
     m.cmap = Param('cmap', cmap, dtype=int)
     i, j = Idx('i', N), Idx('j', cmap.size)
-    m.f = LoopEqn('f', outer_index=i,
-                  body=m.x[i] * Sum(m.w[j] * sin(m.y[m.cmap[j]]), j), model=m)
-    rows, cols = _pattern(m.f, 'y', n_y)
+    body, var_map = _rewrite_solverz_body(
+        m.x[i] * Sum(m.w[j] * sin(m.y[m.cmap[j]]), j), m)
+    k = sp.Idx('_sz_loop_dk')
+    canonical = canonicalize_kronecker(
+        sp.diff(body, sp.IndexedBase('y')[k]), i, k)
+    rows, cols = compute_loop_jac_sparsity(canonical, i, k, var_map, N, n_y)
     _assert_pattern(rows, cols, {(r, c) for r in range(N) for c in (0, 3)})

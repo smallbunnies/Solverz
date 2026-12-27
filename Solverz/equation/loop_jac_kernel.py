@@ -1,6 +1,7 @@
 """LoopEqn Phase J3 structural sparsity analysis and sparse kernel codegen."""
 from __future__ import annotations
 
+import re
 import warnings
 from typing import Dict, List, Tuple
 
@@ -421,6 +422,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
             col_map = None if direct_column else _map_values(col_map_name)
             sparse_param = None
             sp_row_map = None
+            sp_swapped = False
             for sf in sbody_factors:
                 if not isinstance(sf, sp.Indexed):
                     continue
@@ -435,31 +437,41 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                 # outer index (possibly indirect).
                 if _index_matches(sax1, sdummy):
                     kind_row, map_row = _classify_axis(sax0)
+                    swapped = False
                 elif _index_matches(sax0, sdummy):
                     kind_row, map_row = _classify_axis(sax1)
+                    swapped = True
                 else:
                     continue
                 if kind_row in ('outer', 'indirect_outer'):
                     sparse_param = sobj
                     sp_row_map = map_row  # None for direct
+                    sp_swapped = swapped
                     break
             # Build sparsity entries.
+            use_sparse_filter = False
             if sparse_param is not None and hasattr(
                     sparse_param.v, 'tocsr'):
-                csr = sparse_param.v.tocsr()
                 # ``sp_row_map`` is the resolved ndarray for an indirect
-                # row axis and ``None`` for a direct one. Test it
-                # against None: an ndarray has no truth value.
+                # outer axis and ``None`` for a direct one.
                 row_map = (_map_values(sp_row_map)
                            if sp_row_map is not None else
                            np.arange(n_outer, dtype=np.int64))
-                owner, pos = _csr_row_entries(csr.indptr, row_map)
-                cols = csr.indices[pos]
-                mapped = cols if direct_column else col_map[cols]
-                keep = (mapped >= 0) & (mapped < n_diff)
-                frag_rows.append(owner[keep])
-                frag_cols.append(mapped[keep])
-            else:
+                n_src_axis = int(
+                    sparse_param.v.shape[1] if sp_swapped else sparse_param.v.shape[0]
+                )
+                if not (row_map.size
+                        and (int(row_map.min()) < 0
+                             or int(row_map.max()) >= n_src_axis)):
+                    mat = sparse_param.v.tocsc() if sp_swapped else sparse_param.v.tocsr()
+                    owner, pos = _csr_row_entries(mat.indptr, row_map)
+                    cols = mat.indices[pos]
+                    mapped = cols if direct_column else col_map[cols]
+                    keep = (mapped >= 0) & (mapped < n_diff)
+                    frag_rows.append(owner[keep])
+                    frag_cols.append(mapped[keep])
+                    use_sparse_filter = True
+            if not use_sparse_filter:
                 # No 2-D Param filter — every dummy value
                 # contributes to every row.
                 if direct_column:
@@ -494,7 +506,6 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
         return rows, cols
 
     if has_dense_fallback:
-        import warnings
         warnings.warn(
             f"compute_loop_jac_sparsity: dense fallback triggered "
             f"for {n_outer}×{n_diff} block ({n_outer * n_diff} nnz). "
@@ -658,15 +669,22 @@ def build_loop_jac_kernel_source(func_name: str,
     hoisted: Dict[str, Tuple[str, str]] = {}
     hoist = _hoisting(var_map, hoisted)
     index_values = None
+    resolved_index_params: set = set()
     if row_arr is not None and col_arr is not None and csr_arrays:
-        # An index expression of the body is evaluated at every position
-        # against the outer and the diff index there and against the
-        # integer Params, which determine the pattern as the body does.
-        from Solverz.equation.param import ParamBase, TimeSeriesParam
-        from Solverz.equation.reduce import _as_int_gather
+        # Resolve only Param names actually referenced inside CSR index
+        # expressions so large non-index numeric Params are never scanned.
         index_values = {outer_name: np.asarray(row_arr, dtype=np.int64),
                         diff_name: np.asarray(col_arr, dtype=np.int64)}
-        for nm, obj in var_map.items():
+
+    def _ensure_index_values(code: str):
+        from Solverz.equation.param import ParamBase, TimeSeriesParam
+        from Solverz.equation.reduce import _as_int_gather
+
+        for nm in re.findall(r'[A-Za-z_]\w*', code):
+            if nm in index_values or nm in resolved_index_params or nm not in var_map:
+                continue
+            resolved_index_params.add(nm)
+            obj = var_map[nm]
             if (isinstance(obj, ParamBase)
                     and not isinstance(obj, TimeSeriesParam)
                     and not getattr(obj, 'triggerable', False)
@@ -674,16 +692,18 @@ def build_loop_jac_kernel_source(func_name: str,
                     and obj.v is not None):
                 value = np.asarray(obj.v)
                 if np.issubdtype(value.dtype, np.integer):
-                    index_values.setdefault(nm, value)
+                    index_values[nm] = value
                 elif obj.dim == 1:
                     int_val = _as_int_gather(value)
                     if int_val is not None:
-                        index_values.setdefault(nm, int_val)
+                        index_values[nm] = int_val
 
     def _point_position(base_name, row_code, col_code):
         key = (base_name, row_code, col_code)
         if key in point_codes:
             return point_codes[key]
+        _ensure_index_values(row_code)
+        _ensure_index_values(col_code)
         code = None
         rows = _eval_index_code(row_code, index_values, nnz)
         cols = _eval_index_code(col_code, index_values, nnz)

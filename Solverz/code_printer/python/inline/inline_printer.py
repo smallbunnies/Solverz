@@ -310,6 +310,8 @@ def made_numerical(eqs: SymEquations,
     num_eqn._solverz_has_explicit_t = eqs_has_explicit_t(eqs)
     if make_hvp:
         num_eqn.HVP = HVP
+    from Solverz.num_api.num_eqn import guard_structural_params
+    guard_structural_params(num_eqn, eqs)
     if output_code:
         return num_eqn, code
     else:

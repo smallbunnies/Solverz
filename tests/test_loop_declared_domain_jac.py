@@ -267,3 +267,21 @@ def test_transposed_indirect_outer_sparsity_and_jacobian(tmp_path):
         xm[col] -= eps
         j_fd[:, col] = (num.F(xp, num.p) - num.F(xm, num.p)) / (2 * eps)
     np.testing.assert_allclose(num.J(x0, num.p).toarray(), j_fd, atol=1e-8)
+
+    # P2-3: Transposed Sum-KD ``Sum(G[j, q[i]] * KD(k, r[j]), j)`` slices CSC
+    # columns of G rather than CSR rows.
+    r_map = np.array([5, 4, 3, 2, 1, 0], dtype=np.int64)
+    j_sum = Idx('j', 6)
+    sum_kd = sp.Sum(
+        sp.IndexedBase('G')[j_sum, q_sym[i]] * sp.KroneckerDelta(k, sp.IndexedBase('r')[j_sum]),
+        (j_sum, 0, 5),
+    )
+    vm_kd = {
+        'G': Param('G', g_mat, dim=2, sparse=True),
+        'q': Param('q', q_vals, dtype=int),
+        'r': Param('r', r_map, dtype=int),
+    }
+    rk, ck = compute_loop_jac_sparsity(sum_kd, i, k, vm_kd, n_outer=3, n_diff=6)
+    # g_mat stores (2, 1) and (5, 0); q=[0, 1, 2] -> i=0 hits j=5 (col r[5]=0),
+    # i=1 hits j=2 (col r[2]=3).
+    assert set(zip(rk.tolist(), ck.tolist())) == {(0, 0), (1, 3)}

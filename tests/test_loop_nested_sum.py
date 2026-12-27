@@ -473,6 +473,178 @@ def test_integer_gather_emits_no_cast_and_no_array_copy():
     assert ".astype(np.int64)" not in src
 
 
+def test_compound_and_non_nested_gather_bounds_rejected():
+    """Compound gathers q[j + k] and non-nested gathers x[q[i]] reject OOB indices."""
+    from Solverz.equation.reduce import reduction_sparsity
+
+    # Compound gather x[q[j + k]] with negative target value in q.
+    m = Model()
+    m.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    m.q = Param("q", [2.0, 0.0, -1.0])
+    i, j, k = Idx("i", 1), Idx("j", 2), Idx("k", 2)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_compound_neg", outer_index=i,
+                body=Sum(Sum(m.x[m.q[j + k]], j), k), model=m)
+
+    # Compound gather with out-of-bounds offset into q itself.
+    m2 = Model()
+    m2.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    m2.q = Param("q", [2.0, 0.0, 1.0])
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_compound_off_neg", outer_index=i,
+                body=Sum(Sum(m2.x[m2.q[j + k - 1]], j), k), model=m2)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_compound_off_hi", outer_index=i,
+                body=Sum(Sum(m2.x[m2.q[j + k + 1]], j), k), model=m2)
+
+    # Valid compound gather succeeds with exact F and J.
+    m2.f = LoopEqn("f_ok", outer_index=i,
+                   body=Sum(Sum(m2.x[m2.q[j + k]], j), k), model=m2)
+    eqs, y = m2.create_instance()
+    # (j+k) takes 0, 1, 1, 2 -> q gives 2, 0, 0, 1 -> 30 + 10 + 10 + 20 = 70.
+    np.testing.assert_allclose(eqs.g(y), [70.0])
+
+    # Non-nested gather x[q[i]] rejects negative and overflow targets and bad offsets.
+    i3 = Idx("i", 3)
+    for bad_q in ([2.0, 0.0, -1.0], [2.0, 0.0, 3.0]):
+        mn = Model()
+        mn.x = Var("x", np.array([10.0, 20.0, 30.0]))
+        mn.q = Param("q", bad_q)
+        with pytest.raises(IndexError, match="outside axis"):
+            LoopEqn("f_single_bad", outer_index=i3, body=mn.x[mn.q[i3]], model=mn)
+
+    mn_ok = Model()
+    mn_ok.x = Var("x", np.array([10.0, 20.0, 30.0]))
+    mn_ok.q = Param("q", [2.0, 0.0, 1.0])
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f_single_off", outer_index=i3, body=mn_ok.x[mn_ok.q[i3 - 1]], model=mn_ok)
+    # Empty non-nested Sum skips unreachable out-of-range gather.
+    j_e = Idx("j")
+    mn_ok.f_empty = LoopEqn("f_empty", outer_index=i3,
+                            body=Sum(mn_ok.x[mn_ok.q[j_e - 1]], (j_e, 0, -1)),
+                            model=mn_ok)
+    eqs_e, y_e = mn_ok.create_instance()
+    np.testing.assert_array_equal(eqs_e.g(y_e), np.zeros(3))
+
+    # P2-4: reduction_sparsity short-circuits when n_outer == 0.
+    dk = sp.Idx("_sz_loop_dk")
+    k3 = Idx("k", 3)
+    q_b = sp.IndexedBase("q")
+    expr = sp.Sum(sp.KroneckerDelta(q_b[k3 - 1], dk), (k3, 0, 2))
+    assert list(reduction_sparsity(expr, i3, dk, {"q": mn_ok.q}, 0, 3)) == []
+
+
+def test_structural_index_param_mutation_guard_allows_numeric_hot_update(tmp_path):
+    """Mutating a structural index Param fails in O(1); numeric Params stay hot-mutable."""
+    cache_dir = str(tmp_path)
+    x0 = np.array([1.0, 2.5, -0.4])
+
+    def _build(q_vals, gain_vals):
+        m = Model()
+        m.x = Var("x", x0)
+        m.q = Param("q", q_vals)
+        m.gain = Param("gain", gain_vals)
+        i, j, k = Idx("i", 3), Idx("j", 2), Idx("k", 2)
+        m.f = LoopEqn("f", outer_index=i,
+                      body=m.gain[i] * Sum(Sum(m.x[m.q[i]], j), k), model=m)
+        eqs, y = m.create_instance()
+        num = made_numerical(eqs, y, backend="module", directory=cache_dir, jit=True)
+        return m, eqs, y, num
+
+    _, _, y, num = _build([2.0, 0.0, 1.0], [1.0, 2.0, 3.0])
+    q_idx = np.array([2, 0, 1])
+    gain0 = np.array([1.0, 2.0, 3.0])
+    j0 = 4.0 * gain0[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, num.p), j0 @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j0, atol=1e-14)
+
+    # All runtime mutation vectors on structural index Param q must raise ValueError.
+    with pytest.raises(ValueError, match="read-only"):
+        num.p["q"][:] = [1.0, 2.0, 0.0]
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.p["q"] = np.array([1.0, 2.0, 0.0])
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.p.update({"q": np.array([1.0, 2.0, 0.0])})
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.p |= {"q": np.array([1.0, 2.0, 0.0])}
+    p_bad = dict(num.p)
+    p_bad["q"] = np.array([1.0, 2.0, 0.0])
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.F(x0, p_bad)
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.J(x0, p_bad)
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        num.J_data(x0, p_bad)
+
+    # Ordinary numeric Param gain remains freely hot-mutable in place, by key, and via dict copy.
+    num.p["gain"][:] = [4.0, 5.0, 6.0]
+    j1 = 4.0 * np.array([4.0, 5.0, 6.0])[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, num.p), j1 @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j1, atol=1e-14)
+
+    num.p["gain"] = np.array([0.5, -1.5, 2.0])
+    j2 = 4.0 * np.array([0.5, -1.5, 2.0])[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, num.p), j2 @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, num.p).toarray(), j2, atol=1e-14)
+
+    p_gain_copy = dict(num.p)
+    p_gain_copy["gain"] = np.array([2.0, 1.0, 0.5])
+    j3 = 4.0 * np.array([2.0, 1.0, 0.5])[:, None] * np.eye(3)[q_idx]
+    np.testing.assert_allclose(num.F(x0, p_gain_copy), j3 @ x0, atol=1e-14)
+    np.testing.assert_allclose(num.J(x0, p_gain_copy).toarray(), j3, atol=1e-14)
+
+    # Rebuilding with a new structural q in the same cache directory works cleanly.
+    _, _, _, num2 = _build([1.0, 2.0, 0.0], [1.0, 2.0, 3.0])
+    j_rebuilt = 4.0 * gain0[:, None] * np.eye(3)[[1, 2, 0]]
+    np.testing.assert_allclose(num2.F(x0, num2.p), j_rebuilt @ x0, atol=1e-14)
+    np.testing.assert_allclose(num2.J(x0, num2.p).toarray(), j_rebuilt, atol=1e-14)
+
+
+def test_nonlinear_sin_with_integral_float_gather_jit(tmp_path):
+    """sin(x[q[i]]) with float64 q routes cleanly to LoopEqnDiff while int q stays vectorized."""
+    from Solverz import sin
+    from Solverz.equation.eqn import LoopEqnDiff
+
+    x0 = np.array([0.3, -0.7, 1.1])
+    q_int = np.array([2, 0, 1], dtype=int)
+
+    m_flt = Model()
+    m_flt.x = Var("x", x0)
+    m_flt.q = Param("q", q_int.astype(float))
+    i = Idx("i", 3)
+    m_flt.f = LoopEqn("f", outer_index=i, body=sin(m_flt.x[m_flt.q[i]]), model=m_flt)
+    eqs, y = m_flt.create_instance()
+    assert isinstance(m_flt.f.derivatives["x"], LoopEqnDiff)
+
+    f_ref = np.sin(x0[q_int])
+    j_ref = np.diag(np.cos(x0[q_int])) @ np.eye(3)[q_int]
+    np.testing.assert_allclose(eqs.g(y), f_ref, atol=1e-14)
+    num = made_numerical(eqs, y, backend="module", directory=str(tmp_path / "flt"), jit=True)
+    np.testing.assert_allclose(num.F(x0, num.p), f_ref, atol=1e-14)
+    jac = num.J(x0, num.p)
+    assert jac.nnz == 3
+    np.testing.assert_allclose(jac.toarray(), j_ref, atol=1e-14)
+
+    eps = 1e-7
+    j_fd = np.zeros((3, 3))
+    for col in range(3):
+        xp, xm = x0.copy(), x0.copy()
+        xp[col] += eps
+        xm[col] -= eps
+        j_fd[:, col] = (num.F(xp, num.p) - num.F(xm, num.p)) / (2 * eps)
+    np.testing.assert_allclose(jac.toarray(), j_fd, atol=1e-8)
+
+    # Integer-dtype q retains the vectorized Phase J2 EqnDiff path.
+    m_int = Model()
+    m_int.x = Var("x", x0)
+    m_int.q = Param("q", q_int, dtype=int)
+    m_int.f = LoopEqn("f", outer_index=i, body=sin(m_int.x[m_int.q[i]]), model=m_int)
+    eqs_i, y_i = m_int.create_instance()
+    assert not isinstance(m_int.f.derivatives["x"], LoopEqnDiff)
+    num_i = made_numerical(eqs_i, y_i, backend="module", directory=str(tmp_path / "int"), jit=True)
+    np.testing.assert_allclose(num_i.J(x0, num_i.p).toarray(), j_ref, atol=1e-14)
+
+
 @pytest.mark.parametrize("case", ["linear", "nonlinear", "sparse"])
 def test_empty_nested_reduction_jit_module_loop_eqn_diff(case, tmp_path):
     from Solverz.equation.eqn import LoopEqnDiff

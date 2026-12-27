@@ -541,7 +541,9 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
             Ma = np.asarray(M)
             _feed(h, ('M_dense', Ma.shape, str(Ma.dtype)))
 
-    # Parameter schema, static sparse 2-D values, and integer/IdxParam arrays
+    # Parameter schema, static sparse 2-D values, and structural index arrays
+    from Solverz.num_api.num_eqn import structural_index_params
+    structural_idx_names = structural_index_params(eqs)
     _feed(h, ('PARAM', len(eqs.PARAM)))
     for pname, param in eqs.PARAM.items():
         is_sp = bool(getattr(param, 'sparse', False))
@@ -564,7 +566,8 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
             else:
                 arr = np.asarray(v)
                 _feed(h, (arr.shape, str(arr.dtype), int(arr.size == 1)))
-                if isinstance(param, IdxParam) or np.issubdtype(arr.dtype, np.integer):
+                if (isinstance(param, IdxParam) or np.issubdtype(arr.dtype, np.integer)
+                        or pname in structural_idx_names):
                     _feed(h, arr)
 
     # Equations in declaration order
@@ -718,6 +721,8 @@ def _wrap_numerical(eqs, module, p, *, make_hvp: bool, eqn_type: str | None = No
     if make_hvp:
         num.HVP = module.Hvp_
     num.module = module
+    from Solverz.num_api.num_eqn import guard_structural_params
+    guard_structural_params(num, eqs)
     return num
 
 

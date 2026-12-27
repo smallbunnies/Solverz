@@ -125,3 +125,193 @@ class nDAE:
         self.p = p
         self.J_data = _resolve_j_data(J, J_data)
         self.jac_pattern = _resolve_jac_pattern(J, jac_pattern)
+
+
+class _GuardedParamDict(dict):
+    """Parameter dict blocking O(1) replacement or removal of structural index Params."""
+
+    def __init__(self, mapping, frozen_arrays, frozen_id):
+        super().__init__(mapping)
+        self._frozen = frozen_arrays
+        self._frozen_id = frozen_id
+
+    def _reject(self, key):
+        raise ValueError(
+            f"Structural index parameter {key!r} determines compiled Jacobian "
+            f"sparsity and cannot be mutated at runtime; rebuild the numerical "
+            f"model after changing it."
+        )
+
+    def __setitem__(self, key, value):
+        if key in self._frozen and value is not self._frozen[key]:
+            self._reject(key)
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        if key in self._frozen:
+            self._reject(key)
+        super().__delitem__(key)
+
+    def pop(self, key, *args):
+        if key in self._frozen:
+            self._reject(key)
+        return super().pop(key, *args)
+
+    def popitem(self):
+        if self._frozen and len(self) > 0:
+            last_key = next(reversed(self))
+            if last_key in self._frozen:
+                self._reject(last_key)
+        return super().popitem()
+
+    def clear(self):
+        if self._frozen:
+            self._reject(next(iter(self._frozen)))
+        super().clear()
+
+    def update(self, other=(), **kwargs):
+        if other:
+            items = other.items() if hasattr(other, 'items') else other
+            for k, v in items:
+                if k in self._frozen and v is not self._frozen[k]:
+                    self._reject(k)
+        for k, v in kwargs.items():
+            if k in self._frozen and v is not self._frozen[k]:
+                self._reject(k)
+        super().update(other, **kwargs)
+
+    def setdefault(self, key, default=None):
+        if key in self._frozen:
+            return self[key]
+        return super().setdefault(key, default)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+
+def structural_index_params(eqs) -> set:
+    """Return names of static 1-D Params used as structural indices in LoopEqns."""
+    import sympy as sp
+    from sympy.functions.special.tensor_functions import KroneckerDelta
+    from Solverz.equation.loop_eqn import LoopEqn
+    from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+    names = set()
+    for eqn in getattr(eqs, 'EQNs', {}).values():
+        if not isinstance(eqn, LoopEqn):
+            continue
+        var_map = eqn.var_map
+
+        def _collect_from(sub_expr):
+            for inner in sub_expr.atoms(sp.Indexed):
+                nm = inner.base.name
+                obj = var_map.get(nm)
+                if (isinstance(obj, ParamBase)
+                        and not isinstance(obj, TimeSeriesParam)
+                        and not getattr(obj, 'triggerable', False)
+                        and obj.dim == 1):
+                    names.add(nm)
+
+        def _scan(expr):
+            if expr is None or not hasattr(expr, 'atoms'):
+                return
+            for idx_node in expr.atoms(sp.Indexed):
+                for sub in idx_node.indices:
+                    _collect_from(sub)
+            for kd in expr.atoms(KroneckerDelta):
+                for side in kd.args[:2]:
+                    _collect_from(side)
+
+        _scan(eqn.body)
+        for diff in getattr(eqn, 'derivatives', {}).values():
+            _scan(getattr(diff, 'canonical', None))
+    return names
+
+
+def guard_structural_params(num, eqs) -> None:
+    """Attach an O(1) mutation guard for structural index Params on ``num``.
+
+    Marks each structural index array read-only in place (O(1), zero copy),
+    wraps ``num.p`` in ``_GuardedParamDict`` to reject key replacement, and
+    checks external parameter dicts by pointer identity only — zero per-call
+    array scanning, and zero wrapper overhead when no structural index Params
+    exist. Cached module callables share one guarded wrapper on the module so
+    warm cache hits preserve callable identity (``m2.F is m1.F``).
+    """
+    names = structural_index_params(eqs)
+    if not names or not isinstance(num.p, dict):
+        return
+    present = tuple(nm for nm in sorted(names) if nm in num.p)
+    if not present:
+        return
+
+    mod = getattr(num, 'module', None)
+    cache_key = (present, isinstance(num, nAE), hasattr(num, 'HVP'))
+    cached = getattr(mod, '_sz_structural_guard', None) if mod is not None else None
+    if cached is not None and cached['key'] == cache_key:
+        frozen = cached['frozen']
+        for nm in present:
+            arr = num.p[nm]
+            if isinstance(arr, np.ndarray):
+                arr.flags.writeable = False
+            num.p[nm] = frozen[nm]
+        num.p = _GuardedParamDict(num.p, frozen, cached['frozen_id'])
+        num.F = cached['F']
+        num.J = cached['J']
+        num.J_data = cached['J_data']
+        if 'HVP' in cached:
+            num.HVP = cached['HVP']
+        return
+
+    frozen = {}
+    for nm in present:
+        arr = num.p[nm]
+        if isinstance(arr, np.ndarray):
+            arr.flags.writeable = False
+        frozen[nm] = arr
+
+    frozen_id = object()
+    guarded_p = _GuardedParamDict(num.p, frozen, frozen_id)
+    num.p = guarded_p
+    frozen_items = tuple(frozen.items())
+    p_idx = 1 if isinstance(num, nAE) else 2
+
+    def _verify_p(args, kwargs):
+        p_arg = args[p_idx] if len(args) > p_idx else kwargs.get('p_')
+        if getattr(p_arg, '_frozen_id', None) is frozen_id:
+            return
+        if not isinstance(p_arg, dict):
+            return
+        for nm, expected in frozen_items:
+            if p_arg.get(nm) is not expected:
+                guarded_p._reject(nm)
+
+    def _wrap(fn):
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            _verify_p(args, kwargs)
+            return fn(*args, **kwargs)
+        return wrapped
+
+    orig_J = num.J
+    num.F = _wrap(num.F)
+    num.J = _wrap(orig_J)
+    num.J_data = _wrap(num.J_data)
+    if hasattr(orig_J, '_solverz_j_data'):
+        num.J._solverz_j_data = num.J_data
+    if hasattr(orig_J, '_solverz_jac_pattern'):
+        num.J._solverz_jac_pattern = orig_J._solverz_jac_pattern
+    entry = {
+        'key': cache_key,
+        'frozen': frozen,
+        'frozen_id': frozen_id,
+        'F': num.F,
+        'J': num.J,
+        'J_data': num.J_data,
+    }
+    if hasattr(num, 'HVP'):
+        num.HVP = _wrap(num.HVP)
+        entry['HVP'] = num.HVP
+    if mod is not None:
+        mod._sz_structural_guard = entry

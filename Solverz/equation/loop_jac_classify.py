@@ -1080,7 +1080,9 @@ def _translate_index_scalar_to_vec(
                 gather_name = ix.base.name
                 gather_obj = var_map.get(gather_name)
                 if not (isinstance(gather_obj, ParamBase)
-                        and gather_obj.dim == 1):
+                        and gather_obj.dim == 1
+                        and gather_obj.v is not None
+                        and np.issubdtype(np.asarray(gather_obj.v).dtype, np.integer)):
                     return None
                 gather_para = Para(gather_name, dim=1)
                 if isinstance(sol_obj, ParamBase) and sol_obj.dim == 1:
@@ -1151,8 +1153,9 @@ def _indirect_kd_is_identity(
         map_obj = var_map.get(map_name)
         if not (isinstance(map_obj, ParamBase) and map_obj.dim == 1):
             continue
-        map_v = np.asarray(map_obj.v, dtype=np.int64).reshape(-1)
-        if len(map_v) != n_outer:
+        from Solverz.equation.reduce import _as_int_gather
+        map_v = _as_int_gather(map_obj.v)
+        if map_v is None or len(map_v) != n_outer:
             continue
         if n_diff != n_outer:
             continue

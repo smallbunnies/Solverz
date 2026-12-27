@@ -265,30 +265,73 @@ def _index_bounds(expr, env, var_map):
         if not values.size:
             return None
         return int(values.min()), int(values.max())
+    if isinstance(expr, sp.Indexed) and len(expr.indices) == 1:
+        from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+        obj = var_map.get(expr.base.name)
+        if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
+                or obj.triggerable or obj.dim != 1):
+            return None
+        gather = _as_int_gather(obj.v)
+        if gather is None:
+            return None
+        inner = _index_bounds(expr.indices[0], env, var_map)
+        if inner is None:
+            return None
+        lo, hi = inner
+        if lo < 0 or hi >= gather.size:
+            raise IndexError(
+                f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                f"outside axis of length {gather.size}")
+        window = gather[lo:hi + 1]
+        if not window.size:
+            return None
+        return int(window.min()), int(window.max())
     if isinstance(expr, sp.Add):
         terms = {}
         constant = 0
+        extra_lo = 0
+        extra_hi = 0
         for arg in expr.args:
             sub = _index(arg, env, var_map)
-            if sub is None:
-                return None
-            axis, values = sub
-            if not values.size:
-                return None
-            if axis == _ONE:
-                constant += int(values[0])
+            if sub is not None:
+                axis, values = sub
+                if not values.size:
+                    return None
+                if axis == _ONE:
+                    constant += int(values[0])
+                else:
+                    terms[axis] = terms.get(axis, 0) + values
             else:
-                terms[axis] = terms.get(axis, 0) + values
-        if not terms:
-            return constant, constant
-        lo = constant + sum(int(v.min()) for v in terms.values())
-        hi = constant + sum(int(v.max()) for v in terms.values())
+                b = _index_bounds(arg, env, var_map)
+                if b is None:
+                    return None
+                extra_lo += b[0]
+                extra_hi += b[1]
+        lo = constant + extra_lo + sum(int(v.min()) for v in terms.values())
+        hi = constant + extra_hi + sum(int(v.max()) for v in terms.values())
         return lo, hi
+    if isinstance(expr, sp.Mul):
+        coeff = 1
+        inner_bounds = None
+        for arg in expr.args:
+            if isinstance(arg, sp.Integer):
+                coeff *= int(arg)
+            elif inner_bounds is None:
+                inner_bounds = _index_bounds(arg, env, var_map)
+                if inner_bounds is None:
+                    return None
+            else:
+                return None
+        if inner_bounds is None:
+            return coeff, coeff
+        a, b = coeff * inner_bounds[0], coeff * inner_bounds[1]
+        return (a, b) if a <= b else (b, a)
     return None
 
 
-def check_nested_reads(body, outer, n_outer, var_map):
-    """Validate static indices of reachable Var/Param reads in nested reductions."""
+def check_loop_reads(body, outer, n_outer, var_map):
+    """Validate static indices of reachable Var/Param reads in a LoopEqn body."""
     if n_outer <= 0:
         return
     stack = [(body, {outer: (_ROW, 0, n_outer)})]
@@ -312,11 +355,14 @@ def check_nested_reads(body, outer, n_outer, var_map):
                     bounds = _index_bounds(index, env, var_map)
                     if bounds is not None and (bounds[0] < 0 or bounds[1] >= extent):
                         raise IndexError(
-                            f"LoopEqn nested read {node}: index {index} "
+                            f"LoopEqn read {node}: index {index} "
                             f"outside axis of length {extent}")
             stack.extend((ix, env) for ix in node.indices)
             continue
         stack.extend((arg, env) for arg in node.args)
+
+
+check_nested_reads = check_loop_reads
 
 
 def _shifted_delta(expr, env, var_map, n_diff):
@@ -394,6 +440,8 @@ def reduction_sparsity(expr, outer, diff, var_map, n_outer, n_diff):
     """
     from Solverz.equation.param import ParamBase
 
+    if n_outer <= 0 or n_diff <= 0:
+        return
     patterns = {}
     domains = {outer.name: (_ROW, 0, n_outer), diff.name: (_COL, 0, n_diff)}
 
