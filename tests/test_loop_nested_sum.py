@@ -913,16 +913,52 @@ def test_large_nonlinear_gather_domain_avoids_false_rejection():
         eqs, y = m.create_instance()
         np.testing.assert_allclose(eqs.g(y), [4225 * 2.5], atol=1e-12)
 
-    # Reachable witness (j=1, k=1 for j*k; j=1, k=0 for (j-k)**2) still raises IndexError.
-    q_hit = np.zeros(4097, dtype=int)
-    q_hit[1] = -1
-    for expr_kind in ("prod", "sqdiff"):
-        m = Model()
-        m.x = Var("x", np.array([2.5, -1.0]))
-        m.q = Param("q", q_hit.copy(), dtype=int)
-        idx_expr = j * k if expr_kind == "prod" else (j - k) ** 2
-        with pytest.raises(IndexError, match="outside axis"):
-            LoopEqn("f", outer_index=i, body=Sum(Sum(m.x[m.q[idx_expr]], j), k), model=m)
+    # Reachable hits — both corner-neighbor (q[1]=-1) and interior (q[4]=-1) — must raise IndexError.
+    for bad_slot in (1, 4):
+        q_hit = np.zeros(4097, dtype=int)
+        q_hit[bad_slot] = -1
+        for expr_kind in ("prod", "sqdiff"):
+            m = Model()
+            m.x = Var("x", np.array([2.5, -1.0]))
+            m.q = Param("q", q_hit.copy(), dtype=int)
+            idx_expr = j * k if expr_kind == "prod" else (j - k) ** 2
+            with pytest.raises(IndexError, match="outside axis"):
+                LoopEqn("f", outer_index=i, body=Sum(Sum(m.x[m.q[idx_expr]], j), k), model=m)
+
+    # Chunked vectorized reachability (> 65536 combinations): 300*300 = 90_000.
+    # 89989 is prime > 299, unreachable by j * k for j, k in 0..299.
+    j300, k300 = Idx("j", 300), Idx("k", 300)
+    q_chunk_ok = np.zeros(300 * 300, dtype=int)
+    q_chunk_ok[89989] = -1
+    m_chunk_ok = Model()
+    m_chunk_ok.x = Var("x", np.array([2.5]))
+    m_chunk_ok.q = Param("q", q_chunk_ok, dtype=int)
+    LoopEqn("f", outer_index=i, body=Sum(Sum(m_chunk_ok.x[m_chunk_ok.q[j300 * k300]], j300), k300), model=m_chunk_ok)
+
+    q_chunk_bad = np.zeros(300 * 300, dtype=int)
+    q_chunk_bad[4] = -1
+    m_chunk_bad = Model()
+    m_chunk_bad.x = Var("x", np.array([2.5]))
+    m_chunk_bad.q = Param("q", q_chunk_bad, dtype=int)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f", outer_index=i, body=Sum(Sum(m_chunk_bad.x[m_chunk_bad.q[j300 * k300]], j300), k300), model=m_chunk_bad)
+
+    # Oversized domain (> 1_000_000 combinations): valid q stays O(len(q)) fast path,
+    # while invalid interval entries conservatively raise IndexError.
+    j_big, k_big = Idx("j", 1001), Idx("k", 1001)
+    q_big = np.zeros(1001 * 1001, dtype=int)
+    m_big_ok = Model()
+    m_big_ok.x = Var("x", np.array([2.5]))
+    m_big_ok.q = Param("q", q_big, dtype=int)
+    LoopEqn("f", outer_index=i, body=Sum(Sum(m_big_ok.x[m_big_ok.q[j_big * k_big]], j_big), k_big), model=m_big_ok)
+
+    q_big_bad = q_big.copy()
+    q_big_bad[4] = -1
+    m_big_bad = Model()
+    m_big_bad.x = Var("x", np.array([2.5]))
+    m_big_bad.q = Param("q", q_big_bad, dtype=int)
+    with pytest.raises(IndexError, match="outside axis"):
+        LoopEqn("f", outer_index=i, body=Sum(Sum(m_big_bad.x[m_big_bad.q[j_big * k_big]], j_big), k_big), model=m_big_bad)
 
     # Genuine gather overflow (4096 >= 4000 attained at j=64, k=64) still raises IndexError.
     m_short = Model()
@@ -955,3 +991,100 @@ def test_large_nonlinear_gather_domain_avoids_false_rejection():
     m_bad.q = Param("q", np.array([0, -1, 0, 0], dtype=int), dtype=int)
     with pytest.raises(IndexError, match="outside axis"):
         LoopEqn("f", outer_index=i, body=Sum(Sum(m_bad.x[m_bad.q[j2 * k2]], j2), k2), model=m_bad)
+
+
+def test_multiple_instances_shared_model_isolated_derivatives_and_restore(tmp_path):
+    """Creating instance B after mutating q must not corrupt instance A's LoopEqnDiff."""
+    x0 = np.array([1.0, 2.0, 3.0])
+    gain0 = np.array([1.0, 2.0, 3.0])
+
+    m = Model()
+    m.x = Var("x", x0)
+    m.gain = Param("gain", gain0)
+    m.q = Param("q", np.array([2.0, 0.0, 1.0]))
+    q_view = m.q.v.view()
+    i, j, k = Idx("i", 3), Idx("j", 2), Idx("k", 2)
+    m.f = LoopEqn(
+        "f",
+        outer_index=i,
+        body=m.gain[i] * Sum(Sum(m.x[m.q[i]], j), k),
+        model=m,
+    )
+
+    eqs_a, y_a = m.create_instance()
+    q_view[:] = [1.0, 2.0, 0.0]
+    eqs_b, y_b = m.create_instance()
+
+    shared_dir = str(tmp_path / "shared")
+    cold_dir = str(tmp_path / "cold")
+    num_b = made_numerical(eqs_b, y_b, backend="module", directory=shared_dir, jit=True)
+    q_b = np.array([1, 2, 0], dtype=int)
+    np.testing.assert_allclose(num_b.F(x0, num_b.p), 4.0 * gain0 * x0[q_b], atol=1e-13)
+    np.testing.assert_allclose(
+        num_b.J(x0, num_b.p).toarray(), np.diag(4.0 * gain0) @ np.eye(3)[q_b], atol=1e-13
+    )
+
+    # Restore q back to [2, 0, 1]; A must still have its own [2, 0, 1] LoopEqnDiff.
+    q_view[:] = [2.0, 0.0, 1.0]
+    q_a = np.array([2, 0, 1], dtype=int)
+    f_a_ref = 4.0 * gain0 * x0[q_a]
+    j_a_ref = np.diag(4.0 * gain0) @ np.eye(3)[q_a]
+
+    for cache_dir in (cold_dir, shared_dir, shared_dir):
+        num_a = made_numerical(eqs_a, y_a, backend="module", directory=cache_dir, jit=True)
+        np.testing.assert_allclose(num_a.F(x0, num_a.p), f_a_ref, atol=1e-13)
+        jac_a = num_a.J(x0, num_a.p).toarray()
+        np.testing.assert_allclose(jac_a, j_a_ref, atol=1e-13)
+        eps = 1e-7
+        j_fd = np.zeros((3, 3))
+        for col in range(3):
+            xp, xm = x0.copy(), x0.copy()
+            xp[col] += eps
+            xm[col] -= eps
+            j_fd[:, col] = (num_a.F(xp, num_a.p) - num_a.F(xm, num_a.p)) / (2 * eps)
+        np.testing.assert_allclose(jac_a, j_fd, atol=1e-8)
+
+    # B is now stale while q is [2, 0, 1]; num_b remains isolated on its snapshot.
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        made_numerical(eqs_b, y_b, backend="module", directory=shared_dir, jit=True)
+    np.testing.assert_allclose(
+        num_b.J(x0, num_b.p).toarray(), np.diag(4.0 * gain0) @ np.eye(3)[q_b], atol=1e-13
+    )
+
+    # Even if someone manually re-derives A.EQNs["f"] under mutated q and then restores q,
+    # the per-derivative digest check catches the mismatch.
+    q_view[:] = [1.0, 2.0, 0.0]
+    eqs_a.EQNs["f"].derive_derivative()
+    q_view[:] = [2.0, 0.0, 1.0]
+    with pytest.raises(ValueError, match="Structural index parameter"):
+        made_numerical(eqs_a, y_a, backend="module", directory=cold_dir, jit=True)
+
+
+def test_structural_digest_single_scan_per_build(tmp_path, monkeypatch):
+    """made_numerical scans structural index Params at most once on cold and warm builds."""
+    import Solverz.num_api.num_eqn as num_eqn_mod
+
+    m = Model()
+    m.x = Var("x", np.array([1.0, 2.0, 3.0]))
+    m.gain = Param("gain", np.array([10.0, 20.0, 30.0]))
+    m.q = Param("q", np.array([2, 0, 1], dtype=int), dtype=int)
+    i = Idx("i", 3)
+    m.f = LoopEqn("f", outer_index=i, body=m.x[i] + m.gain[m.q[i]], model=m)
+    eqs, y = m.create_instance()
+
+    calls = [0]
+    orig_digest = num_eqn_mod._structural_value_digest
+
+    def _counting_digest(val):
+        calls[0] += 1
+        return orig_digest(val)
+
+    monkeypatch.setattr(num_eqn_mod, "_structural_value_digest", _counting_digest)
+
+    cache_dir = str(tmp_path / "single_scan")
+    made_numerical(eqs, y, backend="module", directory=cache_dir, jit=False)
+    assert calls[0] == 1
+
+    calls[0] = 0
+    made_numerical(eqs, y, backend="module", directory=cache_dir, jit=False)
+    assert calls[0] == 1

@@ -206,42 +206,49 @@ class _GuardedParamDict(dict):
         return self
 
 
-def structural_index_params(eqs) -> set:
-    """Return names of static 1-D Params used as structural indices in LoopEqns."""
+def _structural_index_params_for_eqn(eqn) -> set:
+    """Return names of static 1-D Params used as structural indices in one LoopEqn."""
     import sympy as sp
     from sympy.functions.special.tensor_functions import KroneckerDelta
     from Solverz.equation.loop_eqn import LoopEqn
     from Solverz.equation.param import ParamBase, TimeSeriesParam
 
+    if not isinstance(eqn, LoopEqn):
+        return set()
+    names = set()
+    var_map = eqn.var_map
+
+    def _collect_from(sub_expr):
+        for inner in sub_expr.atoms(sp.Indexed):
+            nm = inner.base.name
+            obj = var_map.get(nm)
+            if (isinstance(obj, ParamBase)
+                    and not isinstance(obj, TimeSeriesParam)
+                    and not getattr(obj, 'triggerable', False)
+                    and obj.dim == 1):
+                names.add(nm)
+
+    def _scan(expr):
+        if expr is None or not hasattr(expr, 'atoms'):
+            return
+        for idx_node in expr.atoms(sp.Indexed):
+            for sub in idx_node.indices:
+                _collect_from(sub)
+        for kd in expr.atoms(KroneckerDelta):
+            for side in kd.args[:2]:
+                _collect_from(side)
+
+    _scan(eqn.body)
+    for diff in getattr(eqn, 'derivatives', {}).values():
+        _scan(getattr(diff, 'canonical', None))
+    return names
+
+
+def structural_index_params(eqs) -> set:
+    """Return names of static 1-D Params used as structural indices in LoopEqns."""
     names = set()
     for eqn in getattr(eqs, 'EQNs', {}).values():
-        if not isinstance(eqn, LoopEqn):
-            continue
-        var_map = eqn.var_map
-
-        def _collect_from(sub_expr):
-            for inner in sub_expr.atoms(sp.Indexed):
-                nm = inner.base.name
-                obj = var_map.get(nm)
-                if (isinstance(obj, ParamBase)
-                        and not isinstance(obj, TimeSeriesParam)
-                        and not getattr(obj, 'triggerable', False)
-                        and obj.dim == 1):
-                    names.add(nm)
-
-        def _scan(expr):
-            if expr is None or not hasattr(expr, 'atoms'):
-                return
-            for idx_node in expr.atoms(sp.Indexed):
-                for sub in idx_node.indices:
-                    _collect_from(sub)
-            for kd in expr.atoms(KroneckerDelta):
-                for side in kd.args[:2]:
-                    _collect_from(side)
-
-        _scan(eqn.body)
-        for diff in getattr(eqn, 'derivatives', {}).values():
-            _scan(getattr(diff, 'canonical', None))
+        names.update(_structural_index_params_for_eqn(eqn))
     return names
 
 
@@ -258,15 +265,37 @@ def _structural_value_digest(val) -> bytes:
     return h.digest()
 
 
-def _structural_content_digest(mapping, present) -> bytes:
+def _structural_content_digest(mapping, present, precomputed=None) -> bytes:
     """Compute a build-time content digest of structural index arrays."""
     h = hashlib.blake2b(digest_size=16)
     for nm in present:
         h.update(nm.encode('utf-8'))
         h.update(b'\0')
-        h.update(_structural_value_digest(mapping[nm]))
+        val = mapping[nm]
+        cached = precomputed.get(nm) if precomputed is not None else None
+        if cached is not None and cached[0] == id(val):
+            h.update(cached[1])
+        else:
+            h.update(_structural_value_digest(val))
         h.update(b'\0')
     return h.digest()
+
+
+def structural_param_digests_for_eqn(eqn, eqs_param=None) -> Dict[str, bytes]:
+    """Compute lightweight 16-byte blake2b digests for one LoopEqn's structural Params."""
+    names = _structural_index_params_for_eqn(eqn)
+    if not names:
+        return {}
+    digests = {}
+    var_map = getattr(eqn, 'var_map', {})
+    for nm in names:
+        obj = var_map.get(nm)
+        if obj is None and eqs_param is not None:
+            obj = eqs_param.get(nm)
+        val = getattr(obj, 'v', None) if obj is not None else None
+        if val is not None:
+            digests[nm] = _structural_value_digest(val)
+    return digests
 
 
 def record_structural_param_digests(eqs, eqn=None) -> None:
@@ -287,25 +316,47 @@ def record_structural_param_digests(eqs, eqn=None) -> None:
         eqs._structural_param_digests = digests
     eqs_param = getattr(eqs, 'PARAM', {})
     for target in targets:
-        # Collect structural names for this LoopEqn only.
-        class _OneEqnView:
-            EQNs = {target.name: target}
+        pre = getattr(target, '_structural_param_digests', None)
+        eqn_digests = pre if pre is not None else structural_param_digests_for_eqn(target, eqs_param)
+        for nm, d in eqn_digests.items():
+            if nm in digests and digests[nm] != d:
+                raise ValueError(
+                    f"Structural index parameter {nm!r} changed during model "
+                    f"instantiation; recreate with m.create_instance()."
+                )
+            digests[nm] = d
 
-        for nm in structural_index_params(_OneEqnView()):
-            obj = target.var_map.get(nm) or eqs_param.get(nm)
-            val = getattr(obj, 'v', None) if obj is not None else None
-            if val is not None:
-                digests[nm] = _structural_value_digest(val)
 
+def verify_structural_param_digests(eqs) -> Dict[str, Tuple[int, bytes]]:
+    """Verify structural index Params on ``eqs`` and its derivatives have not mutated.
 
-def verify_structural_param_digests(eqs) -> None:
-    """Verify structural index Params on ``eqs`` have not mutated since instantiation/FormJac."""
-    digests = getattr(eqs, '_structural_param_digests', None)
-    if not digests:
-        return
+    Returns ``{param_name: (id(val), digest_bytes)}`` for the verified current
+    values so downstream build steps can reuse the single blake2b scan.
+    """
+    expected: Dict[str, bytes] = {}
+    eqs_digests = getattr(eqs, '_structural_param_digests', None)
+    if eqs_digests:
+        expected.update(eqs_digests)
+    eqns = tuple(getattr(eqs, 'EQNs', {}).values())
+    for eqn in eqns:
+        for diff in getattr(eqn, 'derivatives', {}).values():
+            dd = getattr(diff, '_structural_param_digests', None)
+            if not dd:
+                continue
+            for nm, d in dd.items():
+                if nm in expected and expected[nm] != d:
+                    raise ValueError(
+                        f"Structural index parameter {nm!r} on derivative "
+                        f"{getattr(diff, 'name', '')!r} does not match model "
+                        f"instantiation; recreate with m.create_instance() "
+                        f"before rebuilding."
+                    )
+                expected[nm] = d
+    if not expected:
+        return {}
     eqs_param = getattr(eqs, 'PARAM', {})
-    eqns = getattr(eqs, 'EQNs', {}).values()
-    for nm, expected in digests.items():
+    current: Dict[str, Tuple[int, bytes]] = {}
+    for nm, exp_digest in expected.items():
         vals = []
         seen_ids = set()
         obj = eqs_param.get(nm)
@@ -320,12 +371,23 @@ def verify_structural_param_digests(eqs) -> None:
                 if v2 is not None and id(v2) not in seen_ids:
                     vals.append(v2)
                     seen_ids.add(id(v2))
-        if not vals or any(_structural_value_digest(v) != expected for v in vals):
+        if not vals:
             raise ValueError(
                 f"Structural index parameter {nm!r} changed after model "
                 f"instantiation/FormJac; recreate with m.create_instance() "
                 f"before rebuilding."
             )
+        for idx_v, v in enumerate(vals):
+            d = _structural_value_digest(v)
+            if d != exp_digest:
+                raise ValueError(
+                    f"Structural index parameter {nm!r} changed after model "
+                    f"instantiation/FormJac; recreate with m.create_instance() "
+                    f"before rebuilding."
+                )
+            if idx_v == 0:
+                current[nm] = (id(v), d)
+    return current
 
 
 class _GuardCacheEntry:
@@ -346,7 +408,7 @@ class _GuardCacheEntry:
         self.HVP = HVP
 
 
-def guard_structural_params(num, eqs) -> None:
+def guard_structural_params(num, eqs, *, structural_digests=None) -> None:
     """Attach an O(1) mutation guard for structural index Params on ``num``.
 
     Copies each structural index array once at build time into a detached
@@ -367,7 +429,7 @@ def guard_structural_params(num, eqs) -> None:
         return
 
     mod = getattr(num, 'module', None)
-    digest = _structural_content_digest(num.p, present)
+    digest = _structural_content_digest(num.p, present, precomputed=structural_digests)
     cache_key = (present, isinstance(num, nAE), hasattr(num, 'HVP'), digest)
     guards = getattr(mod, '_sz_structural_guards', None) if mod is not None else None
     cached = guards.get(cache_key) if guards is not None else None

@@ -1,7 +1,7 @@
 """Logical finite reductions shared by loop kernels and structural AD."""
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import combinations, product
 import math
 
 import numpy as np
@@ -355,62 +355,86 @@ def _eval_index_grid(expr, grid, var_map):
     return eval_node(expr)
 
 
-def _exact_index_values(expr, env, var_map, max_points=4096):
-    """Evaluate exact reachable values of a small-domain static index expression."""
+def _check_exact_reachable_bounds(expr, env, var_map, extent, *,
+                                  chunk_target=65536, max_total=1_000_000):
+    """Verify exact reachable values of ``expr`` lie in ``[0, extent)``.
+
+    Uses chunked vectorized NumPy broadcasting over the active index axes and
+    short-circuits on the first invalid hit. Returns True if all reachable
+    combinations are within ``[0, extent)``, False if any reachable combination
+    is out of bounds (or if ``expr`` is statically evaluable and its domain
+    exceeds ``max_total`` while its interval over-approximation flagged an
+    invalid entry), or None if ``expr`` cannot be statically evaluated.
+    """
     free = sorted(
         s.name for s in expr.free_symbols
         if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
     )
-    total = 1
-    ranges = []
-    for name in free:
-        _, lo, stop = env[name]
-        span = max(0, stop - lo)
-        if span == 0:
-            return np.empty(0, dtype=np.int64)
-        total *= span
-        if total > max_points:
+    if not free:
+        vals = _eval_index_grid(expr, {}, var_map)
+        if vals is None:
             return None
-        ranges.append(np.arange(lo, stop, dtype=np.int64))
-    if free:
-        meshes = np.meshgrid(*ranges, indexing='ij')
-        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
-    else:
-        grid = {}
-    return _eval_index_grid(expr, grid, var_map)
+        return not (vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent))
 
-
-def _witness_index_values(expr, env, var_map, max_points=256):
-    """Evaluate deterministic reachable witness points (domain corners + neighbors)."""
-    free = sorted(
-        s.name for s in expr.free_symbols
-        if isinstance(s, (sp.Idx, sp.Symbol)) and s.name in env
-    )
+    ranges = []
     total = 1
-    samples = []
     for name in free:
         _, lo, stop = env[name]
         if stop <= lo:
-            return np.empty(0, dtype=np.int64)
-        hi = stop - 1
-        pts = sorted({lo, hi} | ({lo + 1} if lo + 1 < hi else set())
-                     | ({hi - 1} if hi - 1 > lo else set()))
-        total *= len(pts)
-        if total > max_points:
-            # Fall back to just endpoints (lo, hi) when many axes appear.
-            pts = [lo] if lo == hi else [lo, hi]
-        samples.append(np.array(pts, dtype=np.int64))
-    prod = 1
-    for s in samples:
-        prod *= s.size
-    if prod > max_points:
-        return None
-    if free:
-        meshes = np.meshgrid(*samples, indexing='ij')
-        grid = {nm: arr.ravel() for nm, arr in zip(free, meshes)}
-    else:
-        grid = {}
-    return _eval_index_grid(expr, grid, var_map)
+            return True
+        rng = np.arange(lo, stop, dtype=np.int64)
+        ranges.append(rng)
+        total *= rng.size
+
+    if total > max_total:
+        probe = {nm: rng[:1] for nm, rng in zip(free, ranges)}
+        vals = _eval_index_grid(expr, probe, var_map)
+        if vals is None:
+            return None
+        return False
+
+    n_axes = len(free)
+    inner_prod = 1
+    split = n_axes
+    while split > 0 and inner_prod * ranges[split - 1].size <= chunk_target:
+        split -= 1
+        inner_prod *= ranges[split].size
+
+    def _shape_for(ax_idx, arr):
+        shape = [1] * n_axes
+        shape[ax_idx] = arr.size
+        return arr.reshape(shape)
+
+    if split == 0:
+        grid = {free[k]: _shape_for(k, ranges[k]) for k in range(n_axes)}
+        vals = _eval_index_grid(expr, grid, var_map)
+        if vals is None:
+            return None
+        return not (vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent))
+
+    suffix_grid = {free[k]: _shape_for(k, ranges[k]) for k in range(split, n_axes)}
+    chunk_axis = split - 1
+    chunk_rng = ranges[chunk_axis]
+    chunk_step = max(1, chunk_target // inner_prod)
+    prefix_axes = range(chunk_axis)
+    prefix_iters = [ranges[k] for k in prefix_axes]
+    scalar_shape = (1,) * n_axes
+
+    for prefix_vals in product(*prefix_iters):
+        base_grid = dict(suffix_grid)
+        for k, pv in zip(prefix_axes, prefix_vals):
+            base_grid[free[k]] = np.array([pv], dtype=np.int64).reshape(scalar_shape)
+        for start in range(0, chunk_rng.size, chunk_step):
+            chunk_grid = dict(base_grid)
+            chunk_grid[free[chunk_axis]] = _shape_for(
+                chunk_axis, chunk_rng[start:start + chunk_step]
+            )
+            vals = _eval_index_grid(expr, chunk_grid, var_map)
+            if vals is None:
+                return None
+            if vals.size and (int(vals.min()) < 0 or int(vals.max()) >= extent):
+                return False
+    return True
 
 
 def _active_env_syms(expr, env):
@@ -458,22 +482,10 @@ def _index_bounds_ex(expr, env, var_map):
                 raise IndexError(
                     f"LoopEqn index gather {expr}: index {expr.indices[0]} "
                     f"outside axis of length {gather.size}")
-            exact_off = _exact_index_values(expr.indices[0], env, var_map)
-            if exact_off is not None:
-                if not exact_off.size:
-                    return None
-                if int(exact_off.min()) < 0 or int(exact_off.max()) >= gather.size:
-                    raise IndexError(
-                        f"LoopEqn index gather {expr}: index {expr.indices[0]} "
-                        f"outside axis of length {gather.size}")
-                vals = gather[exact_off]
-                return int(vals.min()), int(vals.max()), True, False
-            wit_off = _witness_index_values(expr.indices[0], env, var_map)
-            if wit_off is not None and wit_off.size:
-                if int(wit_off.min()) < 0 or int(wit_off.max()) >= gather.size:
-                    raise IndexError(
-                        f"LoopEqn index gather {expr}: index {expr.indices[0]} "
-                        f"outside axis of length {gather.size}")
+            if _check_exact_reachable_bounds(expr.indices[0], env, var_map, gather.size) is False:
+                raise IndexError(
+                    f"LoopEqn index gather {expr}: index {expr.indices[0]} "
+                    f"outside axis of length {gather.size}")
             clamped_lo, clamped_hi = max(0, lo), min(gather.size - 1, hi)
             if clamped_lo > clamped_hi:
                 return None
@@ -595,17 +607,7 @@ def check_loop_reads(body, outer, n_outer, var_map):
                             raise IndexError(
                                 f"LoopEqn read {node}: index {index} "
                                 f"outside axis of length {extent}")
-                        exact = _exact_index_values(index, env, var_map)
-                        if exact is not None:
-                            if exact.size and (int(exact.min()) < 0 or int(exact.max()) >= extent):
-                                raise IndexError(
-                                    f"LoopEqn read {node}: index {index} "
-                                    f"outside axis of length {extent}")
-                            continue
-                        wit = _witness_index_values(index, env, var_map)
-                        if wit is not None and wit.size and (
-                            int(wit.min()) < 0 or int(wit.max()) >= extent
-                        ):
+                        if _check_exact_reachable_bounds(index, env, var_map, extent) is False:
                             raise IndexError(
                                 f"LoopEqn read {node}: index {index} "
                                 f"outside axis of length {extent}")

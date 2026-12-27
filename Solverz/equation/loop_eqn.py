@@ -1043,6 +1043,10 @@ class LoopEqn(Eqn):
         check_loop_reads(self.reduce_body, self.outer_index.name,
                          self.n_outer, self.var_map)
 
+        # Reset derivatives cleanly so a fresh instantiation never retains
+        # stale entries from an earlier Param state.
+        self.derivatives = {}
+
         # Fresh derivative index. Use a name unlikely to collide with
         # any Idx the user put in their body.
         k = sp.Idx('_sz_loop_dk')
@@ -1118,6 +1122,13 @@ class LoopEqn(Eqn):
                 diff_var=var_iVar,
             )
             self.derivatives[var_iVar.name] = ed
+
+        from Solverz.num_api.num_eqn import structural_param_digests_for_eqn
+        deriv_digests = structural_param_digests_for_eqn(self)
+        self._structural_param_digests = deriv_digests
+        if deriv_digests:
+            for ed in self.derivatives.values():
+                ed._structural_param_digests = deriv_digests
 
 
 class _LoopJacBlockCall(Function):

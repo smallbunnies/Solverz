@@ -78,7 +78,9 @@ def generate_modules(eqs: SymEquations,
                      numba=False,
                      make_hvp=False,
                      cse=True,
-                     shared_intermediates=True):
+                     shared_intermediates=True,
+                     *,
+                     _verify_structural: bool = True):
     """Print the code of a module without writing it.
 
     With ``cse`` each kernel computes every subexpression it repeats once,
@@ -106,7 +108,7 @@ def generate_modules(eqs: SymEquations,
     ``render_modules`` writes what this returns.
     """
     print(f"Printing python codes of {eqs.name}...")
-    eqs.FormJac(y)
+    eqs.FormJac(y, _verify_structural=_verify_structural)
     p = parse_p(eqs.PARAM)
     if make_hvp:
         eqs.hvp = Hvp(eqs.jac)

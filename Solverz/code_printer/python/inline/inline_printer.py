@@ -246,16 +246,19 @@ def made_numerical(eqs: SymEquations,
                    sparse=False,
                    output_code=False,
                    make_hvp=False,
-                   cse=True):
+                   cse=True,
+                   *,
+                   _structural_digests=None):
     """
     factory method of numerical equations
     """
     from Solverz.equation.equations import _guard_loopeqn_not_supported
     from Solverz.num_api.num_eqn import verify_structural_param_digests
     _guard_loopeqn_not_supported(eqs, 'made_numerical')
-    verify_structural_param_digests(eqs)
+    if _structural_digests is None:
+        _structural_digests = verify_structural_param_digests(eqs)
     print(f"Printing numerical codes of {eqs.name}")
-    eqs.FormJac(y)
+    eqs.FormJac(y, _verify_structural=False)
     code_F = print_F(eqs.__class__.__name__,
                      eqs.EQNs,
                      eqs.a,
@@ -313,7 +316,7 @@ def made_numerical(eqs: SymEquations,
     if make_hvp:
         num_eqn.HVP = HVP
     from Solverz.num_api.num_eqn import guard_structural_params
-    guard_structural_params(num_eqn, eqs)
+    guard_structural_params(num_eqn, eqs, structural_digests=_structural_digests)
     if output_code:
         return num_eqn, code
     else:
