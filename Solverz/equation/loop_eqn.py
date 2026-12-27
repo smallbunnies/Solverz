@@ -25,6 +25,7 @@ from Solverz.equation.loop_translator import (
     expand_trig_differences,
     numba_freezes,
 )
+from Solverz.equation.reduce import Reduce, as_sums, check_sparse_read, lower_reductions
 from Solverz.sym_algebra.intermediate import direct_children
 from Solverz.sym_algebra.symbols import IdxVar, Para, iVar
 from Solverz.utilities.type_checker import is_zero
@@ -38,8 +39,8 @@ class LoopEqnDiff(EqnDiff):
     classifier fell through).
 
     Represents the block via a **pre-generated Python kernel
-    function** that evaluates the full dense ``(n_outer, n_diff)``
-    Jacobian block at runtime via a nested double for-loop. The
+    function** that evaluates selected structural entries of the
+    Jacobian block at runtime in column-major order. The
     kernel is built by
     :func:`Solverz.equation.loop_jac.build_loop_jac_kernel_source`
     and reuses the F-side
@@ -71,10 +72,8 @@ class LoopEqnDiff(EqnDiff):
        with placeholder data instead of re-lambdifying the marker,
        and it does not run the kernel (issue #180).
 
-    Phase J3 deliberately keeps the block *dense*. Sparsity
-    pruning (only the non-zero positions across all classified
-    terms) is deferred to a future phase once we have real models
-    that benefit.
+    Nested derivatives retain their Kronecker deltas in scope. The
+    support planner projects each bound axis before reserving entries.
     """
 
     def __init__(self,
@@ -690,9 +689,9 @@ class LoopEqn(Eqn):
         capture (inline path) and numba-compatible module globals
         (JIT path).
 
-        Validate the full column range for every matrix, independently
-        of how the translator will iterate the summand. Several matrices
-        may use different row maps and different sparsity patterns.
+        A nested read can depend on any surrounding reduction index.
+        Direct full-column reads permit row walks. Other finite nested
+        selections use a point read at the innermost use.
         """
         from Solverz.equation.param import ParamBase
 
@@ -712,14 +711,13 @@ class LoopEqn(Eqn):
         # Looking at the first limit, or only the nearest Sum, loses scope
         # for G[i,j] and B[i,k] in a nested reduction.
         seen_in_sum: Dict[str, Dict] = {}
-        stack = [(self.body, {})]
+        nested = _has_nested_sum(self.body)
+        stack = [(self.reduce_body, {})]
         while stack:
             node, bounds = stack.pop()
-            if isinstance(node, sp.Sum):
-                inner = bounds.copy()
-                for dummy, lo, hi in reversed(node.limits):
-                    inner[dummy.name] = (lo, hi)
-                stack.append((node.function, inner))
+            if isinstance(node, Reduce):
+                dummy, lo, hi = node.limit
+                stack.append((node.body, {**bounds, dummy.name: (lo, hi)}))
                 continue
             if isinstance(node, sp.Indexed) and node.base.name in sparse_names:
                 base = node.base.name
@@ -728,21 +726,28 @@ class LoopEqn(Eqn):
                         f"LoopEqn {self.name!r}: sparse 2-D Param {base!r} "
                         "requires exactly two indices")
                 row_idx, col_idx = node.indices
-                if str(col_idx) not in bounds:
-                    raise NotImplementedError(
-                        f"LoopEqn {self.name!r}: sparse 2-D Param {base!r} "
-                        f"column {col_idx} must be bound by an enclosing Sum "
-                        "over its full column range.")
-                row_expr = self._classify_walker_row(base, row_idx, outer_name)
-                lo, hi = bounds[str(col_idx)]
                 param_obj = self.var_map[base]
-                n_cols = param_obj.v.shape[1]
-                if lo != 0 or hi != n_cols - 1:
-                    raise NotImplementedError(
-                        f"LoopEqn {self.name!r}: Sum over {col_idx} with range "
-                        f"({lo}, {hi}) does not span the full column extent "
-                        f"({n_cols}) of sparse walker {base!r}. "
-                        "Partial-column sparse walkers are not yet supported.")
+                if nested and bounds:
+                    # A chained factor may read a row bound by another
+                    # reduction, even one bound after its own column.
+                    check_sparse_read(node, bounds, outer_name, self.n_outer,
+                                      self.var_map, param_obj.v.shape)
+                    row_expr = row_idx
+                else:
+                    if str(col_idx) not in bounds:
+                        raise NotImplementedError(
+                            f"LoopEqn {self.name!r}: sparse 2-D Param {base!r} "
+                            f"column {col_idx} must be bound by an enclosing Sum "
+                            "over its full column range.")
+                    row_expr = self._classify_walker_row(base, row_idx, outer_name)
+                    lo, hi = bounds[str(col_idx)]
+                    n_cols = param_obj.v.shape[1]
+                    if lo != 0 or hi != n_cols - 1:
+                        raise NotImplementedError(
+                            f"LoopEqn {self.name!r}: Sum over {col_idx} with range "
+                            f"({lo}, {hi}) does not span the full column extent "
+                            f"({n_cols}) of sparse walker {base!r}. "
+                            "Partial-column sparse walkers are not yet supported.")
                 seen_in_sum[base] = {'param': param_obj, 'row_expr': row_expr}
             stack.extend((arg, bounds) for arg in node.args)
 
@@ -795,7 +800,7 @@ class LoopEqn(Eqn):
             'sparse_walker_ctx': None,
             'hoist': _hoisting(self.var_map, hoisted),
         }
-        body_expr = _translate_loop_body_njit(self._kernel_body(), state)
+        body_expr = _translate_loop_body_njit(self._lowered_body(), state)
         # the vectors of ``hoisted_vectors``, which this function computes
         # itself, and which ``inner_F`` computes for ``inner_F<N>``
         self._hoisted = hoisted
@@ -899,6 +904,14 @@ class LoopEqn(Eqn):
             return expand_trig_differences(self.body, self.var_map)
         return self.body
 
+    @property
+    def reduce_body(self):
+        """Normalize the current expression, including any model substitutions."""
+        return lower_reductions(self.body)
+
+    def _lowered_body(self):
+        return lower_reductions(self._kernel_body())
+
     def hoisted_vectors(self) -> Dict[str, tuple]:
         """The vectors that this LoopEqn's ``inner_F<N>`` reads, name →
         ``(np_func, var)``, such as ``'_sz_h_cos_Va': ('np.cos', 'Va')``.
@@ -953,7 +966,7 @@ class LoopEqn(Eqn):
             'walker_args': frozenset(walker_args),
             'hoist': _hoisting(self.var_map, hoisted),
         }
-        body_expr = _translate_loop_body_njit(self._kernel_body(), state)
+        body_expr = _translate_loop_body_njit(self._lowered_body(), state)
         if list(hoisted) != list(self._hoisted):
             # the call in ``inner_F`` passes ``hoisted_vectors``
             raise RuntimeError(f"LoopEqn {self.name!r}: the module reads the vectors "
@@ -1020,6 +1033,7 @@ class LoopEqn(Eqn):
         # Fresh derivative index. Use a name unlikely to collide with
         # any Idx the user put in their body.
         k = sp.Idx('_sz_loop_dk')
+        body = self.reduce_body
 
         for indexed_base_name, sol_obj in self.var_map.items():
             if not isinstance(sol_obj, Var):
@@ -1030,7 +1044,7 @@ class LoopEqn(Eqn):
             target_slot = target_base[k]
 
             # Raw sympy diff — deliberately NO ``.doit()``.
-            raw_deriv = sp.diff(self.body, target_slot)
+            raw_deriv = as_sums(sp.diff(body, target_slot))
             if is_zero(raw_deriv):
                 continue
 
@@ -1040,9 +1054,9 @@ class LoopEqn(Eqn):
             # and evaluate them with the same nested loops as the residual.
             nested = _has_nested_sum(raw_deriv)
             try:
-                canonical = (raw_deriv if nested else canonicalize_kronecker(
+                canonical = canonicalize_kronecker(
                     raw_deriv, self.outer_index, k, n_diff=n_diff
-                ))
+                )
             except UnsoundLoopJacobianError as err:
                 # The check runs deep inside the canonicalization, where
                 # the equation and the variable are unknown. Name them.
@@ -1066,7 +1080,7 @@ class LoopEqn(Eqn):
                 # Phase J3 fallback: the Phase J1/J2 classifier
                 # couldn't express this block as a pure Solverz
                 # Diag / Mat_Mul / Para combination. Fall back to
-                # a dense LoopEqnDiff that evaluates the canonical
+                # a LoopEqnDiff that evaluates the canonical
                 # expression element-by-element via a generated
                 # double for-loop kernel. Covers bilinear / trig
                 # patterns like polar PF.

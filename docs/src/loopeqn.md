@@ -146,11 +146,37 @@ offset = Sum(Sum(m.a[j], j), k)  # (1 + 2 + 3) twice, giving 12
 weighted = Sum(m.x[k] * Sum(m.a[j] * m.x[j], j), k)
 ```
 
-Both forms generate nested loops. Give active indices distinct names and
-use static integer bounds. A sparse matrix still requires the equation
-row (or its row map) and a sum over its full column range. When a
-derivative retains nested sums, the entry kernel conservatively reserves
-a dense Jacobian block, which can be expensive for large systems.
+Use distinct names for active indices and static integer bounds. Each
+sum generates a runtime loop, including when its argument contains
+another sum inside a function. No inner range is expanded into a list
+of scalar expressions. Consider a lossless network with oriented branch
+incidence matrix `inc`. Its rows are branches and its columns are buses.
+Let `flow` be its transpose with each column scaled by the corresponding
+branch coefficient. Then the active power balance can be written as
+
+```python
+bus = m.Bus.idx("bus")
+end = m.Bus.idx("end")
+line = m.Line.idx("line")
+drop = Sum(m.inc[line, end] * m.angle[end], end)
+power = Sum(m.flow[bus, line] * sin(drop), line)
+m.balance = LoopEqn("balance", outer_index=bus, body=power, model=m)
+```
+
+The outer loop visits the branches incident on a bus. The inner loop
+uses each branch's two endpoints to compute its angle difference. Both
+loops can walk CSR rows in this order. With a later-bound row the
+coefficient can instead be read once its row is known.
+
+The Jacobian pattern follows paths from a bus through a branch to its
+endpoints. Parallel branches contribute to the same entries. Explicit
+zero slots and contributions that cancel at the initial state remain
+in the pattern.
+
+For `Sum(Sum(m.x[i] ** 2 * m.a[j], j), k)`, the derivative can only be
+diagonal, even if every initial value of `x` is zero. A derivative
+that can reach every column still needs all those entries. Unknown
+dependencies are treated conservatively.
 
 ## 4. Worked example — polar power-flow P/Q balance
 

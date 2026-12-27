@@ -1,0 +1,338 @@
+"""Logical finite reductions shared by loop kernels and structural AD."""
+from __future__ import annotations
+
+from itertools import combinations
+
+import numpy as np
+import sympy as sp
+from scipy.sparse import csr_array
+
+
+class Reduce(sp.Expr):
+    """One additive reduction with one lexical binder and inclusive bounds.
+
+    Keep reductions as expressions, so arithmetic, function calls and other
+    reductions can contain them. There is no storage format or traversal
+    decision here. The user-facing notation and interchange format stay Sum.
+    """
+
+    is_commutative = True
+
+    def __new__(cls, body, index, lo, hi):
+        if not isinstance(index, (sp.Idx, sp.Symbol)):
+            raise NotImplementedError(f"LoopEqn Sum requires an index, got {index}")
+        lo, hi = sp.sympify(lo), sp.sympify(hi)
+        if not isinstance(lo, sp.Integer) or not isinstance(hi, sp.Integer):
+            raise NotImplementedError(
+                f"LoopEqn Sum requires static integer bounds, got {(index, lo, hi)}")
+        if hi < lo - 1:
+            raise NotImplementedError(
+                f"LoopEqn Sum has reversed bounds: {(index, lo, hi)}")
+        return sp.Expr.__new__(cls, sp.sympify(body), index, lo, hi)
+
+    @property
+    def body(self):
+        return self.args[0]
+
+    @property
+    def limit(self):
+        return self.args[1:]
+
+    @property
+    def free_symbols(self):
+        return self.body.free_symbols - {self.limit[0]}
+
+    def _eval_derivative(self, symbol):
+        # The domain is independent of the state. Keep the binding even if
+        # the differentiated body no longer depends on the bound index.
+        derivative = self.body.diff(symbol)
+        if derivative == 0:
+            return sp.S.Zero
+        return Reduce(derivative, *self.limit)
+
+    @classmethod
+    def from_sum(cls, body, *limits):
+        # SymPy stores the innermost limit first, including flattened sums.
+        for limit in limits:
+            body = cls(body, *limit)
+        return body
+
+
+def lower_reductions(expr):
+    """Normalize every Sum, including those underneath arbitrary arithmetic."""
+    if not expr.has(sp.Sum):
+        return expr
+    return expr.replace(sp.Sum, Reduce.from_sum)
+
+
+def as_sums(expr):
+    """Restore the compatibility expression after differentiating the core."""
+    if not expr.has(Reduce):
+        return expr
+    return expr.replace(Reduce, lambda body, *limit: sp.Sum(body, limit))
+
+
+def zero_preserving_arg(node):
+    """Return the argument whose zero implies zero output, if known."""
+    if isinstance(node, sp.Pow) and node.exp.is_positive is True:
+        return node.base
+    if (isinstance(node, sp.Function) and len(node.args) == 1
+            and node.func.__name__ in ('sin', 'tan', 'sinh', 'tanh', 'Abs', 'abs')):
+        return node.args[0]
+    return None
+
+
+# A clause is a conjunction of binary Boolean relations. Axes 0 and 1
+# represent residual rows and derivative columns. A one-element constant
+# axis represents unary restrictions, e.g. the nonempty rows of a matrix.
+_ROW, _COL, _ONE = 0, 1, 2
+
+
+def _restrict(clause, a, b, relation):
+    """Intersect constraints on the same axes; return False on empty support."""
+    if a > b:
+        a, b, relation = b, a, relation.T
+    if (a, b) in clause:
+        relation = clause[a, b].minimum(relation)
+    if not relation.nnz:
+        return False
+    clause[a, b] = relation
+    return True
+
+
+def _project(clause, axis):
+    """Eliminate one bound index using Boolean sparse matrix products.
+
+    A chain R(i,j) & S(j,k) becomes (R @ S)(i,k). For a higher-degree
+    join every pair of neighbors must have a common witness. Keeping those
+    pairwise constraints can overestimate support, but never loses a valid
+    contribution. Independent, unused domains require no enumeration.
+    """
+    out, neighbors = {}, {}
+    for (a, b), relation in clause.items():
+        if b == axis:
+            neighbors[a] = relation
+        elif a == axis:
+            neighbors[b] = relation.T
+        else:
+            out[a, b] = relation
+    if len(neighbors) == 1:
+        a, r = next(iter(neighbors.items()))
+        if a != _ONE:
+            mask = csr_array((np.diff(r.tocsr().indptr) > 0)[:, None])
+            if not _restrict(out, a, _ONE, mask):
+                return None
+    for (a, r), (b, s) in combinations(neighbors.items(), 2):
+        if not _restrict(out, a, b, r @ s.T):
+            return None
+    return out
+
+
+def _union(clauses):
+    """Merge disjunctions on identical axes before combining further factors."""
+    pairs, more = {}, []
+    for clause in clauses:
+        if not clause:
+            return [{}]  # one unrestricted alternative covers the domain
+        if len(clause) == 1:
+            (axes, matrix), = clause.items()
+            pairs[axes] = (pairs[axes].maximum(matrix) if axes in pairs else matrix)
+        else:
+            more.append(clause)
+    return [{axes: matrix} for axes, matrix in pairs.items()] + more
+
+
+def _intersection(left, right):
+    out = []
+    for a in left:
+        for b in right:
+            child = a.copy()
+            if all(_restrict(child, u, v, m) for (u, v), m in b.items()):
+                out.append(child)
+    return _union(out)
+
+
+def _index(expr, domains, var_map):
+    """Resolve one static axis, including offsets and composed integer gathers."""
+    from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+    if isinstance(expr, sp.Integer):
+        return _ONE, np.array([int(expr)], dtype=np.int64)
+    if isinstance(expr, (sp.Idx, sp.Symbol)) and expr.name in domains:
+        axis, lo, stop = domains[expr.name]
+        return axis, np.arange(lo, stop, dtype=np.int64)
+    if isinstance(expr, sp.Indexed) and len(expr.indices) == 1:
+        obj = var_map.get(expr.base.name)
+        if (not isinstance(obj, ParamBase) or isinstance(obj, TimeSeriesParam)
+                or obj.triggerable or obj.dim != 1):
+            return None
+        gather = np.asarray(obj.v)
+        inner = _index(expr.indices[0], domains, var_map)
+        if inner is None or not np.issubdtype(gather.dtype, np.integer):
+            return None
+        axis, offsets = inner
+        return axis, gather[offsets].astype(np.int64, copy=False)
+    if isinstance(expr, (sp.Add, sp.Mul)):
+        operands = [_index(arg, domains, var_map) for arg in expr.args]
+        if any(o is None for o in operands):
+            return None
+        axes = {a for a, _ in operands} - {_ONE}
+        if len(axes) > 1:
+            return None
+        op = np.add if expr.is_Add else np.multiply
+        values = operands[0][1]
+        for _, arg in operands[1:]:
+            values = op(values, arg)
+        return next(iter(axes), _ONE), values
+    return None
+
+
+def check_sparse_read(node, bounds, outer, n_outer, var_map, shape):
+    """Check all static nested subscripts before enabling a CSR traversal."""
+    env = {outer: (_ROW, 0, n_outer)}
+    for name, (lo, hi) in bounds.items():
+        env[name] = len(env) + 2, int(lo), int(hi) + 1
+    for index, extent in zip(node.indices, shape):
+        axis = _index(index, env, var_map)
+        if axis is None:
+            raise NotImplementedError(
+                f"LoopEqn nested sparse read {node} requires a static axis map")
+        values = axis[1]
+        if values.size and (values.min() < 0 or values.max() >= extent):
+            raise IndexError(f"LoopEqn nested sparse read {node}: index {index} "
+                             f"outside axis of length {extent}")
+
+
+def _shifted_delta(expr, env, var_map, n_diff):
+    """Support of a bounded stencil x[i + k], including integer strides.
+
+    Project the offsets onto the anchor axis, preferentially the equation
+    row. Further sparse constraints can narrow the result. A coupled
+    offset with no static map stays unrestricted.
+    """
+    terms = {}
+    constant = 0
+    for arg in sp.Add.make_args(expr):
+        part = _index(arg, env, var_map)
+        if part is None:
+            return [{}]
+        axis, values = part
+        if axis == _ONE:
+            constant += int(values[0])
+        else:
+            terms[axis] = terms.get(axis, 0) + values
+    if len(terms) != 2 or _COL in terms:
+        return [{}]
+    anchor, other = sorted(terms)
+    values = terms[anchor] + constant
+    shifts = np.unique(terms[other])
+    cols = (values[:, None] + shifts).ravel()
+    rows = np.repeat(np.arange(len(values)), len(shifts))
+    valid = (cols >= 0) & (cols < n_diff)
+    matrix = csr_array((np.ones(valid.sum(), dtype=bool),
+                        (rows[valid], cols[valid])), shape=(len(values), n_diff))
+    out = {}
+    return [out] if _restrict(out, anchor, _COL, matrix) else []
+
+
+def _incidence(values, extent):
+    """One true entry per position, with repeats mapping to one column."""
+    return csr_array((np.ones(len(values), dtype=bool), values,
+                      np.arange(len(values) + 1)), shape=(len(values), extent))
+
+
+def _relation(left, right, pattern=None):
+    """Read a Boolean sparse pattern or the equality relation on two axes."""
+    if left is None or right is None:
+        return [{}]
+    a, x = left
+    b, y = right
+    if a == b:
+        mask = (x == y if pattern is None
+                else np.asarray(pattern[x, y]).reshape(-1))
+        if not mask.any():
+            return []
+        return [{}] if a == _ONE else [{(a, _ONE): csr_array(mask[:, None])}]
+    if pattern is None:
+        # Match distinct values instead of sizing an identity by max(index).
+        labels, codes = np.unique(np.concatenate((x, y)), return_inverse=True)
+        mat = (_incidence(codes[:len(x)], len(labels))
+               @ _incidence(codes[len(x):], len(labels)).T)
+    else:
+        mat = pattern[x, :][:, y]
+    out = {}
+    return [out] if _restrict(out, a, b, mat) else []
+
+
+def reduction_sparsity(expr, outer, diff, var_map, n_outer, n_diff):
+    """Project sparse reads and derivative deltas through all reductions.
+
+    No variable values or numerical matrix entries enter this analysis.
+    A missing rule weakens only the corresponding constraint. For example,
+    an unknown scalar factor cannot erase the delta in its product.
+    """
+    from Solverz.equation.param import ParamBase
+
+    patterns = {}
+    domains = {outer.name: (_ROW, 0, n_outer), diff.name: (_COL, 0, n_diff)}
+
+    def visit(node, env):
+        if isinstance(node, Reduce):
+            index, lo, hi = node.limit
+            if hi < lo:
+                return []
+            if index.name in env:
+                raise NotImplementedError(
+                    f"LoopEqn Sum requires distinct active index names, got {index}")
+            axis = len(env) + 1
+            inner = {**env, index.name: (axis, int(lo), int(hi) + 1)}
+            projected = (_project(c, axis) for c in visit(node.body, inner))
+            return _union(c for c in projected if c is not None)
+        if isinstance(node, sp.Add):
+            return _union(c for arg in node.args for c in visit(arg, env))
+        if isinstance(node, sp.Mul):
+            clauses = [{}]
+            for arg in node.args:
+                clauses = _intersection(clauses, visit(arg, env))
+                if not clauses:
+                    break
+            return clauses
+        if isinstance(node, sp.KroneckerDelta):
+            a, b = node.args[:2]
+            left, right = _index(a, env, var_map), _index(b, env, var_map)
+            if a == diff and right is None:
+                return _shifted_delta(b, env, var_map, n_diff)
+            if b == diff and left is None:
+                return _shifted_delta(a, env, var_map, n_diff)
+            return _relation(left, right)
+        if isinstance(node, sp.Indexed) and len(node.indices) == 2:
+            name = node.base.name
+            obj = var_map.get(name)
+            if isinstance(obj, ParamBase) and obj.sparse:
+                if name not in patterns:
+                    mat = obj.v.tocsr(copy=True)
+                    mat.sum_duplicates()
+                    mat.data = np.ones(mat.nnz, dtype=bool)
+                    patterns[name] = mat
+                x, y = (_index(i, env, var_map) for i in node.indices)
+                return _relation(x, y, patterns[name])
+        child = zero_preserving_arg(node)
+        if child is not None:
+            return visit(child, env)
+        return [] if node == 0 else [{}]
+
+    for clause in visit(lower_reductions(expr), domains):
+        rows = clause.get((_ROW, _ONE))
+        cols = clause.get((_COL, _ONE))
+        pair = clause.get((_ROW, _COL))
+        if pair is not None:
+            if rows is not None:
+                pair = pair.multiply(rows)
+            if cols is not None:
+                pair = pair.multiply(cols.T)
+            coords = pair.tocoo()
+            yield coords.row, coords.col
+        else:
+            r = rows.nonzero()[0] if rows is not None else np.arange(n_outer)
+            c = cols.nonzero()[0] if cols is not None else np.arange(n_diff)
+            yield np.tile(r, len(c)), np.repeat(c, len(r))

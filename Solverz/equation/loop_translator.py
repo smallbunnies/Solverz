@@ -7,6 +7,8 @@ import numpy as np
 import sympy as sp
 from sympy.functions.special.tensor_functions import KroneckerDelta
 
+from Solverz.equation.reduce import Reduce, lower_reductions, zero_preserving_arg
+
 
 # Numba compiles a global NumPy array into a function as a constant only when
 # the array is C or F contiguous and holds at most this many bytes; see
@@ -39,17 +41,14 @@ def _zero_when_absent(expr, sparse_entries):
     """
     if expr in sparse_entries or expr == sp.S.Zero:
         return True
+    if isinstance(expr, Reduce):
+        return _zero_when_absent(expr.body, sparse_entries)
     if isinstance(expr, sp.Mul):
         return any(_zero_when_absent(a, sparse_entries) for a in expr.args)
     if isinstance(expr, sp.Add):
         return all(_zero_when_absent(a, sparse_entries) for a in expr.args)
-    if isinstance(expr, sp.Pow):
-        return (expr.exp.is_positive is True
-                and _zero_when_absent(expr.base, sparse_entries))
-    if isinstance(expr, sp.Function) and len(expr.args) == 1:
-        if expr.func.__name__ in ('sin', 'tan', 'sinh', 'tanh', 'Abs', 'abs'):
-            return _zero_when_absent(expr.args[0], sparse_entries)
-    return False
+    child = zero_preserving_arg(expr)
+    return child is not None and _zero_when_absent(child, sparse_entries)
 
 
 def _has_nested_sum(expr):
@@ -58,20 +57,20 @@ def _has_nested_sum(expr):
                for s in expr.atoms(sp.Sum))
 
 
-def _sum_sparse_reads(sum_node, var_map, outer_name):
+def _sum_sparse_reads(reduction, var_map, active_rows):
     """Return exact row reads in deterministic order, including indirect rows."""
     from Solverz.equation.param import ParamBase
 
-    dummy, lo, hi = sum_node.limits[-1]
+    dummy, lo, hi = reduction.limit
     reads = []
-    for node in sum_node.function.atoms(sp.Indexed):
+    for node in reduction.body.atoms(sp.Indexed):
         obj = var_map.get(node.base.name)
         if not (isinstance(obj, ParamBase) and getattr(obj, 'sparse', False) and obj.dim == 2
                 and len(node.indices) == 2 and str(node.indices[1]) == str(dummy)):
             continue
         row = node.indices[0]
         idx = row.indices[0] if isinstance(row, sp.Indexed) and len(row.indices) == 1 else row
-        if (isinstance(idx, sp.Idx) and str(idx) == outer_name
+        if (isinstance(idx, sp.Idx) and str(idx) in active_rows
                 and lo == 0 and hi == obj.v.shape[1] - 1):
             reads.append(node)
     return sorted(reads, key=str)
@@ -81,7 +80,7 @@ def _find_sum_sparse_walker(sum_node, var_map, outer_name):
     """Compatibility hook for printers that can walk only one CSR row."""
     if _has_nested_sum(sum_node):
         return None
-    reads = _sum_sparse_reads(sum_node, var_map, outer_name)
+    reads = _sum_sparse_reads(lower_reductions(sum_node), var_map, (outer_name,))
     if len(reads) == 1 and _zero_when_absent(sum_node.function, set(reads)):
         node = reads[0]
         base = node.base.name
@@ -89,14 +88,32 @@ def _find_sum_sparse_walker(sum_node, var_map, outer_name):
     return None
 
 
-def _emit_loop_term(body, dummy, state, acc_name, indent, **bindings):
+def _emit_loop_term(body, dummy, state, acc_name, indent, live=(), **bindings):
     """Emit inner initializers and loops *inside* their enclosing iteration."""
     child = dict(state, prelude=[], **bindings)
     child['bound_indices'] = state.get('bound_indices', ()) + (dummy.name,)
+    child['loop_locals'] = state.get('loop_locals', ()) + live
+    root = 'reduce_helpers' not in state
+    if root:
+        child['reduce_helpers'] = []
     term = _translate_loop_body_njit(body, child)
     state['acc_counter'] = child['acc_counter']
     lines = state['prelude']
-    lines.extend(indent + stmt for stmt in child['prelude'])
+    if root:
+        lines.extend(indent + stmt for stmt in child['reduce_helpers'])
+    if len(child['bound_indices']) % 8 == 0 and child['prelude']:
+        # Python limits statically nested loop blocks in one code object.
+        # Split deep loops into sibling helpers with explicit live indices
+        # and cursor values. Domain sizes never affect the generated code.
+        helper = f"{acc_name}_inner"
+        args = ', '.join(child['bound_indices'] + child['loop_locals'])
+        helpers = child['reduce_helpers']
+        helpers.append(f"def {helper}({args}):")
+        helpers.extend('    ' + stmt for stmt in child['prelude'])
+        helpers.append(f"    return {term}")
+        term = f"{helper}({args})"
+    else:
+        lines.extend(indent + stmt for stmt in child['prelude'])
     lines.append(f"{indent}{acc_name} += {term}")
 
 
@@ -124,7 +141,7 @@ def _emit_merged_sum(body, limit, reads, state, acc_name, acc_idx):
         values[node] = prefix + "_value"
         cursors.append((pos, end, col, csr))
 
-    sparse = not body.has(sp.Sum) and _zero_when_absent(body, set(reads))
+    sparse = _zero_when_absent(body, set(reads))
     if sparse:
         active = ' or '.join(f"{p} < {end}" for p, end, _, _ in cursors)
         lines.append(f"while {active}:")
@@ -154,7 +171,8 @@ def _emit_merged_sum(body, limit, reads, state, acc_name, acc_idx):
     if required:
         lines.append(f"    if {' and '.join(required)}:")
         indent *= 2
-    _emit_loop_term(body, dummy, state, acc_name, indent, csr_values=values)
+    _emit_loop_term(body, dummy, state, acc_name, indent,
+                    live=tuple(values[node] for node in reads), csr_values=values)
     return acc_name
 
 
@@ -224,24 +242,19 @@ def _translate_loop_body_njit(expr, state) -> str:
 
     Notes
     -----
-    SymPy stores the outermost limit last. Peel one binder at a time,
-    preserving both flattened limits and nested sums within arithmetic.
+    A Reduce owns exactly one domain. Its body may hold further Reduce
+    nodes underneath arbitrary arithmetic or a chain of flattened limits.
     """
     if isinstance(expr, sp.Sum):
-        limit = expr.limits[-1]
-        dummy, lo, hi = limit
-        if not isinstance(lo, sp.Integer) or not isinstance(hi, sp.Integer):
-            raise NotImplementedError(
-                f"LoopEqn Sum requires static integer bounds, got {limit}")
-        if int(hi) < int(lo) - 1:
-            raise NotImplementedError(f"LoopEqn Sum has reversed bounds: {limit}")
-        if (dummy.name == state['outer_name']
-                or dummy.name in state.get('bound_indices', ())):
+        expr = lower_reductions(expr)
+    if isinstance(expr, Reduce):
+        dummy, lo, hi = limit = expr.limit
+        active = (state['outer_name'],) + state.get('bound_indices', ())
+        if dummy.name in active:
             raise NotImplementedError(
                 f"LoopEqn Sum requires distinct active index names, got {dummy}")
-        inner_body = (sp.Sum(expr.function, *expr.limits[:-1])
-                      if len(expr.limits) > 1 else expr.function)
-        reads = _sum_sparse_reads(expr, state['var_map'], state['outer_name'])
+        inner_body = expr.body
+        reads = _sum_sparse_reads(expr, state['var_map'], active)
 
         acc_idx = state['acc_counter']
         state['acc_counter'] += 1
@@ -256,8 +269,7 @@ def _translate_loop_body_njit(expr, state) -> str:
             _emit_loop_term(inner_body, dummy, state, acc_name, '    ')
             return acc_name
 
-        if (inner_body.has(sp.Sum) or len(reads) > 1
-                or not _zero_when_absent(inner_body, set(reads))):
+        if len(reads) > 1 or not _zero_when_absent(inner_body, set(reads)):
             return _emit_merged_sum(inner_body, limit, reads, state, acc_name, acc_idx)
 
         # Retain the direct, branch-free CSR loop for a single coefficient.
@@ -265,20 +277,6 @@ def _translate_loop_body_njit(expr, state) -> str:
         row_expr = reads[0].indices[0]
         kk_name = f"_sz_kk_{acc_idx}"
         row_name = f"_sz_row_{acc_idx}"
-
-        # Push the sparse walker context so inner ``M[row_expr, dummy]``
-        # references rewrite to ``_sz_csr_<M>_data[kk]``. Restore on
-        # exit even though there's no chance of exception here — the
-        # next sibling Sum must see a clean context.
-        prev_ctx = state['sparse_walker_ctx']
-        state['sparse_walker_ctx'] = {
-            'node': reads[0],
-            'kk_var': kk_name,
-        }
-        try:
-            inner_expr_code = _translate_loop_body_njit(inner_body, state)
-        finally:
-            state['sparse_walker_ctx'] = prev_ctx
 
         # Decide whether the CSR row is the outer index directly
         # (``row_expr`` is a bare ``sp.Idx`` matching the outer loop
@@ -292,9 +290,8 @@ def _translate_loop_body_njit(expr, state) -> str:
             state['prelude'].append(f"{acc_name} = 0.0")
         else:
             row_code = row_name
-            map_name = row_expr.base.name
             state['prelude'].append(
-                f"{row_name} = {map_name}[{state['outer_name']}]"
+                f"{row_name} = {_translate_loop_body_njit(row_expr, state)}"
             )
             state['prelude'].append(f"{acc_name} = 0.0")
         state['prelude'].append(
@@ -306,7 +303,10 @@ def _translate_loop_body_njit(expr, state) -> str:
         state['prelude'].append(
             f"    {dummy.name} = _sz_csr_{walker_name}_indices[{kk_name}]"
         )
-        state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+        values = dict(state.get('csr_values', {}))
+        values[reads[0]] = f"_sz_csr_{walker_name}_data[{kk_name}]"
+        _emit_loop_term(inner_body, dummy, state, acc_name, '    ',
+                        live=(kk_name,), csr_values=values)
         return acc_name
 
     if isinstance(expr, sp.Add):
@@ -408,6 +408,22 @@ def _translate_loop_body_njit(expr, state) -> str:
                     expr.indices[0], state)
                 col_code = _translate_loop_body_njit(
                     expr.indices[1], state)
+                if 'sparse_point_helpers' not in state and state.get('bound_indices'):
+                    # In Sum_k Sum_j A[i,j]*B[j,k], row j is unavailable
+                    # when k is bound. Read B at the innermost use instead.
+                    csr = f"_sz_csr_{base_name}"
+                    slot = state['acc_counter']
+                    state['acc_counter'] += 1
+                    pos, value = f"_sz_pos_read_{slot}", f"_sz_value_read_{slot}"
+                    state['prelude'].extend([
+                        f"{value} = 0.0",
+                        f"for {pos} in range({csr}_indptr[{row_code}], "
+                        f"{csr}_indptr[{row_code} + 1]):",
+                        f"    if {csr}_indices[{pos}] == {col_code}:",
+                        f"        {value} = {csr}_data[{pos}]",
+                        "        break",
+                    ])
+                    return value
                 # A sparse Jacobian kernel knows the row and the column of
                 # every nonzero it evaluates, so it can read the entry at a
                 # position computed when the pattern is built instead of

@@ -39,6 +39,33 @@ this grammar, `module_printer(jit=True).render()` succeeds.
 | Arithmetic | `+`, `-`, `*`, `/`, `**` | element-wise in the loop body |
 | Unary functions | `sin`, `cos`, `exp`, `log`, `sqrt`, `Abs`, `Sign`, `heaviside`, `atan2` | dispatched to `np.*` / `SolCF.*` |
 
+## Scoped reductions and structural differentiation
+
+`LoopEqn.reduce_body` exposes the logical expression after normalization.
+Each `Reduce(body, index, lo, hi)` binds exactly one inclusive range. The
+surface API is still `Sum`. A flattened SymPy sum with limits `j, k`
+becomes `Reduce(Reduce(body, j, ...), k, ...)`. Each generated loop
+initializes its own accumulator. Very deep loops use local helper
+functions to stay within Python's limit on nested blocks per function.
+Loop lengths do not control code size.
+
+With fixed bounds, differentiation preserves the binder and differentiates
+its body. A derivative retaining nested reductions is analyzed before
+allocating Jacobian entries. Each delta constrains a pair of axes, and a
+sparse coefficient constrains its row and column to stored coordinates.
+Addition combines alternatives, multiplication intersects constraints,
+and a reduction projects out its index. For example, eliminating `j` in
+`A[i,j] * B[j,k]` composes two Boolean sparse matrices. Neither matrix
+data nor the current solution determines the pattern.
+
+Static integer gathers, offsets, explicit zero slots and empty domains
+are respected. Rebuild the model if a structural index map changes.
+When more than two axes share an eliminated index, pairwise projections
+can overestimate the exact support. Unknown scalar operations leave
+their own support unrestricted while a recognized factor in the same
+product can still limit it. The resulting entries are sorted and
+deduplicated in column-major order.
+
 ## Phase J2 translator coverage
 
 The canonical derivative of a `LoopEqn.body` is computed via
@@ -124,11 +151,8 @@ body to avoid them when the inner loop is on the hot path:
   fuses per-pipe states into a single flat `Tsp_all` Var with
   explicit `(pipe_offset, segment)` addressing.
 - **Nested sums** require distinct active index names and static integer
-  bounds. The translator consumes the last SymPy limit first and emits
-  the next accumulator initialization inside that loop. The same rule
-  applies when arithmetic separates the two sums. Derivatives that still
-  contain nested sums keep their deltas in scope and use a conservative
-  dense block instead of a single-index sparsity shortcut.
+  bounds. A nested sparse read needs a static axis mapping. Arithmetic must
+  be finite and defined on the declared domain for structural skipping.
 
 ## Debugging a fall-to-J3
 

@@ -6,6 +6,7 @@ from typing import Dict, List
 import sympy as sp
 from sympy.functions.special.tensor_functions import KroneckerDelta
 
+from Solverz.equation.loop_translator import _has_nested_sum
 from Solverz.utilities.type_checker import is_zero
 
 
@@ -164,7 +165,7 @@ def canonicalize_kronecker(expr: sp.Expr,
                             diff_idx: sp.Idx,
                             _expanded: bool = False, *,
                             n_diff: int | None = None) -> sp.Expr:
-    """Canonicalize a raw ``sp.diff`` output so every ``Sum`` is
+    """Canonicalize a raw ``sp.diff`` output so each single-level ``Sum`` is
     either collapsed (``KroneckerDelta`` on the sum dummy dropped
     along with the Sum) or has its ``KroneckerDelta`` factors pulled
     out in front.
@@ -180,8 +181,8 @@ def canonicalize_kronecker(expr: sp.Expr,
 
     Strategy (per Sum):
 
-    1. Recurse into the body first — nested Sums get canonicalized
-       bottom-up.
+    1. Preserve nested reductions with their deltas in scope. The
+       support planner projects their bound axes before code generation.
     2. Distribute ``Sum(a + b, dummy)`` → ``Sum(a, dummy) +
        Sum(b, dummy)`` so each summand can be classified
        independently.
@@ -199,6 +200,9 @@ def canonicalize_kronecker(expr: sp.Expr,
     bounds, retain the delta in that Sum to enforce those bounds.
     """
     if not _expanded:
+        if _has_nested_sum(expr):
+            check_canonical_invariants(expr)
+            return expr
         # Push multiplication inside addition at the top level so
         # ``(δ(k,i) - δ(k,j)) * rest`` becomes
         # ``δ(k,i)*rest - δ(k,j)*rest`` BEFORE we try to classify
