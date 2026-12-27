@@ -425,7 +425,7 @@ def test_device_block_iparam_selectors_inline_and_module(tmp_path):
         )
 
 
-def test_device_block_cross_process_hashseed_determinism():
+def test_device_block_cross_process_hashseed_determinism(tmp_path):
     """Verify DeviceTemplate, DeviceBlock, Equations, and Eqn.derivatives are PYTHONHASHSEED-invariant."""
     probe = """
 import json
@@ -487,7 +487,7 @@ print(json.dumps(payload, sort_keys=False))
         proc = subprocess.run(
             [sys.executable, "-c", probe],
             env=env,
-            cwd="/tmp",
+            cwd=tmp_path,
             capture_output=True,
             text=True,
             check=True,
