@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from numbers import Number
 from typing import Union, List, Dict, Tuple, Callable
-from copy import deepcopy
+from copy import copy, deepcopy
 
 import numpy as np
 from Solverz.equation.hvp import Hvp
@@ -268,7 +268,16 @@ class Equations:
             elif isinstance(symbol_, idx):
                 self.PARAM[symbol_.name] = IdxParam(symbol_.name, value=symbol_.value)
 
-        self.EQNs[eqn.name].derive_derivative()
+        eqn.derive_derivative()
+        if isinstance(eqn, LoopEqn):
+            # Snapshot the LoopEqn and its derivatives dict per Equations
+            # instance so a later m.create_instance() on the same Model cannot
+            # overwrite this Equations' compiled LoopEqnDiff objects.
+            eqn_inst = copy(eqn)
+            eqn_inst.derivatives = dict(eqn.derivatives)
+            self.EQNs[eqn.name] = eqn_inst
+        from Solverz.num_api.num_eqn import record_structural_param_digests
+        record_structural_param_digests(self, eqn=self.EQNs[eqn.name])
         self._register_intermediates(eqn)
         self._register_kernels(eqn)
 
@@ -511,8 +520,13 @@ class Equations:
                             warned.add(sym.name)
 
     def FormJac(self,
-                y
+                y,
+                *,
+                _verify_structural: bool = True
                 ):
+        if _verify_structural:
+            from Solverz.num_api.num_eqn import verify_structural_param_digests
+            verify_structural_param_digests(self)
         self.assign_eqn_var_address(y)
 
         self._check_no_timevar_sparse_matrices()

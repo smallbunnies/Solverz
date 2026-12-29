@@ -135,6 +135,49 @@ instead of a dense `for j in range(n)` loop. You don't have to do
 anything special — the per-row loop iterates only the non-zeros of
 row `i`, which matters a lot for admittance-matrix-sized problems.
 
+### Nested sums
+
+Each bounded index contributes its entire range, even if the summand
+does not depend on that index. For example, with `a = [1, 2, 3]`,
+
+```python
+j, k = Idx("j", 3), Idx("k", 2)
+offset = Sum(Sum(m.a[j], j), k)  # (1 + 2 + 3) twice, giving 12
+weighted = Sum(m.x[k] * Sum(m.a[j] * m.x[j], j), k)
+```
+
+Use distinct names for active indices and static integer bounds. Each
+sum generates a runtime loop, including when its argument contains
+another sum inside a function. No inner range is expanded into a list
+of scalar expressions. Consider a lossless network with oriented branch
+incidence matrix `inc`. Its rows are branches and its columns are buses.
+Let `flow` be its transpose with each column scaled by the corresponding
+branch coefficient. Then the active power balance can be written as
+
+```python
+bus = m.Bus.idx("bus")
+end = m.Bus.idx("end")
+line = m.Line.idx("line")
+drop = Sum(m.inc[line, end] * m.angle[end], end)
+power = Sum(m.flow[bus, line] * sin(drop), line)
+m.balance = LoopEqn("balance", outer_index=bus, body=power, model=m)
+```
+
+The outer loop visits the branches incident on a bus. The inner loop
+uses each branch's two endpoints to compute its angle difference. Both
+loops can walk CSR rows in this order. With a later-bound row the
+coefficient can instead be read once its row is known.
+
+The Jacobian pattern follows paths from a bus through a branch to its
+endpoints. Parallel branches contribute to the same entries. Explicit
+zero slots and contributions that cancel at the initial state remain
+in the pattern.
+
+For `Sum(Sum(m.x[i] ** 2 * m.a[j], j), k)`, the derivative can only be
+diagonal, even if every initial value of `x` is zero. A derivative
+that can reach every column still needs all those entries. Unknown
+dependencies are treated conservatively.
+
 ## 4. Worked example — polar power-flow P/Q balance
 
 The Solverz Cookbook at
@@ -149,8 +192,8 @@ F^P_i \;=\; V_i \sum_{k=0}^{n_b-1} V_k \bigl(G_{ik}\cos(\theta_i - \theta_k)
 \qquad i \in \text{PV} \cup \text{PQ}.
 :::
 
-The cookbook's implementation declares bus subsets via `int` Params
-and drives the outer index through an indirect-index pattern:
+The outer index can use an integer parameter to select the corresponding
+row of the full bus matrix.
 
 ```python
 m.pv_pq_idx = Param('pv_pq_idx', pv_pq_arr, dtype=int)   # free buses
@@ -198,8 +241,8 @@ i = m.PVPQ.idx('i')   # sp.Idx with range [0, len(PVPQ))
 
 When the body uses such an `Idx`, `LoopEqn` automatically rewrites
 every access `m.Var[i]` to `m.Var[PVPQ_param[i]]` — the indirect-
-outer pattern that the sparsity analyser recognises. The cookbook's
-P-balance body written with `Set` becomes:
+outer pattern that the sparsity analyser recognises. Use the same bound-index syntax for a
+single sum containing both conductance and susceptance.
 
 ```python
 m.Bus  = Set('Bus', nb)
@@ -208,27 +251,33 @@ m.PVPQ = Set('PVPQ', np.array(pv + pq, dtype=int))
 i = m.PVPQ.idx('i')
 j = m.Bus.idx('j')
 
+d = m.Va_full[i] - m.Va_full[j]
 body_P = (
-    m.Vm_full[i]
-    * Sum(m.Vm_full[j] * m.Gbus[i, j]
-          * cos(m.Va_full[i] - m.Va_full[j]), j)
-    + m.Vm_full[i]
-    * Sum(m.Vm_full[j] * m.Bbus[i, j]
-          * sin(m.Va_full[i] - m.Va_full[j]), j)
+    m.Vm_full[i] * Sum(
+        m.Vm_full[j] * (m.Gbus[i, j] * cos(d) + m.Bbus[i, j] * sin(d)), j
+    )
     + m.Pd[i] - m.Pg[i]
 )
 m.P_eqn = LoopEqn('P_eqn', outer_index=i, body=body_P, model=m)
 ```
 
-Two declarations (`m.Bus`, `m.PVPQ`) replace the three-object dance
-(`Param` + `Idx` + five `m.pv_pq_idx[i_p]` expansions). Runtime
-behaviour is identical — the `Set` is sugar that lowers to the same
-indirect-outer CSR walk.
+**One modeling language across execution modes.** Write the same equation
+for direct evaluation and generated modules. The outer index `i` selects
+PV and PQ buses. The bound index `j` always denotes all `nb` buses,
+including the slack bus and the diagonal. Both sparse matrices must have
+that full column extent.
 
-`m.Bus = Set('Bus', nb)` is an **identity** set — its values are
-exactly `[0, nb)`, so no auxiliary Param is materialised and the
-translator emits the direct `for j in range(nb):` loop (zero
-overhead vs the plain `Idx('j', nb)` form).
+The generated loop merges the sorted column lists of the two rows. A column
+present in only one row contributes a zero for the other matrix. For a
+product of sparse coefficients, the loop can also skip the calculation
+when a required coefficient is missing. The single-matrix product keeps
+its direct CSR loop.
+
+The whole summand determines whether a column can be skipped. For example,
+`Sum(m.Gbus[i, j] * m.Vm_full[j] + 1, j)` adds `nb` even if row `i` is
+empty. Similarly, `cos(0)` contributes one. These expressions retain the
+full column range. Structural tests assume finite, defined arithmetic and
+do not depend on voltage values at the initial state.
 
 ## 6. Worked example — integrated energy system
 

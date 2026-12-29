@@ -90,6 +90,13 @@ def loop_jac_to_solverz_expr(expr: sp.Expr,
         candidate_names.add(idx_node.base.name)
     for nm in candidate_names:
         sol_obj = var_map.get(nm)
+        # Sparse matrix arithmetic (even a row selection) can discard
+        # explicitly stored zeros. Keep their slots in the entry kernel,
+        # which projects the stored coordinates before evaluating values.
+        if (isinstance(sol_obj, ParamBase) and sol_obj.dim == 2
+                and sol_obj.sparse and sol_obj.v is not None
+                and np.count_nonzero(sol_obj.v.data) != sol_obj.v.nnz):
+            raise NotImplementedError("Stored zeros require structural projection")
         if isinstance(sol_obj, TimeSeriesParam):
             raise NotImplementedError(
                 f"LoopEqn J translator: expression contains "
@@ -109,9 +116,14 @@ def loop_jac_to_solverz_expr(expr: sp.Expr,
             for t in expr.args
         ))
 
-    # Numeric constant — pass through.
+    # After collapsing Sum_j delta(j, k), a number is the value at
+    # *every* (i, k). A scalar EqnDiff would instead mean a diagonal
+    # block, and adding one to a sparse Param would fail outright.
     if isinstance(expr, (sp.Integer, sp.Float, sp.Rational, sp.Number)):
-        return expr
+        if expr.is_zero:
+            return expr
+        raise NotImplementedError(
+            "A constant LoopEqn entry needs a full Jacobian block")
 
     # Single-atom cases that don't need the Mul-splitting classifier.
     if isinstance(expr, KroneckerDelta):
@@ -334,17 +346,15 @@ def _translate_indexed_param(e: sp.Indexed,
             f"LoopEqn J translator: expected 2 indices on "
             f"{base_name!r}, got {e}"
         )
-    idx_names = {_name_of(ix) for ix in e.indices}
-    if idx_names != {_name_of(outer_idx), _name_of(diff_idx)}:
+    # Returning the bare matrix is only valid in its declared axis order.
+    if tuple(map(_name_of, e.indices)) != (_name_of(outer_idx), _name_of(diff_idx)):
         raise NotImplementedError(
             f"LoopEqn J translator: 2-D Param {base_name!r} accessed "
-            f"with indices {e.indices} — expected [outer, diff] "
-            f"(in either order)"
+            f"with indices {e.indices} — expected [outer, diff] in that order"
         )
     para = Para(sol_obj.name, dim=2)
     shape = getattr(getattr(sol_obj, 'v', None), 'shape', None)
-    if (n_outer is None or shape is None or len(shape) != 2
-            or _name_of(e.indices[0]) != _name_of(outer_idx)):
+    if n_outer is None or shape is None or len(shape) != 2:
         return para
     nrows, ncols = int(shape[0]), int(shape[1])
     if n_diff and ncols > n_diff:
@@ -489,6 +499,16 @@ def _classify_and_translate_term(term: sp.Expr,
             # Classify as RowScale or ColScale based on the Var's
             # sole index.
             var_index_name = _name_of(var_idx.indices[0])
+            # A whole-matrix scale needs the exact block axes. A prefix
+            # must not acquire extra rows by NumPy broadcasting.
+            shape = getattr(var_map[param_name].v, 'shape', None)
+            if (tuple(map(_name_of, param_idx.indices)) != (outer_name, diff_name)
+                    or shape is None or shape[0] != n_outer
+                    or (n_diff and shape[1] != n_diff)):
+                raise NotImplementedError("Scaled matrix needs an indexed projection")
+            size = n_outer if var_index_name == outer_name else shape[1]
+            if getattr(var_sol_obj.value, 'size', None) != size:
+                raise NotImplementedError("Scale vector needs an indexed projection")
             param_expr = Para(param_name, dim=2)
             if var_index_name == outer_name:
                 return coeff * Mat_Mul(Diag(var_sym), param_expr)
@@ -548,11 +568,13 @@ def _classify_and_translate_term(term: sp.Expr,
             and len(sum_factors) >= 1
             and len(indexed_factors) == 0
             and not other_factors):
+        if n_diff and n_diff != n_outer:
+            raise NotImplementedError("A rectangular block cannot be a bare diagonal")
         d = delta_factors[0]
         d_names = {_name_of(d.args[0]), _name_of(d.args[1])}
         if d_names == {outer_name, diff_name} and len(sum_factors) == 1:
             inner_mm = _sum_to_matmul(
-                sum_factors[0], outer_idx, var_map
+                sum_factors[0], outer_idx, var_map, n_outer=n_outer
             )
             return coeff * Diag(inner_mm)
         # Indirect KD with identity map (``KD(diff, map[outer])`` where
@@ -565,7 +587,7 @@ def _classify_and_translate_term(term: sp.Expr,
             )
             if identity_indirect:
                 inner_mm = _sum_to_matmul(
-                    sum_factors[0], outer_idx, var_map
+                    sum_factors[0], outer_idx, var_map, n_outer=n_outer
                 )
                 return coeff * Diag(inner_mm)
         raise NotImplementedError(
@@ -666,13 +688,15 @@ def _try_kd_outer_scalars(
     scalar_prod = (sp.Mul(*scalar_factors)
                    if len(scalar_factors) > 1 else scalar_factors[0])
     scalar_vec = _translate_index_scalar_to_vec(
-        scalar_prod, outer_idx, var_map,
+        scalar_prod, outer_idx, var_map, extent=n_outer,
     )
     if scalar_vec is None:
         return None
 
     diag_expr = Diag(scalar_vec)
     if col_map_v is None:
+        if n_diff and n_outer != n_diff:
+            return None
         return diag_expr
     nd = n_diff if n_diff > 0 else (int(col_map_v.max()) + 1)
     select = _LoopJacSelectMat(
@@ -717,7 +741,7 @@ def _try_outer_scalar_times_sum_kd(
                    if len(outer_scalar_factors) > 1
                    else outer_scalar_factors[0])
     outer_vec = _translate_index_scalar_to_vec(
-        scalar_prod, outer_idx, var_map,
+        scalar_prod, outer_idx, var_map, extent=n_outer,
     )
     if outer_vec is None:
         return None
@@ -803,6 +827,10 @@ def _try_sum_kd_collapse(
 
     map_v = np.asarray(map_obj.v, dtype=np.int64).reshape(-1)
     M = len(map_v)
+    # Both matrix rewrites below consume the entire mapping. For a
+    # subrange (including an empty sum), keep the bounded entry kernel.
+    if sum_range[1:] != (0, M - 1):
+        return None
     nd = n_diff if n_diff > 0 else (int(map_v.max()) + 1 if M else 0)
     if nd <= 0 or M == 0:
         return None
@@ -846,11 +874,8 @@ def _try_sum_kd_collapse(
     v_obj = var_map[base_name]
     if not (isinstance(v_obj, ParamBase) and v_obj.dim == 2):
         return None
-    # V's indices must be {outer, dummy} in either order so that the
-    # matrix-side Mat_Mul composition picks up the right axes.
-    outer_name = _name_of(outer_idx)
-    idx_names = {_name_of(ix) for ix in indexed_v.indices}
-    if idx_names != {outer_name, dummy_name}:
+    # This product uses V, not its transpose.
+    if tuple(map(_name_of, indexed_v.indices)) != (_name_of(outer_idx), dummy_name):
         return None
     val_shape = v_obj.value.shape if v_obj.value is not None else None
     if val_shape is None or len(val_shape) != 2:
@@ -995,7 +1020,7 @@ def _emit_constant_plus_scalars(
     if diff_scalars:
         scalar_expr = sp.Mul(*diff_scalars) if len(diff_scalars) > 1 else diff_scalars[0]
         vec = _translate_index_scalar_to_vec(
-            scalar_expr, diff_idx, var_map,
+            scalar_expr, diff_idx, var_map, extent=n_diff,
         )
         if vec is None:
             return None
@@ -1003,7 +1028,7 @@ def _emit_constant_plus_scalars(
     elif outer_scalars:
         scalar_expr = sp.Mul(*outer_scalars) if len(outer_scalars) > 1 else outer_scalars[0]
         vec = _translate_index_scalar_to_vec(
-            scalar_expr, outer_idx, var_map,
+            scalar_expr, outer_idx, var_map, extent=n_outer,
         )
         if vec is None:
             return None
@@ -1020,6 +1045,8 @@ def _translate_index_scalar_to_vec(
     expr: sp.Expr,
     index_idx: sp.Idx,
     var_map: Dict[str, object],
+    *,
+    extent: int = 0,
 ):
     """Translate a scalar sympy expression that depends on ``index_idx``
     into a Solverz 1-D vector expression.
@@ -1060,6 +1087,9 @@ def _translate_index_scalar_to_vec(
                 return None
             ix = node.indices[0]
             if isinstance(ix, sp.Idx) and _name_of(ix) == idx_name:
+                # A vector used as a scale must span exactly this axis.
+                if extent and getattr(getattr(sol_obj, 'value', None), 'size', None) != extent:
+                    return None
                 if isinstance(sol_obj, ParamBase):
                     if sol_obj.dim != 1:
                         return None
@@ -1075,7 +1105,11 @@ def _translate_index_scalar_to_vec(
                 gather_name = ix.base.name
                 gather_obj = var_map.get(gather_name)
                 if not (isinstance(gather_obj, ParamBase)
-                        and gather_obj.dim == 1):
+                        and gather_obj.dim == 1
+                        and gather_obj.v is not None
+                        and np.issubdtype(np.asarray(gather_obj.v).dtype, np.integer)):
+                    return None
+                if extent and gather_obj.v.size != extent:
                     return None
                 gather_para = Para(gather_name, dim=1)
                 if isinstance(sol_obj, ParamBase) and sol_obj.dim == 1:
@@ -1146,8 +1180,9 @@ def _indirect_kd_is_identity(
         map_obj = var_map.get(map_name)
         if not (isinstance(map_obj, ParamBase) and map_obj.dim == 1):
             continue
-        map_v = np.asarray(map_obj.v, dtype=np.int64).reshape(-1)
-        if len(map_v) != n_outer:
+        from Solverz.equation.reduce import _as_int_gather
+        map_v = _as_int_gather(map_obj.v)
+        if map_v is None or len(map_v) != n_outer:
             continue
         if n_diff != n_outer:
             continue
@@ -1262,7 +1297,7 @@ def _split_param_var_indexed(indexed_factors,
 
 def _sum_to_matmul(sum_node: sp.Sum,
                     outer_idx: sp.Idx,
-                    var_map: Dict[str, object]) -> sp.Expr:
+                    var_map: Dict[str, object], *, n_outer: int = None) -> sp.Expr:
     """Recognise ``Sum(Param[outer, dummy] * Var[dummy], (dummy, 0,
     n-1))`` and translate to ``Mat_Mul(Para(param), iVar(var))``.
 
@@ -1273,8 +1308,7 @@ def _sum_to_matmul(sum_node: sp.Sum,
     ``inner_J`` as a ``diag_term`` scaling vector.
 
     Limitations:
-    - Exactly one 2-D ``Param`` factor indexed ``[outer, dummy]`` or
-      ``[dummy, outer]``
+    - Exactly one 2-D ``Param`` factor indexed ``[outer, dummy]``
     - Exactly one 1-D ``Var`` factor indexed ``[dummy]``
     - Any other factors must be pure numeric coefficients (which
       get multiplied into the final Mat_Mul)
@@ -1315,8 +1349,7 @@ def _sum_to_matmul(sum_node: sp.Sum,
                 )
             if (isinstance(sol, ParamBase) and sol.dim == 2
                     and len(f.indices) == 2):
-                idx_names = {_name_of(ix) for ix in f.indices}
-                if idx_names != {outer_name, dummy_name}:
+                if tuple(map(_name_of, f.indices)) != (outer_name, dummy_name):
                     raise NotImplementedError(
                         f"_sum_to_matmul: 2-D Param {base_name!r} "
                         f"indexed {f.indices} — expected "
@@ -1353,6 +1386,11 @@ def _sum_to_matmul(sum_node: sp.Sum,
         )
 
     var_sol_obj = var_map[var_node.base.name]
+    shape = getattr(var_map[param_node.base.name].v, 'shape', None)
+    if (shape is None or (n_outer is not None and shape[0] != n_outer)
+            or (_lo, _hi) != (0, shape[1] - 1)
+            or getattr(var_sol_obj.value, 'size', None) != shape[1]):
+        raise NotImplementedError("Sum requires a bounded matrix-vector product")
     return coeff * Mat_Mul(
         Para(param_node.base.name, dim=2),
         var_sol_obj.symbol,

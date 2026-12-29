@@ -1,6 +1,7 @@
 """LoopEqn Phase J3 structural sparsity analysis and sparse kernel codegen."""
 from __future__ import annotations
 
+import re
 import warnings
 from typing import Dict, List, Tuple
 
@@ -10,6 +11,8 @@ from sympy.functions.special.tensor_functions import KroneckerDelta
 
 from Solverz.equation.loop_jac_canon import _index_matches, _name_of, _references_index
 from Solverz.equation.loop_jac_classify import resolve_outer_index_values
+from Solverz.equation.loop_translator import _has_nested_sum
+from Solverz.equation.reduce import reduction_sparsity
 
 
 def _probe_kron_entries(expr: sp.Expr,
@@ -60,6 +63,44 @@ def _csr_row_entries(indptr: np.ndarray, rows: np.ndarray):
     return owner, pos
 
 
+def _param_support(term, entries, n_outer):
+    """Bound one derivative term by its indexed matrix entries, if safe.
+
+    A missing G[i, k] makes sin(G[i, k]) zero, but cos(G[i, k]) is
+    then one. A product needs every factor that vanishes independently,
+    while a sum may require the union of several matrices' patterns.
+    """
+    from Solverz.equation.loop_translator import _zero_when_absent
+
+    if not entries:
+        return []
+    required = [pattern for node, pattern in entries.items()
+                if _zero_when_absent(term, {node})]
+    if not required:
+        if len(entries) > 1 and _zero_when_absent(term, set(entries)):
+            return list(entries.values())
+        return []
+    if len(required) == 1:
+        return required
+    if any(rows.size == 0 for rows, _ in required):
+        empty = np.empty(0, dtype=np.int64)
+        return [(empty, empty)]
+    # Intersect in column-major order, keeping the work proportional
+    # to the stored entries even when the matrices are disjoint. Use a
+    # stride strictly above every row across all factors so transposed
+    # indirect terms with rows >= n_outer cannot alias adjacent columns.
+    stride = max(int(n_outer), max(int(rows.max()) for rows, _ in required) + 1)
+    rows, cols = required[0]
+    keys = np.asarray(cols, dtype=np.int64) * stride + np.asarray(rows, dtype=np.int64)
+    for rows, cols in required[1:]:
+        other = np.asarray(cols, dtype=np.int64) * stride + np.asarray(rows, dtype=np.int64)
+        keys = np.intersect1d(keys, other)
+        if keys.size == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return [(empty, empty)]
+    return [(keys % stride, keys // stride)]
+
+
 def compute_loop_jac_sparsity(canonical: sp.Expr,
                                 outer_idx: sp.Idx,
                                 diff_idx: sp.Idx,
@@ -77,7 +118,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
       diff)`` (possibly multiplied by other factors) contributes
       only to the diagonal positions ``(i, i)`` for each ``i``
       where both indices are valid.
-    - **Param sparsity**: a term containing
+    - **Param sparsity**: a term that vanishes in the absence of
       ``Indexed(Param, outer, diff)`` or
       ``Indexed(Param, diff, outer)`` with ``Param`` a 2-D
       ``ParamBase`` contributes at the Param's stored nnz
@@ -155,12 +196,25 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
     frag_cols: List[np.ndarray] = []
     has_dense_fallback = False
 
-    if isinstance(canonical, sp.Add):
-        terms = list(canonical.args)
-    else:
-        terms = [canonical]
+    # Collapsing a differentiated Sum can introduce an Add underneath
+    # an outer factor, e.g. v[i] * (G[i, k] * f + delta(i,k) * Sum(...)).
+    # Its diagonal and its matrix entries have independent supports.
+    terms = []
+    for term in sp.Add.make_args(canonical):
+        if term.is_Mul and sum(f.is_Add for f in term.args) == 1:
+            term = sp.expand_mul(term, deep=False)
+        terms.extend(sp.Add.make_args(term))
 
+    # A nested derivative is kept in its original scope. Its siblings
+    # likewise have not passed through the single-index canonicalizer.
+    nested = _has_nested_sum(canonical)
     for term in terms:
+        if nested:
+            for rows, cols in reduction_sparsity(
+                    term, outer_idx, diff_idx, var_map, n_outer, n_diff):
+                frag_rows.append(rows)
+                frag_cols.append(cols)
+            continue
         factors = list(term.args) if isinstance(term, sp.Mul) else [term]
 
         # Look for a top-level KroneckerDelta factor whose two
@@ -211,7 +265,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
         # of the Param's rows and emits entries at
         # ``(i, col)`` for every col where
         # ``Param[row_map.v[i], col]`` is structurally nonzero.
-        param_hits = []
+        param_entries = {}
         for idx_node in term.atoms(sp.Indexed):
             base_name = idx_node.base.name
             sol = var_map.get(base_name)
@@ -247,12 +301,14 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                 # entries that fall inside the block.
                 keep = (r < n_outer) & (c < n_diff)
                 r, c = r[keep], c[keep]
-                param_hits.append((r, c))
+                param_entries[idx_node] = r, c
             elif kinds == {'indirect_outer', 'diff'}:
-                # Indirect outer: the row axis is an index expression
-                # over the outer index, already resolved to concrete
-                # rows. Look up the Param's stored columns for each
-                # ``row = row_map[i]`` and emit ``(i, col)``.
+                # Indirect outer: one axis is a resolved index expression over
+                # the outer loop and the other is the diff index. For
+                # ``Param[row_map[i], k]`` (``swapped=False``) slice rows of
+                # ``val``; for ``Param[k, col_map[i]]`` (``swapped=True``)
+                # slice columns of ``val`` (CSC). In both cases the Jacobian
+                # coordinates are ``(row = i, col = k)``.
                 if kind0 == 'indirect_outer':
                     row_map_ref = map0
                     swapped = False
@@ -261,34 +317,30 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                     swapped = True
                 row_map = _map_values(row_map_ref)
                 val = sol.v
-                n_src_rows = int(val.shape[0])
+                n_src_axis = int(val.shape[1] if swapped else val.shape[0])
                 if (row_map.size
                         and (int(row_map.min()) < 0
-                             or int(row_map.max()) >= n_src_rows)):
-                    # Row map addresses outside the Param — cannot
+                             or int(row_map.max()) >= n_src_axis)):
+                    # Index map addresses outside the Param — cannot
                     # derive a pattern; leave the term unclassified so
                     # the conservative dense path takes over.
                     continue
                 if hasattr(val, 'tocsr'):
-                    csr = val.tocsr()
-                    r, pos = _csr_row_entries(csr.indptr, row_map)
-                    c = csr.indices[pos].astype(np.int64)
+                    mat = val.tocsc() if swapped else val.tocsr()
+                    r, pos = _csr_row_entries(mat.indptr, row_map)
+                    c = mat.indices[pos].astype(np.int64)
                 else:
-                    # Dense 2-D Param: every column of each selected
-                    # row is a candidate structural nonzero. This is
-                    # still better than the full ``n_outer * n_diff``
-                    # dense fallback because we only include the
-                    # subset rows the outer index actually visits.
+                    # Dense 2-D Param: every diff-axis entry of each
+                    # selected outer slice is a candidate structural nonzero.
                     arr = np.asarray(val)
-                    n_cols_v = arr.shape[1]
-                    rows_i = np.repeat(
-                        np.arange(len(row_map), dtype=np.int64), n_cols_v)
-                    cols_i = np.tile(
-                        np.arange(n_cols_v, dtype=np.int64), len(row_map))
-                    r, c = rows_i, cols_i
-                if swapped:
-                    r, c = c, r
-                param_hits.append((r, c))
+                    n_diff_axis = arr.shape[0] if swapped else arr.shape[1]
+                    r = np.repeat(
+                        np.arange(len(row_map), dtype=np.int64), n_diff_axis)
+                    c = np.tile(
+                        np.arange(n_diff_axis, dtype=np.int64), len(row_map))
+                keep = (r < n_outer) & (c < n_diff)
+                r, c = r[keep], c[keep]
+                param_entries[idx_node] = r, c
             else:
                 continue
 
@@ -309,6 +361,7 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
             frag_rows.append(entries[:, 0])
             frag_cols.append(entries[:, 1])
 
+        param_hits = _param_support(term, param_entries, n_outer)
         for r, c in param_hits:
             frag_rows.append(r)
             frag_cols.append(c)
@@ -327,22 +380,25 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
             if len(sum_lim) != 1:
                 continue
             sdummy, slo, shi = sum_lim[0]
-            s_range = int(shi) - int(slo) + 1
             # Find KD(diff_idx, expr_of_dummy) inside the Sum body
             sbody_factors = (list(sum_body.args)
                              if isinstance(sum_body, sp.Mul)
                              else [sum_body])
             col_map_name = None
+            direct_column = False
             for sf in sbody_factors:
                 if not isinstance(sf, KroneckerDelta):
                     continue
                 sa0, sa1 = sf.args
-                # One side must be the diff_idx, the other an
-                # Indexed(param, dummy).
+                # One side is the diff_idx. The other can be the dummy
+                # itself when its range covers only part of the variable.
                 for sarg_d, sarg_m in [(sa0, sa1), (sa1, sa0)]:
                     if not (isinstance(sarg_d, sp.Idx)
                             and _name_of(sarg_d) == diff_name):
                         continue
+                    if _index_matches(sarg_m, sdummy):
+                        direct_column = True
+                        break
                     if not isinstance(sarg_m, sp.Indexed):
                         continue
                     if len(sarg_m.indices) != 1:
@@ -355,17 +411,18 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                     if isinstance(mobj, ParamBase) and mobj.dim == 1:
                         col_map_name = mname
                         break
-                if col_map_name is not None:
+                if direct_column or col_map_name is not None:
                     break
-            if col_map_name is None:
+            if not direct_column and col_map_name is None:
                 continue
             # We found the column-map param.  Now look for a 2-D
             # Param with axes (outer_expr, dummy) inside the Sum
             # body to restrict which dummy values contribute per
             # row.
-            col_map = _map_values(col_map_name)
+            col_map = None if direct_column else _map_values(col_map_name)
             sparse_param = None
             sp_row_map = None
+            sp_swapped = False
             for sf in sbody_factors:
                 if not isinstance(sf, sp.Indexed):
                     continue
@@ -380,33 +437,48 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
                 # outer index (possibly indirect).
                 if _index_matches(sax1, sdummy):
                     kind_row, map_row = _classify_axis(sax0)
+                    swapped = False
                 elif _index_matches(sax0, sdummy):
                     kind_row, map_row = _classify_axis(sax1)
+                    swapped = True
                 else:
                     continue
                 if kind_row in ('outer', 'indirect_outer'):
                     sparse_param = sobj
                     sp_row_map = map_row  # None for direct
+                    sp_swapped = swapped
                     break
             # Build sparsity entries.
+            use_sparse_filter = False
             if sparse_param is not None and hasattr(
                     sparse_param.v, 'tocsr'):
-                csr = sparse_param.v.tocsr()
                 # ``sp_row_map`` is the resolved ndarray for an indirect
-                # row axis and ``None`` for a direct one. Test it
-                # against None: an ndarray has no truth value.
+                # outer axis and ``None`` for a direct one.
                 row_map = (_map_values(sp_row_map)
                            if sp_row_map is not None else
                            np.arange(n_outer, dtype=np.int64))
-                owner, pos = _csr_row_entries(csr.indptr, row_map)
-                mapped = col_map[csr.indices[pos]]
-                keep = (mapped >= 0) & (mapped < n_diff)
-                frag_rows.append(owner[keep])
-                frag_cols.append(mapped[keep])
-            else:
+                n_src_axis = int(
+                    sparse_param.v.shape[1] if sp_swapped else sparse_param.v.shape[0]
+                )
+                if not (row_map.size
+                        and (int(row_map.min()) < 0
+                             or int(row_map.max()) >= n_src_axis)):
+                    mat = sparse_param.v.tocsc() if sp_swapped else sparse_param.v.tocsr()
+                    owner, pos = _csr_row_entries(mat.indptr, row_map)
+                    cols = mat.indices[pos]
+                    mapped = cols if direct_column else col_map[cols]
+                    keep = (mapped >= 0) & (mapped < n_diff)
+                    frag_rows.append(owner[keep])
+                    frag_cols.append(mapped[keep])
+                    use_sparse_filter = True
+            if not use_sparse_filter:
                 # No 2-D Param filter — every dummy value
                 # contributes to every row.
-                unique_cols = np.unique(col_map[(col_map >= 0) & (col_map < n_diff)])
+                if direct_column:
+                    unique_cols = np.arange(max(0, int(slo)), min(n_diff, int(shi) + 1),
+                                            dtype=np.int64)
+                else:
+                    unique_cols = np.unique(col_map[(col_map >= 0) & (col_map < n_diff)])
                 frag_rows.append(np.repeat(np.arange(n_outer, dtype=np.int64),
                                            unique_cols.size))
                 frag_cols.append(np.tile(unique_cols, n_outer))
@@ -434,7 +506,6 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
         return rows, cols
 
     if has_dense_fallback:
-        import warnings
         warnings.warn(
             f"compute_loop_jac_sparsity: dense fallback triggered "
             f"for {n_outer}×{n_diff} block ({n_outer * n_diff} nnz). "
@@ -446,9 +517,9 @@ def compute_loop_jac_sparsity(canonical: sp.Expr,
     rows = np.concatenate(frag_rows) if frag_rows else np.empty(0, dtype=np.int64)
     cols = np.concatenate(frag_cols) if frag_cols else np.empty(0, dtype=np.int64)
     if rows.size == 0:
-        # Defensive: no terms produced structural positions. Fall
-        # back to dense to guarantee correctness.
-        return _dense_fallback()
+        # Every term was classified, but its support was empty (for
+        # example, a product of two disjoint sparse matrices).
+        return rows, cols
 
     # Sort by (col, row) — column-major, matching csc_array's
     # internal storage so ``csc_array((data, (row, col)), shape)
@@ -598,26 +669,41 @@ def build_loop_jac_kernel_source(func_name: str,
     hoisted: Dict[str, Tuple[str, str]] = {}
     hoist = _hoisting(var_map, hoisted)
     index_values = None
-    if row_arr is not None and col_arr is not None and csr_arrays is not None:
-        # An index expression of the body is evaluated at every position
-        # against the outer and the diff index there and against the
-        # integer Params, which determine the pattern as the body does.
-        from Solverz.equation.param import ParamBase
+    resolved_index_params: set = set()
+    if row_arr is not None and col_arr is not None and csr_arrays:
+        # Resolve only Param names actually referenced inside CSR index
+        # expressions so large non-index numeric Params are never scanned.
         index_values = {outer_name: np.asarray(row_arr, dtype=np.int64),
                         diff_name: np.asarray(col_arr, dtype=np.int64)}
-        for nm, obj in var_map.items():
+
+    def _ensure_index_values(code: str):
+        from Solverz.equation.param import ParamBase, TimeSeriesParam
+        from Solverz.equation.reduce import _as_int_gather
+
+        for nm in re.findall(r'[A-Za-z_]\w*', code):
+            if nm in index_values or nm in resolved_index_params or nm not in var_map:
+                continue
+            resolved_index_params.add(nm)
+            obj = var_map[nm]
             if (isinstance(obj, ParamBase)
+                    and not isinstance(obj, TimeSeriesParam)
                     and not getattr(obj, 'triggerable', False)
                     and not getattr(obj, 'sparse', False)
                     and obj.v is not None):
                 value = np.asarray(obj.v)
                 if np.issubdtype(value.dtype, np.integer):
-                    index_values.setdefault(nm, value)
+                    index_values[nm] = value
+                elif obj.dim == 1:
+                    int_val = _as_int_gather(value)
+                    if int_val is not None:
+                        index_values[nm] = int_val
 
     def _point_position(base_name, row_code, col_code):
         key = (base_name, row_code, col_code)
         if key in point_codes:
             return point_codes[key]
+        _ensure_index_values(row_code)
+        _ensure_index_values(col_code)
         code = None
         rows = _eval_index_code(row_code, index_values, nnz)
         cols = _eval_index_code(col_code, index_values, nnz)
@@ -741,8 +827,10 @@ def _eval_index_code(code: str, values, n: int):
     or is not an integer."""
     if values is None:
         return None
+    env = dict(values)
+    env.setdefault('int', lambda x: np.asarray(x, dtype=np.int64))
     try:
-        value = np.asarray(eval(code, {'__builtins__': {}}, dict(values)))
+        value = np.asarray(eval(code, {'__builtins__': {}}, env))
     except Exception:
         return None
     if not np.issubdtype(value.dtype, np.integer):

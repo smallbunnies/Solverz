@@ -6,6 +6,7 @@ from typing import Dict, List
 import sympy as sp
 from sympy.functions.special.tensor_functions import KroneckerDelta
 
+from Solverz.equation.loop_translator import _has_nested_sum
 from Solverz.utilities.type_checker import is_zero
 
 
@@ -162,8 +163,9 @@ def check_canonical_invariants(canonical: sp.Expr,
 def canonicalize_kronecker(expr: sp.Expr,
                             outer_idx: sp.Idx,
                             diff_idx: sp.Idx,
-                            _expanded: bool = False) -> sp.Expr:
-    """Canonicalize a raw ``sp.diff`` output so every ``Sum`` is
+                            _expanded: bool = False, *,
+                            n_diff: int | None = None) -> sp.Expr:
+    """Canonicalize a raw ``sp.diff`` output so each single-level ``Sum`` is
     either collapsed (``KroneckerDelta`` on the sum dummy dropped
     along with the Sum) or has its ``KroneckerDelta`` factors pulled
     out in front.
@@ -179,8 +181,8 @@ def canonicalize_kronecker(expr: sp.Expr,
 
     Strategy (per Sum):
 
-    1. Recurse into the body first — nested Sums get canonicalized
-       bottom-up.
+    1. Preserve nested reductions with their deltas in scope. The
+       support planner projects their bound axes before code generation.
     2. Distribute ``Sum(a + b, dummy)`` → ``Sum(a, dummy) +
        Sum(b, dummy)`` so each summand can be classified
        independently.
@@ -194,10 +196,13 @@ def canonicalize_kronecker(expr: sp.Expr,
          front of the Sum: ``Sum(δ * rest, dummy) = δ * Sum(rest,
          dummy)``.
 
-    The result is a sum-of-products form where every KroneckerDelta
-    is either (a) gone (collapsed) or (b) a top-level coefficient.
+    When the differentiated variable has entries outside a Sum's
+    bounds, retain the delta in that Sum to enforce those bounds.
     """
     if not _expanded:
+        if _has_nested_sum(expr):
+            check_canonical_invariants(expr)
+            return expr
         # Push multiplication inside addition at the top level so
         # ``(δ(k,i) - δ(k,j)) * rest`` becomes
         # ``δ(k,i)*rest - δ(k,j)*rest`` BEFORE we try to classify
@@ -212,23 +217,23 @@ def canonicalize_kronecker(expr: sp.Expr,
         # being ``KroneckerDelta``s.
         expr = sp.expand_mul(expr)
         out = canonicalize_kronecker(expr, outer_idx, diff_idx,
-                                     _expanded=True)
+                                     _expanded=True, n_diff=n_diff)
         check_canonical_invariants(out)
         return out
     if isinstance(expr, sp.Add):
         return sp.Add(*(
             canonicalize_kronecker(a, outer_idx, diff_idx,
-                                   _expanded=True)
+                                   _expanded=True, n_diff=n_diff)
             for a in expr.args
         ))
     if isinstance(expr, sp.Mul):
         return sp.Mul(*(
             canonicalize_kronecker(a, outer_idx, diff_idx,
-                                   _expanded=True)
+                                   _expanded=True, n_diff=n_diff)
             for a in expr.args
         ))
     if isinstance(expr, sp.Sum):
-        return _canonicalize_sum(expr, outer_idx, diff_idx)
+        return _canonicalize_sum(expr, outer_idx, diff_idx, n_diff=n_diff)
     # Piecewise can appear if the upstream caller did ``.doit()``;
     # for Phase J1 we defensively unwrap the first non-zero branch.
     if isinstance(expr, sp.Piecewise):
@@ -236,14 +241,15 @@ def canonicalize_kronecker(expr: sp.Expr,
             if not is_zero(branch_expr):
                 return canonicalize_kronecker(branch_expr,
                                               outer_idx, diff_idx,
-                                              _expanded=True)
+                                              _expanded=True, n_diff=n_diff)
         return sp.S.Zero
     return expr
 
 
 def _canonicalize_sum(sum_node: sp.Sum,
                       outer_idx: sp.Idx,
-                      diff_idx: sp.Idx) -> sp.Expr:
+                      diff_idx: sp.Idx, *,
+                      n_diff: int | None = None) -> sp.Expr:
     """Canonicalize a single ``Sum`` node. See
     :func:`canonicalize_kronecker` for the high-level strategy.
     """
@@ -258,13 +264,13 @@ def _canonicalize_sum(sum_node: sp.Sum,
 
     # Recurse into the body first so nested Sums are already
     # canonicalized by the time we inspect the top-level factors.
-    body = canonicalize_kronecker(body, outer_idx, diff_idx)
+    body = canonicalize_kronecker(body, outer_idx, diff_idx, n_diff=n_diff)
 
     # Sum over Add → Add of Sums (linearity).
     if isinstance(body, sp.Add):
         return sp.Add(*(
             _canonicalize_sum(sp.Sum(term, (dummy, lo, hi)),
-                              outer_idx, diff_idx)
+                              outer_idx, diff_idx, n_diff=n_diff)
             for term in body.args
         ))
 
@@ -294,6 +300,12 @@ def _canonicalize_sum(sum_node: sp.Sum,
                         f"{dummy!r} in {body}"
                     )
                 other_side = b if _index_matches(a, dummy) else a
+                if (_index_matches(other_side, diff_idx) and n_diff is not None
+                        and (int(lo) > 0 or int(hi) < n_diff - 1)):
+                    # Substituting dummy := k outside [lo, hi] would turn
+                    # the zero derivative there into an unrelated entry.
+                    other_factors.append(f)
+                    continue
                 dummy_collapse = (dummy, other_side)
             else:
                 # Only pull the delta out if it doesn't reference the

@@ -32,10 +32,39 @@ this grammar, `module_printer(jit=True).render()` succeeds.
 | Direct Var / Param reference | `m.x[i]`, `m.G[i, j]` | `i` / `j` are bounded `Idx` |
 | Indirect gather | `m.x[m.map[i]]`, `m.G[m.ns[i], j]` | `map` / `ns` are 1-D int Params; equivalent to `m.x[i]` when `i` came from a non-identity `Set.idx(...)` |
 | Bare scalar Param | `m.Cp`, `m.Cp * something` | scalar Param used as coefficient |
-| Nested `Sum` over `Idx` | `Sum(body, j)` with `j = Idx('j', n)` | printer emits `for j in range(n)` |
-| Sparse 2-D Param walker | `Sum(m.G[i, j] * m.x[j], j)` with `G` declared `sparse=True` | CSR row walk emitted automatically |
+| Bounded `Sum` over `Idx` | `Sum(body, j)` with `j = Idx('j', n)` | printer emits `for j in range(n)` |
+| Sparse 2-D Param walker | `Sum(m.G[i, j] * m.x[j], j)` with `G` declared `sparse=True` | Direct CSR row walk |
+| Multiple sparse coefficients | `Sum((m.G[i, j] + m.B[i, j]) * m.x[j], j)` | Sorted union of stored columns with zeros for absent entries |
+| Full column contribution | `Sum(m.G[i, j] + m.x[j], j)` | Keep every declared column, advancing a CSR cursor for G |
 | Arithmetic | `+`, `-`, `*`, `/`, `**` | element-wise in the loop body |
 | Unary functions | `sin`, `cos`, `exp`, `log`, `sqrt`, `Abs`, `Sign`, `heaviside`, `atan2` | dispatched to `np.*` / `SolCF.*` |
+
+## Scoped reductions and structural differentiation
+
+`LoopEqn.reduce_body` exposes the logical expression after normalization.
+Each `Reduce(body, index, lo, hi)` binds exactly one inclusive range. The
+surface API is still `Sum`. A flattened SymPy sum with limits `j, k`
+becomes `Reduce(Reduce(body, j, ...), k, ...)`. Each generated loop
+initializes its own accumulator. Very deep loops use local helper
+functions to stay within Python's limit on nested blocks per function.
+Loop lengths do not control code size.
+
+With fixed bounds, differentiation preserves the binder and differentiates
+its body. A derivative retaining nested reductions is analyzed before
+allocating Jacobian entries. Each delta constrains a pair of axes, and a
+sparse coefficient constrains its row and column to stored coordinates.
+Addition combines alternatives, multiplication intersects constraints,
+and a reduction projects out its index. For example, eliminating `j` in
+`A[i,j] * B[j,k]` composes two Boolean sparse matrices. Neither matrix
+data nor the current solution determines the pattern.
+
+Static integer gathers, offsets, explicit zero slots and empty domains
+are respected. Rebuild the model if a structural index map changes.
+When more than two axes share an eliminated index, pairwise projections
+can overestimate the exact support. Unknown scalar operations leave
+their own support unrestricted while a recognized factor in the same
+product can still limit it. The resulting entries are sorted and
+deduplicated in column-major order.
 
 ## Phase J2 translator coverage
 
@@ -121,10 +150,9 @@ body to avoid them when the inner loop is on the hot path:
   *names*. The SolMuseum solution is the "flatten" refactor that
   fuses per-pipe states into a single flat `Tsp_all` Var with
   explicit `(pipe_offset, segment)` addressing.
-- **Nested `Sum` with reset** is not supported. A body like
-  `Sum(Sum(body, (inner, …)), (outer, …))` where the inner sum
-  resets each outer iteration cannot be expressed as a flat
-  linear-prelude. Split into two bodies or flatten the sum algebra.
+- **Nested sums** require distinct active index names and static integer
+  bounds. A nested sparse read needs a static axis mapping. Arithmetic must
+  be finite and defined on the declared domain for structural skipping.
 
 ## Debugging a fall-to-J3
 

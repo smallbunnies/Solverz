@@ -7,6 +7,13 @@ import numpy as np
 import sympy as sp
 from sympy.functions.special.tensor_functions import KroneckerDelta
 
+from Solverz.equation.reduce import (
+    Reduce,
+    _is_integral_float_array,
+    lower_reductions,
+    zero_preserving_arg,
+)
+
 
 # Numba compiles a global NumPy array into a function as a constant only when
 # the array is C or F contiguous and holds at most this many bytes; see
@@ -30,56 +37,148 @@ def numba_freezes(arr: np.ndarray) -> bool:
             and (arr.flags.c_contiguous or arr.flags.f_contiguous))
 
 
-def _find_sum_sparse_walker(sum_node, var_map, outer_name):
-    """Return ``(walker_name, walker_param, row_expr)`` if the ``Sum``
-    body has exactly one sparse 2-D ``Param`` whose column index is
-    the sum dummy and whose row index is either the outer index or
-    ``P[outer]`` for some 1-D int ``Param`` ``P``; ``None`` otherwise.
+def _zero_when_absent(expr, sparse_entries):
+    """Prove a term zero when the given indexed reads are absent.
 
-    Mirrors the logic in :meth:`LoopEqn._collect_sparse_walkers` but
-    operates on a single ``Sum`` node for the per-Sum per-call check
-    the translator needs. The stricter invariants (no non-walker
-    sparse access anywhere in the body, full-column range, 1-D int
-    Param for indirect row map) are enforced at ``LoopEqn.__init__``
-    time, so this helper can trust that any sparse Param it finds is
-    already a valid walker and just needs to recover the ``row_expr``
-    so the translator can emit the right CSR row lookup.
+    This is a structural test on the expression, independent of the current
+    state. Unknown operations keep the full domain. Arithmetic is assumed
+    finite and defined at all points of the declared sum.
     """
+    if expr in sparse_entries or expr == sp.S.Zero:
+        return True
+    if isinstance(expr, Reduce):
+        return _zero_when_absent(expr.body, sparse_entries)
+    if isinstance(expr, sp.Mul):
+        return any(_zero_when_absent(a, sparse_entries) for a in expr.args)
+    if isinstance(expr, sp.Add):
+        return all(_zero_when_absent(a, sparse_entries) for a in expr.args)
+    child = zero_preserving_arg(expr)
+    return child is not None and _zero_when_absent(child, sparse_entries)
+
+
+def _has_nested_sum(expr):
+    """SymPy may flatten directly nested reductions into one multi-limit Sum."""
+    return any(len(s.limits) > 1 or s.function.has(sp.Sum)
+               for s in expr.atoms(sp.Sum))
+
+
+def _sum_sparse_reads(reduction, var_map, active_rows):
+    """Return exact row reads in deterministic order, including indirect rows."""
     from Solverz.equation.param import ParamBase
 
-    dummy, _lo, _hi = sum_node.args[1]
-    dummy_name = dummy.name
-    inner = sum_node.args[0]
-    found = None
-    for idx_node in inner.atoms(sp.Indexed):
-        base = idx_node.base.name
-        obj = var_map.get(base)
-        if not isinstance(obj, ParamBase):
+    dummy, lo, hi = reduction.limit
+    reads = []
+    for node in reduction.body.atoms(sp.Indexed):
+        obj = var_map.get(node.base.name)
+        if not (isinstance(obj, ParamBase) and getattr(obj, 'sparse', False) and obj.dim == 2
+                and len(node.indices) == 2 and str(node.indices[1]) == str(dummy)):
             continue
-        if not (getattr(obj, 'sparse', False) and obj.dim == 2):
-            continue
-        indices = idx_node.indices
-        if len(indices) != 2 or str(indices[1]) != dummy_name:
-            continue
-        row_idx = indices[0]
-        # Direct outer: row is the outer index itself.
-        if isinstance(row_idx, sp.Idx) and str(row_idx) == outer_name:
-            row_expr = row_idx
-        elif (isinstance(row_idx, sp.Indexed)
-              and len(row_idx.indices) == 1
-              and isinstance(row_idx.indices[0], sp.Idx)
-              and str(row_idx.indices[0]) == outer_name):
-            # Indirect outer: row = <map_param>[outer]. Validation
-            # that map_param is a 1-D int Param already happened in
-            # _collect_sparse_walkers.
-            row_expr = row_idx
-        else:
-            continue
-        if found is None:
-            found = (base, obj, row_expr)
-        elif found[0] != base:
-            return None
-    return found
+        row = node.indices[0]
+        idx = row.indices[0] if isinstance(row, sp.Indexed) and len(row.indices) == 1 else row
+        if (isinstance(idx, sp.Idx) and str(idx) in active_rows
+                and lo == 0 and hi == obj.v.shape[1] - 1):
+            reads.append(node)
+    return sorted(reads, key=str)
+
+
+def _find_sum_sparse_walker(sum_node, var_map, outer_name):
+    """Compatibility hook for printers that can walk only one CSR row."""
+    if _has_nested_sum(sum_node):
+        return None
+    reads = _sum_sparse_reads(lower_reductions(sum_node), var_map, (outer_name,))
+    if len(reads) == 1 and _zero_when_absent(sum_node.function, set(reads)):
+        node = reads[0]
+        base = node.base.name
+        return base, var_map[base], node.indices[0]
+    return None
+
+
+def _emit_loop_term(body, dummy, state, acc_name, indent, live=(), **bindings):
+    """Emit inner initializers and loops *inside* their enclosing iteration."""
+    child = dict(state, prelude=[], **bindings)
+    child['bound_indices'] = state.get('bound_indices', ()) + (dummy.name,)
+    child['loop_locals'] = state.get('loop_locals', ()) + live
+    root = 'reduce_helpers' not in state
+    if root:
+        child['reduce_helpers'] = []
+    term = _translate_loop_body_njit(body, child)
+    state['acc_counter'] = child['acc_counter']
+    lines = state['prelude']
+    if root:
+        lines.extend(indent + stmt for stmt in child['reduce_helpers'])
+    if len(child['bound_indices']) % 8 == 0 and child['prelude']:
+        # Python limits statically nested loop blocks in one code object.
+        # Split deep loops into sibling helpers with explicit live indices
+        # and cursor values. Domain sizes never affect the generated code.
+        helper = f"{acc_name}_inner"
+        args = ', '.join(child['bound_indices'] + child['loop_locals'])
+        helpers = child['reduce_helpers']
+        helpers.append(f"def {helper}({args}):")
+        helpers.extend('    ' + stmt for stmt in child['prelude'])
+        helpers.append(f"    return {term}")
+        term = f"{helper}({args})"
+    else:
+        lines.extend(indent + stmt for stmt in child['prelude'])
+    lines.append(f"{indent}{acc_name} += {term}")
+
+
+def _emit_merged_sum(body, limit, reads, state, acc_name, acc_idx):
+    """Merge sorted rows in column order, with no dense row temporary.
+
+    An absent coefficient is zero. Only skip absent *columns* when the
+    entire summand is zero there. Otherwise advance the same cursors in
+    the declared range, including empty rows. This also handles two
+    different row gathers into the same matrix.
+    """
+    dummy, lo, hi = limit
+    column = dummy.name
+    lines = state['prelude']
+    lines.append(f"{acc_name} = 0.0")
+    values = dict(state.get('csr_values', {}))
+    cursors = []
+    for k, node in enumerate(reads):
+        prefix = f"_sz_merge_{acc_idx}_{k}"
+        csr = f"_sz_csr_{node.base.name}"
+        row = _translate_index_njit(node.indices[0], state)
+        pos, end, col = prefix + "_p", prefix + "_end", prefix + "_col"
+        lines.append(f"{pos} = {csr}_indptr[{row}]")
+        lines.append(f"{end} = {csr}_indptr[{row} + 1]")
+        values[node] = prefix + "_value"
+        cursors.append((pos, end, col, csr))
+
+    sparse = _zero_when_absent(body, set(reads))
+    if sparse:
+        active = ' or '.join(f"{p} < {end}" for p, end, _, _ in cursors)
+        lines.append(f"while {active}:")
+    else:
+        lines.append(f"for {column} in range({int(lo)}, {int(hi) + 1}):")
+    for pos, end, col, csr in cursors:
+        lines.append(f"    {col} = {csr}_indices[{pos}] if {pos} < {end} else {int(hi)+1}")
+    if sparse:
+        # Generated modules can bind min to numpy.min.
+        lines.append(f"    {column} = {cursors[0][2]}")
+        for _, _, col, _ in cursors[1:]:
+            lines.append(f"    if {col} < {column}:")
+            lines.append(f"        {column} = {col}")
+
+    required = []
+    for node, (pos, _, col, csr) in zip(reads, cursors):
+        value = values[node]
+        lines.append(f"    {value} = 0.0")
+        lines.append(f"    if {col} == {column}:")
+        lines.append(f"        {value} = {csr}_data[{pos}]")
+        lines.append(f"        {pos} += 1")
+        if sparse and _zero_when_absent(body, {node}):
+            required.append(f"{col} == {column}")
+
+    # Multiplicative factors can reduce the union to an intersection.
+    indent = '    '
+    if required:
+        lines.append(f"    if {' and '.join(required)}:")
+        indent *= 2
+    _emit_loop_term(body, dummy, state, acc_name, indent,
+                    live=tuple(values[node] for node in reads), csr_values=values)
+    return acc_name
 
 
 def _csr_point_args(base_name: str, walker_args) -> List[str]:
@@ -93,6 +192,37 @@ def _csr_point_args(base_name: str, walker_args) -> List[str]:
     """
     return [f'_sz_csr_{base_name}_{part}' for part in ('data', 'indices', 'indptr')
             if f'_sz_csr_{base_name}_{part}' in walker_args]
+
+
+def _is_integral_float_gather(expr, state) -> bool:
+    """True when expr reads a 1-D floating Param whose entries are exact integers."""
+    from Solverz.equation.param import ParamBase, TimeSeriesParam
+
+    var_map = state.get('var_map')
+    if var_map is None or not isinstance(expr, sp.Indexed) or len(expr.indices) != 1:
+        return False
+    name = expr.base.name
+    cache = state.setdefault('_float_gather_cache', {})
+    if name in cache:
+        return cache[name]
+    obj = var_map.get(name)
+    result = False
+    if (isinstance(obj, ParamBase) and not isinstance(obj, TimeSeriesParam)
+            and not obj.triggerable and obj.dim == 1 and obj.v is not None):
+        arr = np.asarray(obj.v)
+        result = bool(_is_integral_float_array(arr))
+    cache[name] = result
+    return result
+
+
+def _translate_index_njit(expr, state) -> str:
+    """Translate an array-subscript expression, casting integral-float gathers to int."""
+    prev = state.get('in_index', False)
+    state['in_index'] = True
+    try:
+        return _translate_loop_body_njit(expr, state)
+    finally:
+        state['in_index'] = prev
 
 
 def _translate_loop_body_njit(expr, state) -> str:
@@ -121,14 +251,13 @@ def _translate_loop_body_njit(expr, state) -> str:
           walker detection)
         - ``outer_name`` (str — the LoopEqn outer index name, used to
           recognise the walker access pattern ``M[outer, dummy]``)
-        - ``sparse_walker_ctx`` (None or dict with ``base_name`` and
-          ``kk_var``; when set, any ``Indexed`` node whose base matches
-          ``base_name`` is rewritten to ``_sz_csr_<base>_data[kk_var]``)
+        - ``sparse_walker_ctx`` (None or dict with ``node`` and
+          ``kk_var``; when set, the exact matching indexed read is rewritten to ``_sz_csr_<base>_data[kk_var]``)
 
     Sparse walker rewrite
     ---------------------
-    When a ``Sum``'s body contains a sparse 2-D ``Param`` accessed as
-    ``M[outer, dummy]``, the Sum is rewritten from::
+    When the summand vanishes in the absence of a single sparse
+    coefficient ``M[outer, dummy]``, the Sum is rewritten from::
 
         _sz_loop_acc_N = 0.0
         for j in range(0, n_cols):
@@ -149,64 +278,41 @@ def _translate_loop_body_njit(expr, state) -> str:
 
     Notes
     -----
-    Nested ``Sum``s (Sum inside the body of another Sum) are rejected:
-    the inner Sum's accumulator would need to reset on each iteration
-    of the outer Sum's dummy, which the linear ``prelude`` approach
-    does not capture. SolMuseum's network modules don't currently use
-    nested Sums; if a real use case appears, the right answer is to
-    emit a properly nested for-loop block instead of the flat prelude.
+    A Reduce owns exactly one domain. Its body may hold further Reduce
+    nodes underneath arbitrary arithmetic or a chain of flattened limits.
     """
     if isinstance(expr, sp.Sum):
-        if len(expr.args) < 2 or len(expr.args[1]) != 3:
+        expr = lower_reductions(expr)
+    if isinstance(expr, Reduce):
+        dummy, lo, hi = limit = expr.limit
+        active = (state['outer_name'],) + state.get('bound_indices', ())
+        if dummy.name in active:
             raise NotImplementedError(
-                f"LoopEqn njit body translator only supports single-"
-                f"index Sum with explicit (dummy, lo, hi); got {expr}"
-            )
-        inner_body = expr.args[0]
-        if inner_body.has(sp.Sum):
-            raise NotImplementedError(
-                f"LoopEqn njit body translator: nested Sum (Sum "
-                f"inside the body of another Sum) is not yet "
-                f"supported; got {expr}"
-            )
-        dummy, lo, hi = expr.args[1]
-
-        # Detect sparse walker for this Sum.
-        walker = _find_sum_sparse_walker(expr, state['var_map'],
-                                         state['outer_name'])
+                f"LoopEqn Sum requires distinct active index names, got {dummy}")
+        inner_body = expr.body
+        reads = _sum_sparse_reads(expr, state['var_map'], active)
 
         acc_idx = state['acc_counter']
         state['acc_counter'] += 1
         acc_name = f"_sz_loop_acc_{acc_idx}"
 
-        if walker is None:
+        if not reads:
             # Dense path — identical to the original behaviour.
-            inner_expr_code = _translate_loop_body_njit(inner_body, state)
             state['prelude'].append(f"{acc_name} = 0.0")
             state['prelude'].append(
                 f"for {dummy.name} in range({int(lo)}, {int(hi) + 1}):"
             )
-            state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+            _emit_loop_term(inner_body, dummy, state, acc_name, '    ')
             return acc_name
 
-        # Sparse-walker path.
-        walker_name, _walker_param, row_expr = walker
+        if len(reads) > 1 or not _zero_when_absent(inner_body, set(reads)):
+            return _emit_merged_sum(inner_body, limit, reads, state, acc_name, acc_idx)
+
+        # Retain the direct, branch-free CSR loop for a single coefficient.
+        walker_name = reads[0].base.name
+        row_expr = reads[0].indices[0]
         kk_name = f"_sz_kk_{acc_idx}"
         row_name = f"_sz_row_{acc_idx}"
-
-        # Push the sparse walker context so inner ``M[row_expr, dummy]``
-        # references rewrite to ``_sz_csr_<M>_data[kk]``. Restore on
-        # exit even though there's no chance of exception here — the
-        # next sibling Sum must see a clean context.
-        prev_ctx = state['sparse_walker_ctx']
-        state['sparse_walker_ctx'] = {
-            'base_name': walker_name,
-            'kk_var': kk_name,
-        }
-        try:
-            inner_expr_code = _translate_loop_body_njit(inner_body, state)
-        finally:
-            state['sparse_walker_ctx'] = prev_ctx
 
         # Decide whether the CSR row is the outer index directly
         # (``row_expr`` is a bare ``sp.Idx`` matching the outer loop
@@ -220,9 +326,8 @@ def _translate_loop_body_njit(expr, state) -> str:
             state['prelude'].append(f"{acc_name} = 0.0")
         else:
             row_code = row_name
-            map_name = row_expr.base.name
             state['prelude'].append(
-                f"{row_name} = {map_name}[{state['outer_name']}]"
+                f"{row_name} = {_translate_index_njit(row_expr, state)}"
             )
             state['prelude'].append(f"{acc_name} = 0.0")
         state['prelude'].append(
@@ -234,7 +339,10 @@ def _translate_loop_body_njit(expr, state) -> str:
         state['prelude'].append(
             f"    {dummy.name} = _sz_csr_{walker_name}_indices[{kk_name}]"
         )
-        state['prelude'].append(f"    {acc_name} += {inner_expr_code}")
+        values = dict(state.get('csr_values', {}))
+        values[reads[0]] = f"_sz_csr_{walker_name}_data[{kk_name}]"
+        _emit_loop_term(inner_body, dummy, state, acc_name, '    ',
+                        live=(kk_name,), csr_values=values)
         return acc_name
 
     if isinstance(expr, sp.Add):
@@ -311,7 +419,9 @@ def _translate_loop_body_njit(expr, state) -> str:
     if isinstance(expr, sp.Indexed):
         base_name = expr.base.name
         ctx = state.get('sparse_walker_ctx')
-        if ctx is not None and base_name == ctx['base_name']:
+        if expr in state.get('csr_values', {}):
+            return state['csr_values'][expr]
+        if ctx is not None and expr == ctx['node']:
             # Rewrite sparse walker access to a CSR data load. Index
             # correctness (must be [outer, dummy]) is guaranteed by
             # ``_collect_sparse_walkers`` at __init__ time.
@@ -330,10 +440,26 @@ def _translate_loop_body_njit(expr, state) -> str:
             if (isinstance(sol_obj, ParamBase)
                     and getattr(sol_obj, 'sparse', False)
                     and sol_obj.dim == 2):
-                row_code = _translate_loop_body_njit(
+                row_code = _translate_index_njit(
                     expr.indices[0], state)
-                col_code = _translate_loop_body_njit(
+                col_code = _translate_index_njit(
                     expr.indices[1], state)
+                if 'sparse_point_helpers' not in state and state.get('bound_indices'):
+                    # In Sum_k Sum_j A[i,j]*B[j,k], row j is unavailable
+                    # when k is bound. Read B at the innermost use instead.
+                    csr = f"_sz_csr_{base_name}"
+                    slot = state['acc_counter']
+                    state['acc_counter'] += 1
+                    pos, value = f"_sz_pos_read_{slot}", f"_sz_value_read_{slot}"
+                    state['prelude'].extend([
+                        f"{value} = 0.0",
+                        f"for {pos} in range({csr}_indptr[{row_code}], "
+                        f"{csr}_indptr[{row_code} + 1]):",
+                        f"    if {csr}_indices[{pos}] == {col_code}:",
+                        f"        {value} = {csr}_data[{pos}]",
+                        "        break",
+                    ])
+                    return value
                 # A sparse Jacobian kernel knows the row and the column of
                 # every nonzero it evaluates, so it can read the entry at a
                 # position computed when the pattern is built instead of
@@ -351,9 +477,12 @@ def _translate_loop_body_njit(expr, state) -> str:
                     base_name, state.get('walker_args', ()))
                 return (f"_sz_csr_{base_name}_point("
                         f"{', '.join(call_args)})")
-        index_strs = [_translate_loop_body_njit(idx, state)
+        index_strs = [_translate_index_njit(idx, state)
                       for idx in expr.indices]
-        return f"{base_name}[{', '.join(index_strs)}]"
+        code = f"{base_name}[{', '.join(index_strs)}]"
+        if state.get('in_index') and _is_integral_float_gather(expr, state):
+            return f"int({code})"
+        return code
     if isinstance(expr, sp.Idx):
         return expr.name
     if isinstance(expr, sp.Symbol):
@@ -395,7 +524,7 @@ def _translate_loop_body_njit(expr, state) -> str:
                     and isinstance(arg, sp.Indexed) and len(arg.indices) == 1):
                 vector = hoist(mapped, arg.base.name)
                 if vector is not None:
-                    index_code = _translate_loop_body_njit(arg.indices[0], state)
+                    index_code = _translate_index_njit(arg.indices[0], state)
                     return f"{vector}[{index_code}]"
             args_code = [_translate_loop_body_njit(a, state)
                          for a in expr.args]

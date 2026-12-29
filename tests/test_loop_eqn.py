@@ -618,10 +618,7 @@ def test_loop_eqn_sparse_walker_inline():
     ix_pin_sym = sp.IndexedBase('ix_pin')
     iy_pin_sym = sp.IndexedBase('iy_pin')
 
-    # Phase 1 sparse walker supports ONE sparse walker per Sum. Split
-    # the real-part eqn into two Sums (one per walker) and combine via
-    # arithmetic — this is the "Case A" the plan locks us to until
-    # shared-skeleton Case B lands.
+    # Keep the original split-sum form as a single-walker regression.
     body_re = (
         ix_pin_sym[i]
         - sp.Sum(G_sym[i, j] * ux_sym[j], (j, 0, nb - 1))
@@ -1161,7 +1158,7 @@ def test_loop_eqn_indirect_index_subset_loop():
     m = Model()
     m.Ts = Var('Ts', Ts_init)
     m.Tsource = Param('Tsource', Tsource_v)
-    m.source_idx = Param('source_idx', source_idx_v, dim=1)
+    m.source_idx = Param('source_idx', source_idx_v, dim=1, dtype=int)
 
     # Subset LoopEqn: enforces Ts[source_idx[i]] == Tsource[source_idx[i]]
     i = Idx('i', len(source_idx_v))
@@ -1848,46 +1845,25 @@ def test_canonicalize_kronecker_bilinear_factor_out_and_collapse():
     assert canonical.has(sp.Sum)
 
 
-def test_loop_eqn_sparse_walker_rejects_multi_sparse_sum():
-    """Phase 1 constraint: a single ``Sum`` may contain at most ONE
-    sparse 2-D ``Param`` walker. If a user tries to put ``G`` and
-    ``B`` in the same Sum, we raise ``NotImplementedError`` with a
-    message pointing at the "Case B / shared skeleton" deferral.
-    """
-    from Solverz import LoopEqn
-
+def test_loop_eqn_sparse_walker_merges_multiple_rows():
+    """Explicit IndexedBase syntax and a shared column must work together."""
     nb = 3
-    G_dense = np.eye(nb)
-    B_dense = 0.5 * np.eye(nb)
-
-    m = Model()
-    m.ux = Var('ux', np.ones(nb))
-    m.uy = Var('uy', np.zeros(nb))
-    m.G = Param('G', csc_array(G_dense), dim=2, sparse=True)
-    m.B = Param('B', csc_array(B_dense), dim=2, sparse=True)
-    m.ix_pin = Param('ix_pin', np.zeros(nb))
-
+    G = np.array([[0., 3., 0.], [1., 0., 2.], [0., 0., 0.]])
+    B = np.array([[2., 0., 1.], [4., 0., 0.], [0., 0., 0.]])
+    x = np.array([1., 2., 3.])
+    y = np.array([2., 4., 6.])
     i, j = sp.Idx('i'), sp.Idx('j')
-    ux_sym = sp.IndexedBase('ux')
-    uy_sym = sp.IndexedBase('uy')
-    G_sym = sp.IndexedBase('G')
-    B_sym = sp.IndexedBase('B')
-    ix_pin_sym = sp.IndexedBase('ix_pin')
-
-    # Both G and B in the same Sum body — should fail.
-    bad_body = ix_pin_sym[i] - sp.Sum(
-        G_sym[i, j] * ux_sym[j] - B_sym[i, j] * uy_sym[j],
-        (j, 0, nb - 1),
+    g, b, u, v = map(sp.IndexedBase, ('G', 'B', 'x', 'y'))
+    eq = LoopEqn(
+        'balance', outer_index=i, n_outer=nb,
+        body=sp.Sum(g[i, j] * u[j] - b[i, j] * v[j], (j, 0, nb - 1)),
+        var_map={'G': Param('G', csc_array(G), dim=2, sparse=True),
+                 'B': Param('B', csc_array(B), dim=2, sparse=True),
+                 'x': Var('x', x), 'y': Var('y', y)},
     )
-
-    import pytest
-    with pytest.raises(NotImplementedError, match="Case B"):
-        m.bad_eqn = LoopEqn(
-            'bad_eqn', outer_index=i, n_outer=nb,
-            body=bad_body,
-            var_map={'ux': m.ux, 'uy': m.uy, 'G': m.G, 'B': m.B,
-                     'ix_pin': m.ix_pin},
-        )
+    np.testing.assert_allclose(eq.NUM_EQN(csc_array(B), csc_array(G), x, y), G @ x - B @ y)
+    assert 'while ' in eq.NUM_EQN._loopeqn_source
+    assert 'for j in range' not in eq.NUM_EQN._loopeqn_source
 
 
 def test_loop_eqn_select_mat_n_diff_from_var_size():
@@ -3389,3 +3365,38 @@ def test_numba_freeze_limit_matches_numba(tmp_path):
     finally:
         sys.path.remove(str(tmp_path))
         sys.modules.pop(name, None)
+
+
+def test_bounded_sparse_sum_pvpq_finite_difference(tmp_path):
+    """The same bus-set model must handle flat start and a B-only edge."""
+    from Solverz import Set
+
+    m = Model()
+    m.Bus = Set('Bus', 4)
+    m.PVPQ = Set('PVPQ', [2, 0, 1])
+    m.a = Var('a', np.zeros(4))
+    g = np.array([[2., 0., -1., 0.], [0., 1., 0., 0.],
+                  [-1., 0., 3., 0.], [0., 0., 0., 1.]])
+    b = np.array([[0., 0., 1., 0.], [0., 2., 0., -2.],
+                  [1., 4., 0., 0.], [0., 0., 0., 0.]])
+    m.G = Param('G', csc_array(g), dim=2, sparse=True)
+    m.B = Param('B', csc_array(b), dim=2, sparse=True)
+    i, j = m.PVPQ.idx('i'), m.Bus.idx('j')
+    d = m.a[i] - m.a[j]
+    term = m.G[i, j] * cos(d) + m.B[i, j] * sin(d)
+    m.P = LoopEqn('P', outer_index=i, body=Sum(term, j), model=m)
+    m.pin = LoopEqn('pin', outer_index=Idx('r', 1), body=m.a[3], model=m)
+    eqs, y = m.create_instance()
+    num = made_numerical(eqs, y, backend='module', directory=str(tmp_path), jit=False)
+
+    def reference(a):
+        delta = a[:, None] - a
+        power = (g * np.cos(delta) + b * np.sin(delta)).sum(axis=1)
+        return np.r_[power[[2, 0, 1]], a[3]]
+
+    for a in (np.zeros(4), np.array([0.15, -0.05, 0.22, 0.09])):
+        np.testing.assert_allclose(num.F(a, num.p), reference(a), atol=1e-13)
+        h = 1e-6
+        jac = np.column_stack([(reference(a + step) - reference(a - step)) / (2*h)
+                               for step in np.eye(4) * h])
+        np.testing.assert_allclose(num.J(a, num.p).toarray(), jac, atol=1e-8)

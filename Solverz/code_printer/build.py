@@ -141,6 +141,10 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
         raise TypeError(
             f"DagSystem from Model(fast_dag=True) requires backend='Solarz', got {be_name!r}"
         )
+    structural_digests = None
+    if not is_dag_system and be_name in ('inline', 'module'):
+        from Solverz.num_api.num_eqn import verify_structural_param_digests
+        structural_digests = verify_structural_param_digests(eqs)
     if be_name == 'inline':
         if backend_kwargs:
             raise TypeError(
@@ -149,8 +153,10 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
             )
         if getattr(eqs, 'device_blocks', None):
             eqs = eqs.expand_device_blocks(y)
+            structural_digests = None
         return _made_numerical_inline(eqs, y, sparse=sparse, output_code=output_code,
-                                      make_hvp=make_hvp, cse=cse)
+                                      make_hvp=make_hvp, cse=cse,
+                                      _structural_digests=structural_digests)
     if be_name == 'module':
         if backend_kwargs:
             raise TypeError(
@@ -159,9 +165,11 @@ def made_numerical(eqs, y, sparse=True, output_code=False, make_hvp=False, *,
             )
         if getattr(eqs, 'device_blocks', None):
             eqs = eqs.expand_device_blocks(y)
+            structural_digests = None
         return _build_module(eqs, y, name=name, directory=directory, jit=jit,
                              make_hvp=make_hvp, output_code=output_code, cse=cse,
-                             shared_intermediates=shared_intermediates)
+                             shared_intermediates=shared_intermediates,
+                             structural_digests=structural_digests)
     be = get_build_backend(be_name)
     is_avail = getattr(be, 'is_available', None)
     if (
@@ -478,7 +486,8 @@ def _expr_is_pre_index_safe(expr, sparse_2d_names: set[str], non_sparse_param_na
 
 
 def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
-                     cse: bool, shared_intermediates: bool) -> str | None:
+                     cse: bool, shared_intermediates: bool,
+                     structural_digests=None) -> str | None:
     """Compute a structural SHA-256 key before ``FormJac`` runs, or return
     ``None`` when any conservative safety guard disqualifies the model."""
     if eqs.a.total_size <= 0 or eqs.var_address.total_size <= 0:
@@ -511,7 +520,8 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
     from Solverz._version import __version__
 
     h = hashlib.sha256()
-    h.update(b'pre_formjac_v2\0')
+    # Earlier kernels could omit outer limits of nested reductions.
+    h.update(b'pre_formjac_v5\0')
     h.update(str(__version__).encode('utf-8'))
     _feed(h, (base_name, bool(jit), bool(make_hvp), bool(cse),
               bool(shared_intermediates), get_chunk_limits()))
@@ -540,7 +550,9 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
             Ma = np.asarray(M)
             _feed(h, ('M_dense', Ma.shape, str(Ma.dtype)))
 
-    # Parameter schema, static sparse 2-D values, and integer/IdxParam arrays
+    # Parameter schema, static sparse 2-D values, and structural index arrays
+    from Solverz.num_api.num_eqn import _structural_value_digest, structural_index_params
+    structural_idx_names = structural_index_params(eqs)
     _feed(h, ('PARAM', len(eqs.PARAM)))
     for pname, param in eqs.PARAM.items():
         is_sp = bool(getattr(param, 'sparse', False))
@@ -563,7 +575,14 @@ def _pre_formjac_key(eqs, y, *, base_name: str, jit: bool, make_hvp: bool,
             else:
                 arr = np.asarray(v)
                 _feed(h, (arr.shape, str(arr.dtype), int(arr.size == 1)))
-                if isinstance(param, IdxParam) or np.issubdtype(arr.dtype, np.integer):
+                if pname in structural_idx_names:
+                    cached = structural_digests.get(pname) if structural_digests is not None else None
+                    if cached is not None and cached[0] == id(v):
+                        digest = cached[1]
+                    else:
+                        digest = _structural_value_digest(v)
+                    _feed(h, ('structural_digest', digest))
+                elif isinstance(param, IdxParam) or np.issubdtype(arr.dtype, np.integer):
                     _feed(h, arr)
 
     # Equations in declaration order
@@ -695,7 +714,7 @@ def _write_pre_index(root: str, pre_key: str, dirname: str, fp_key: str) -> None
 
 
 def _wrap_numerical(eqs, module, p, *, make_hvp: bool, eqn_type: str | None = None,
-                    eqn_param: dict | None = None):
+                    eqn_param: dict | None = None, structural_digests=None):
     if eqn_type is None:
         if isinstance(eqs, SymAE) and not isinstance(eqs, SymFDAE):
             eqn_type = 'AE'
@@ -717,11 +736,13 @@ def _wrap_numerical(eqs, module, p, *, make_hvp: bool, eqn_type: str | None = No
     if make_hvp:
         num.HVP = module.Hvp_
     num.module = module
+    from Solverz.num_api.num_eqn import guard_structural_params
+    guard_structural_params(num, eqs, structural_digests=structural_digests)
     return num
 
 
 def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
-                  shared_intermediates=True):
+                  shared_intermediates=True, structural_digests=None):
     base = module_name(name if name is not None else getattr(eqs, 'name', None))
     root = cache_root(directory)
     pre_key = None
@@ -729,6 +750,7 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
         pre_key = _pre_formjac_key(
             eqs, y, base_name=base, jit=jit, make_hvp=make_hvp,
             cse=cse, shared_intermediates=shared_intermediates,
+            structural_digests=structural_digests,
         )
         if pre_key is not None:
             hit = _lookup_pre_index(root, pre_key)
@@ -738,10 +760,12 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
                 if _is_hit(location, fp_key):
                     module = _import(dirname, location)
                     p = parse_p(eqs.PARAM)
-                    return _wrap_numerical(eqs, module, p, make_hvp=make_hvp)
+                    return _wrap_numerical(eqs, module, p, make_hvp=make_hvp,
+                                           structural_digests=structural_digests)
 
     gen = generate_modules(eqs, y, numba=jit, make_hvp=make_hvp, cse=cse,
-                           shared_intermediates=shared_intermediates)
+                           shared_intermediates=shared_intermediates,
+                           _verify_structural=(structural_digests is None))
     code_dict, eqn_type, p, eqn_param = gen['code_dict'], gen['eqn_type'], gen['p'], gen['eqn_parameter']
     module_code = print_module_code(code_dict, numba=jit)
     key = fingerprint(module_code, eqn_param, gen['constant_data_slices'])
@@ -763,7 +787,8 @@ def _build_module(eqs, y, name, directory, jit, make_hvp, output_code, cse=True,
     if pre_key is not None:
         _write_pre_index(root, pre_key, dirname, key)
     num = _wrap_numerical(eqs, module, p, make_hvp=make_hvp,
-                          eqn_type=eqn_type, eqn_param=eqn_param)
+                          eqn_type=eqn_type, eqn_param=eqn_param,
+                          structural_digests=structural_digests)
     if output_code:
         # the whole of F and of J: the wrapper, the dispatcher, the node
         # functions the dispatcher calls, and the kernels
